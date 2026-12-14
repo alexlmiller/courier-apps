@@ -16,6 +16,11 @@ const vars = {OPERATING_MODE: "test", ACCOUNT_ID: "casey", PRIMARY_DOMAIN: "hous
     ALLOWED_SENDERS: "casey@household.test", JMAP_TOKEN: "courier-dev-token", FEED_URL_KEY: "local-fixture-feed-key",
     SEND_ENABLED: process.env.COURIER_IT_CALENDAR === "1" ? "false" : "true", SEMANTIC_AI_ENABLED: "false",
     PUBLIC_ORIGIN: "http://127.0.0.1:" + port};
+// The calendar suite exercises direct registration and snooze. Advertise the route only
+// in this temporary profile. The invalid key fails locally before any APNs request.
+if (process.env.COURIER_IT_CALENDAR === "1") {
+  Object.assign(vars, {APNS_TEAM_ID: "fixture", APNS_KEY_ID: "fixture", APNS_KEY: "!local-only!"});
+}
 const config = {name: "courier-loopback", main: root + "/src/index.ts", compatibility_date, compatibility_flags,
     migrations, durable_objects, vars, r2_buckets, kv_namespaces, queues, send_email: [{name:"EMAIL", remote:false}]};
 writeFileSync("wrangler.json", JSON.stringify(config));
