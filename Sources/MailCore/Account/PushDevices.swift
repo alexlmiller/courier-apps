@@ -142,7 +142,7 @@ extension AccountContext {
         if level != .off, let token {
             if let route = token.route {
                 guard secure, ["relay", "direct"].contains(route), token.publicKey != nil,
-                      route == "direct" || Self.pushAvailability(session, mode: route, environment: token.environment).enabled else {
+                      Self.pushAvailability(session, mode: route, environment: token.environment).enabled else {
                     throw PushDeviceError.unsupported
                 }
             } else if secure || session.isShared { throw PushDeviceError.unsupported }

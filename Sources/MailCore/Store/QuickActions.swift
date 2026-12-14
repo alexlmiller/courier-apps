@@ -89,7 +89,8 @@ extension AccountContext {
         guard (try? await client.sessionIfNeeded().mailAccountHas(Capability.settings)) == true else { return }
         guard let account = try? await client.accountId() else { return }
         // A local edit the server doesn't have yet goes out first, and the server's copy doesn't overwrite it.
-        if (try? mail.read({ try $0.meta(MetaKey.quickActionsPending) })) != nil {
+        guard let before = try? mail.read({ try SettingSnapshot($0, key: MetaKey.quickActions, pending: MetaKey.quickActionsPending) }) else { return }
+        if before.pending {
             if let local = try? mail.read({ try $0.quickActions() }) {
                 await pushQuickActionsToServer(local)
             }
@@ -99,22 +100,20 @@ extension AccountContext {
         let q = b.add("Setting/query", ["accountId": .string(account), "filter": ["key": .string(QuickActionsSync.settingKey)]])
         let g = b.add("Setting/get", ["accountId": .string(account), "#ids": q.ref("/ids"), "properties": ["id", "key", "value"]])
         guard let resp = try? await client.call(b),
-              let list = try? resp.result(g)["list"]?.array else { return }
+              let list = try? resp.result(g)["list"]?.array, !closed else { return }
 
-        if let entry = list.first(where: { $0["key"]?.string == QuickActionsSync.settingKey }),
-           let value = entry["value"],
-           let raw = try? JSONEncoder.jmap.encode(value),
-           let decoded = try? JSONDecoder.jmap.decode([QuickAction].self, from: raw) {
-            let local = (try? mail.read { try $0.quickActions() }) ?? []
-            if decoded != local {
-                try? setQuickActions(decoded, sync: false)
-            }
+        if let entry = list.first(where: { $0["key"]?.string == QuickActionsSync.settingKey }) {
+            guard let value = entry["value"], let raw = try? JSONEncoder.jmap.encode(value),
+                  let decoded = try? JSONDecoder.jmap.decode([QuickAction].self, from: raw),
+                  decoded != (try? mail.read { try $0.quickActions() }) else { return }
+            if (try? mail.write({ try before.apply(raw, to: $0) })) == true { emit(.quickActionsChanged) }
             return
         }
 
         // No remote quick actions yet: if this device has local quick actions, seed the server so other devices match.
         // An empty client doesn't seed `[]`, so it won't clobber another device that hasn't uploaded its local actions yet.
-        if let local = try? mail.read({ try $0.quickActions() }), !local.isEmpty {
+        if let text = before.text, (try? mail.read { try $0.meta(MetaKey.quickActions) }) == text,
+           let local = try? JSONDecoder.jmap.decode([QuickAction].self, from: Data(text.utf8)), !local.isEmpty {
             await pushQuickActionsToServer(local)
         }
     }

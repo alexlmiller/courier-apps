@@ -1,5 +1,6 @@
 import MailCore
 import Network
+import PushCrypto
 import SwiftUI
 
 /// App-wide state shared by the Mac and iPhone apps: the account list and one model per account
@@ -65,7 +66,9 @@ public final class AppState {
     }
 
     init(root: URL, preset: (record: AccountRecord, context: AccountContext)? = nil) {
-        registry = AccountRegistry(root: root)
+        registry = AccountRegistry(root: root) { id in
+            if CourierBuild.pushEnvironment != nil { try PushCrypto.forget(service: CourierBuild.baseID, account: id) }
+        }
         MailWebView.prewarm()
         MailWebView.onMailto = { [weak self] url in self?.compose(mailto: url) }
         if let preset {

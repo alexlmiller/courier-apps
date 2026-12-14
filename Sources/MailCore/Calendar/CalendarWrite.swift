@@ -174,7 +174,8 @@ extension WorkStore {
         let before = String(decoding: try enc.encode(c.before), as: UTF8.self)
         let after = String(decoding: try enc.encode(c.after), as: UTF8.self)
         if let last = try Row.fetchOne(db, sql: "SELECT * FROM calendar_change WHERE href = ? ORDER BY id DESC LIMIT 1", arguments: [c.href]).flatMap(Self.change) {
-            if !move, last.id != inFlight, last.waitsFor == nil,
+            // A timed-out request may have committed. Keep its exact body for reconciliation.
+            if !move, last.attempts == 0, last.id != inFlight, last.waitsFor == nil,
                try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM calendar_change WHERE waits_for = ?)", arguments: [last.id]) == false {
                 if c.method == "DELETE", last.isNew {
                     try db.execute(sql: "DELETE FROM calendar_change WHERE id = ?", arguments: [last.id])
@@ -743,12 +744,13 @@ extension AccountContext {
     func flushCalendarChanges(now: Date = Date()) async throws {
         guard !calendarFlushing, !calendarUnsupported else { return }
         calendarFlushing = true
-        defer { calendarFlushing = false; calendarInFlight = nil }
+        defer { calendarFlushing = false }
         let ids = try work.calendarChanges().map(\.id)
         guard !ids.isEmpty else { return }
         let dav = calendarClient()
         var waiting = Set<String>()
         var wake: Date?
+        defer { if let wake { scheduleCalendarRetry(at: wake) } }
         for id in ids {
             guard var c = try work.calendarChange(id), !waiting.contains(c.href) else { continue }
             if c.waitsFor != nil { waiting.insert(c.href); continue }
@@ -757,13 +759,24 @@ extension AccountContext {
                 wake = min(wake ?? at, at)
                 continue
             }
+            calendarInFlight = c.id
+            defer { calendarInFlight = nil }
             if !c.isNew, c.ifMatch == nil {
                 // The change before it landed but its ETag wasn't read: read it now.
                 guard let etag = try await refetchEvent(c.calendar, c.href) else { waiting.insert(c.href); continue }
                 try work.setCalendarChange(c.id, ifMatch: etag)
                 c.ifMatch = etag
             }
-            calendarInFlight = c.id
+            // Mark the attempt before I/O so even a relaunch cannot fold an edit into an unconfirmed write.
+            let retryAt = now.addingTimeInterval(min(5 * pow(2, Double(min(c.attempts, 6))), 300))
+            try work.deferCalendarChange(c.id, attempts: min(c.attempts, 6) + 1, until: retryAt)
+            var retry = true
+            defer {
+                if retry {
+                    waiting.insert(c.href)
+                    wake = min(wake ?? retryAt, retryAt)
+                }
+            }
             let status: Int, etag: String?
             if c.method == "DELETE" {
                 status = try await dav.delete(c.href, ifMatch: c.ifMatch, quiet: c.quiet)
@@ -771,42 +784,35 @@ extension AccountContext {
             } else {
                 (status, etag) = try await dav.put(c.href, ics: c.ics ?? "", ifMatch: c.isNew ? nil : c.ifMatch, quiet: c.quiet)
             }
-            calendarInFlight = nil
             switch status {
             case 200..<300:
                 try await landed(c, etag: etag)
-            case 412 where c.isNew:
-                // A conflict alone cannot prove a lost acknowledgement. Compare the actual resource.
-                let result = try await dav.multiget(c.calendar, hrefs: [c.href], expand: nil)
-                let remote = result.resources.first { CalDAVClient.same($0.href, c.href) }
-                if let data = remote?.data, let sent = c.ics, ICalDoc.matchesCreate(sent, stored: data) {
-                    c.after.ics = data
-                    try await landed(c, etag: remote?.etag)
-                } else {
-                    try undo(c)
-                    _ = try await refetchEvent(c.calendar, c.href)
-                }
             case 404 where c.method == "DELETE":
                 try await landed(c, etag: nil)
             case 404, 412:
-                // Changed or removed elsewhere: theirs is shown, and nothing is written over it.
-                _ = try await refetchEvent(c.calendar, c.href)
-                try work.dropCalendarChanges(from: c)
-                emit(.calendarChangeUndone("“\(c.summary)” changed elsewhere"))
-            case 408, 425, 429, 500...:
-                if c.attempts + 1 >= 5 {
+                // The original create or update may have landed before a timeout.
+                let result = try await dav.multiget(c.calendar, hrefs: [c.href], expand: nil)
+                if result.failed.contains(where: { CalDAVClient.same($0, c.href) }) { continue }
+                let remote = result.resources.first { CalDAVClient.same($0.href, c.href) }
+                if status == 412, let data = remote?.data, let sent = c.ics, ICalDoc.matchesPut(sent, stored: data) {
+                    c.after.ics = data
+                    try await landed(c, etag: remote?.etag)
+                } else if c.isNew {
                     try undo(c)
+                    _ = try await storeRefetchedEvent(c.calendar, c.href, result)
                 } else {
-                    let at = now.addingTimeInterval(min(5 * pow(2, Double(c.attempts)), 300))
-                    try work.deferCalendarChange(c.id, attempts: c.attempts + 1, until: at)
-                    waiting.insert(c.href)
-                    wake = min(wake ?? at, at)
+                    // A different remote edit wins. Never overwrite it using a newer ETag.
+                    _ = try await storeRefetchedEvent(c.calendar, c.href, result)
+                    try work.dropCalendarChanges(from: c)
+                    emit(.calendarChangeUndone("“\(c.summary)” changed elsewhere"))
                 }
+            case 408, 425, 429, 500...:
+                continue
             default:
                 try undo(c)
             }
+            retry = false
         }
-        if let wake { scheduleCalendarRetry(at: wake) }
     }
 
     private func landed(_ c: CalendarChange, etag: String?) async throws {
@@ -855,9 +861,12 @@ extension AccountContext {
     /// gone or wasn't answered.
     func refetchEvent(_ calendar: String, _ href: String) async throws -> String? {
         guard !isMailOnly else { throw CalDAVClient.Failure.unsupported }
-        let dav = calendarClient()
+        let raw = try await calendarClient().multiget(calendar, hrefs: [href], expand: nil)
+        return try await storeRefetchedEvent(calendar, href, raw)
+    }
+
+    private func storeRefetchedEvent(_ calendar: String, _ href: String, _ raw: CalDAVClient.Fetched) async throws -> String? {
         let zone = TimeZone.current
-        let raw = try await dav.multiget(calendar, hrefs: [href], expand: nil)
         if raw.gone.contains(where: { CalDAVClient.same($0, href) }) {
             try mail.write { db in try db.execute(sql: "DELETE FROM event WHERE href = ?", arguments: [href]) }
             return nil
@@ -865,7 +874,7 @@ extension AccountContext {
         guard let r = raw.resources.first(where: { CalDAVClient.same($0.href, href) }), let data = r.data else { return nil }
         var instances: [ICalEvent]?
         if Database.isRecurring(data) {
-            let (x, _) = try await expandEach(dav, calendar, [r.href], Self.calendarWindow())
+            let (x, _) = try await expandEach(calendarClient(), calendar, [r.href], Self.calendarWindow())
             if let d = x.resources.first?.data { instances = ICal.events(d, local: zone) }
         }
         let p = PreparedEvent(r, ics: data, instances: instances, me: localCalendarMe(), zone: zone)

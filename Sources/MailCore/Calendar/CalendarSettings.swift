@@ -143,18 +143,20 @@ extension AccountContext {
     public func syncCalendarSettingsFromServer() async {
         guard !closed, (try? await client.sessionIfNeeded().mailAccountHas(Capability.settings)) == true,
               let account = try? await client.accountId() else { return }
-        if (try? mail.read({ try $0.meta(MetaKey.calendarSettingsPending) })) != nil {
+        guard let before = try? mail.read({ try SettingSnapshot($0, key: MetaKey.calendarSettings, pending: MetaKey.calendarSettingsPending) }) else { return }
+        if before.pending {
             await pushCalendarSettings(calendarSettings())
             return
         }
         var b = RequestBuilder()
         let q = b.add("Setting/query", ["accountId": .string(account), "filter": ["key": .string(CalendarSettings.settingKey)]])
         let g = b.add("Setting/get", ["accountId": .string(account), "#ids": q.ref("/ids"), "properties": ["id", "key", "value"]])
-        guard let list = try? await client.call(b).result(g)["list"]?.array else { return }
-        if let value = list.first(where: { $0["key"]?.string == CalendarSettings.settingKey })?["value"],
-           let raw = try? JSONEncoder.jmap.encode(value), let remote = try? JSONDecoder().decode(CalendarSettings.self, from: raw) {
-            if remote != calendarSettings() { try? setCalendarSettings(remote, sync: false) }
-        } else if (try? mail.read({ try $0.meta(MetaKey.calendarSettings) })) != nil {
+        guard let list = try? await client.call(b).result(g)["list"]?.array, !closed else { return }
+        if let row = list.first(where: { $0["key"]?.string == CalendarSettings.settingKey }) {
+            guard let value = row["value"], let raw = try? JSONEncoder.jmap.encode(value),
+                  let remote = try? JSONDecoder().decode(CalendarSettings.self, from: raw), remote != calendarSettings() else { return }
+            if (try? mail.write({ try before.apply(raw, to: $0) })) == true { emit(.calendarSettingsChanged) }
+        } else if let text = before.text, (try? mail.read { try $0.meta(MetaKey.calendarSettings) }) == text {
             await pushCalendarSettings(calendarSettings())
         }
     }

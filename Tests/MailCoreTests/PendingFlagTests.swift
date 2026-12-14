@@ -6,10 +6,10 @@ import Testing
 @Suite struct PendingFlagTests {
     let server = FakeJMAPServer()
 
-    private func context(_ name: String) throws -> AccountContext {
+    private func context(_ name: String, transport: HTTPTransport? = nil) throws -> AccountContext {
         server.with { $0.settingsCapability = true }
         return try AccountContext(id: name, directory: URL.temporaryDirectory.appending(path: "courier-pending-\(name)-\(UUID().uuidString)"),
-                                  client: JMAPClient(sessionURL: server.sessionURL, token: "t", transport: server))
+                                  client: JMAPClient(sessionURL: server.sessionURL, token: "t", transport: transport ?? server))
     }
 
     /// The same settings in a key order a fresh encode would not write.
@@ -72,5 +72,57 @@ import Testing
         }
         await ctx.pushQuickActionsToServer(try ctx.mail.read { try $0.quickActions() })
         #expect(try ctx.mail.read { try $0.meta(MetaKey.quickActionsPending) } == nil)
+    }
+}
+
+/// Let a newer local save complete after the server reads an old value but before that response arrives.
+private actor HeldSettingsRead: HTTPTransport {
+    let gate = Gate()
+    let server: FakeJMAPServer
+    private var first = true
+    init(_ server: FakeJMAPServer) { self.server = server }
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let response = try await server.send(request)
+        if first, String(decoding: request.httpBody ?? Data(), as: UTF8.self).contains("Setting/get") {
+            first = false
+            await gate.wait()
+        }
+        return response
+    }
+}
+
+extension PendingFlagTests {
+    @Test(arguments: [true, false]) func calendarSettingSurvivesStalePull(_ pending: Bool) async throws {
+        let delayed = HeldSettingsRead(server)
+        let ctx = try context("cal-race", transport: delayed)
+        server.with { $0.settings["s"] = (CalendarSettings.settingKey, ["defaultLength": 90]) }
+        let pull = Task { await ctx.syncCalendarSettingsFromServer() }
+        await delayed.gate.arrived()
+        defer { delayed.gate.open() }
+        let local = CalendarSettings(defaultLength: 15)
+        if pending { server.with { $0.failBefore = ["Setting/set"] } }
+        try await ctx.setCalendarSettings(local, sync: pending)
+        if !pending { await ctx.pushCalendarSettings(local) }
+        delayed.gate.open()
+        await pull.value
+        #expect(ctx.calendarSettings() == local)
+        #expect(try ctx.mail.read { try $0.meta(MetaKey.calendarSettingsPending) != nil } == pending)
+    }
+
+    @Test(arguments: [true, false]) func quickActionSurvivesStalePull(_ pending: Bool) async throws {
+        let delayed = HeldSettingsRead(server)
+        let ctx = try context("actions-race", transport: delayed)
+        server.with { $0.settings["s"] = (QuickActionsSync.settingKey, []) }
+        let pull = Task { await ctx.syncQuickActionsFromServer() }
+        await delayed.gate.arrived()
+        defer { delayed.gate.open() }
+        let local = [QuickAction(name: "Acknowledge", kind: .reply, text: "Thanks")]
+        if pending { server.with { $0.failBefore = ["Setting/set"] } }
+        try await ctx.setQuickActions(local, sync: pending)
+        if !pending { #expect(await ctx.pushQuickActionsToServer(local)) }
+        delayed.gate.open()
+        await pull.value
+        #expect(try ctx.mail.read { try $0.quickActions() } == local)
+        #expect(try ctx.mail.read { try $0.meta(MetaKey.quickActionsPending) != nil } == pending)
     }
 }

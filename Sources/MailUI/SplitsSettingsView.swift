@@ -14,6 +14,12 @@ import SwiftUI
     private(set) var starterVersion: Int?
     private(set) var presets: [Lane] = []
     var supportsPresets: Bool { (starterVersion ?? 0) >= 1 }
+    var hostedSorting: Bool?
+    var ruleHint: String? {
+        guard supportsPresets, hostedSorting != true else { return nil }
+        return hostedSorting == false ? "AI sorting is off. Add a rule to match mail. Descriptions alone won’t match it."
+                                      : "Descriptions need AI sorting. Add a rule to match mail without it."
+    }
     var availablePresets: [Lane] {
         guard supportsPresets else { return [] }
         return presets.filter { preset in !lanes.contains { $0.id == preset.id } }
@@ -269,7 +275,7 @@ public struct SplitsSettingsView: View {
                 }
             }
             if editor.supportsPresets, model.learnsTriage, !model.context.isShared {
-                HostedProcessingSection(model: model)
+                HostedProcessingSection(model: model, editor: editor)
             }
             Section("Inbox sorting") {
                 if reviewAvailable {
@@ -368,6 +374,7 @@ public struct SplitsSettingsView: View {
 
 private struct HostedProcessingSection: View {
     let model: AccountModel
+    let editor: SplitsEditor
     @State private var consent: HostedProcessingConsent?
     @State private var confirm = false
     @State private var busy = false
@@ -420,8 +427,10 @@ private struct HostedProcessingSection: View {
         do {
             if let previous { try await model.context.setHostedProcessing(!previous.allowed, replacing: previous) }
             consent = try await model.context.hostedProcessingConsent()
+            editor.hostedSorting = consent?.allowed == true && consent?.available == true
             problem = nil
         } catch {
+            editor.hostedSorting = nil
             consent = nil
             problem = "Couldn’t confirm hosted processing. Reload to see the current permission."
         }
@@ -450,6 +459,7 @@ private struct SplitForm: View {
             }
             if isCategory {
                 Section("What belongs here") {
+                    if let hint = editor.ruleHint { Text(hint).font(.callout).foregroundStyle(Theme.secondary) }
                     SettingsField("What goes here") {
                         TextField(
                             "What goes here",
@@ -518,7 +528,7 @@ private struct SplitForm: View {
                 }
             }
             Section {
-                DisclosureGroup("Rule overrides", isExpanded: $showOverrides) {
+                DisclosureGroup(editor.ruleHint == nil ? "Rule overrides" : "Match rules", isExpanded: $showOverrides) {
                     if isCategory {
                         let alwaysBinding = Binding(
                             get: { lane.wrappedValue.overrides?.always ?? "" },
@@ -689,6 +699,7 @@ private struct RollupForm: View {
                 ))
             }
             Section("What belongs in this roll-up") {
+                if let hint = editor.ruleHint { Text(hint).font(.callout).foregroundStyle(Theme.secondary) }
                 SettingsField("What goes here") {
                     TextField(
                         "What goes here",
@@ -703,7 +714,7 @@ private struct RollupForm: View {
                 }
             }
             Section {
-                DisclosureGroup("Rule override (optional)", isExpanded: $showRuleOverride) {
+                DisclosureGroup(editor.ruleHint == nil ? "Rule override (optional)" : "Match rule", isExpanded: $showRuleOverride) {
                     RuleEditor(model: editor.account, rule: r.rule, required: false)
                 }
             }

@@ -152,7 +152,7 @@ import Testing
         #expect(try items(ctx).map(\.summary) == ["Review"])
     }
 
-    @Test func aRefusalOfTheMomentIsTriedFiveTimesWithBackoff() async throws {
+    @Test func transientRefusalsBackOffWithoutDiscardingTheChange() async throws {
         let ctx = try await context()
         try await ctx.createEvent(fields("Coffee", "20261203T150000"))
         dav.state.withLock { $0.forced = [503, 503] }
@@ -170,10 +170,47 @@ import Testing
         #expect(try items(ctx).map(\.summary) == ["Coffee"])
 
         try await ctx.createEvent(fields("Lunch", "20261204T150000"))
-        dav.state.withLock { $0.forced = [503, 503, 503, 503, 503] }
-        for i in 0..<5 { try await ctx.flushCalendarChanges(now: now.addingTimeInterval(Double(i) * 400)) }
+        dav.state.withLock { $0.forced = Array(repeating: 503, count: 8) }
+        var attempt = now.addingTimeInterval(30)
+        for delay in [5.0, 10, 20, 40, 80, 160, 300, 300] {
+            try await ctx.flushCalendarChanges(now: attempt)
+            attempt = attempt.addingTimeInterval(delay)
+            #expect(try pending(ctx).first?.nextAt == attempt)
+            #expect(try items(ctx).map(\.summary) == ["Coffee", "Lunch"])
+        }
+        try await ctx.flushCalendarChanges(now: attempt)
         #expect(try pending(ctx).isEmpty)
-        #expect(try items(ctx).map(\.summary) == ["Coffee"])
+        #expect(try items(ctx).map(\.summary) == ["Coffee", "Lunch"])
+    }
+
+    @Test(arguments: [true, false]) func lostUpdateReplyKeepsTheNextEdit(_ failedReadback: Bool) async throws {
+        dav.put("one.ics", CalendarTests.vevent("one", "20261202T150000Z", "20261202T160000Z", summary: "Review"))
+        let ctx = try await context()
+        let item = try #require(try items(ctx).first)
+        var f = try await ctx.eventFields(item)
+        f.location = "Room 4"
+        try await ctx.updateEvent(item, to: f)
+        dav.state.withLock { $0.dropNextPutReply = true }
+        await #expect(throws: JMAPError.self) { try await ctx.flushCalendarChanges(now: now) }
+        #expect(server("one.ics")?.contains("LOCATION:Room 4") == true)
+
+        f.summary = "Follow-up"
+        try await ctx.updateEvent(item, to: f)
+        #expect(try pending(ctx).count == 2)
+        if failedReadback {
+            dav.state.withLock { $0.failing.insert(item.eventHref) }
+            try await ctx.flushCalendarChanges(now: now.addingTimeInterval(5))
+            #expect(try pending(ctx).count == 2)
+            #expect(try items(ctx).first?.summary == "Follow-up")
+            dav.state.withLock { $0.failing.removeAll() }
+        }
+        try await ctx.flushCalendarChanges(now: now.addingTimeInterval(15))
+        #expect(try pending(ctx).isEmpty)
+        #expect(writes.first?.body == writes[1].body)
+        #expect(writes.last?.headers["If-Match"] == "\"e3\"")
+        #expect(server("one.ics")?.contains("LOCATION:Room 4") == true)
+        #expect(server("one.ics")?.contains("SUMMARY:Follow-up") == true)
+        #expect(try items(ctx).first?.summary == "Follow-up")
     }
 
     @Test func aCreateWhoseAnswerWasLostIsDoneWhenTheReplayIsRefused() async throws {

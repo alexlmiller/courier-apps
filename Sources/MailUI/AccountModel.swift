@@ -1648,12 +1648,6 @@ public final class AccountModel: Identifiable {
         activeThreadDraft() != nil || serverDraftMessage() != nil
     }
 
-    nonisolated static func draftEditWarning(_ body: MessageBody) -> String? {
-        if body.truncated { return "Only part of this draft downloaded. Open the full draft before editing." }
-        if body.html != nil { return "Editing here would remove formatting. Use the app that created this draft." }
-        return nil
-    }
-
     /// Opens an existing server-synced draft for editing, reusing its local `work.sqlite` draft if one already tracks
     /// `message.id`, or adopting it into `work.sqlite` with `serverEmailId = message.id` and `syncedRevision = 0`.
     /// Downloads the full body first if not already cached so editing never truncates the draft to its preview.
@@ -1677,13 +1671,24 @@ public final class AccountModel: Identifiable {
             lastError = "This draft couldn't be downloaded. Try again online."
             return nil
         }
-        if let warning = Self.draftEditWarning(body) {
-            lastError = warning
+        guard !body.truncated else {
+            lastError = "Only part of this draft downloaded. Open the full draft before editing."
             return nil
         }
-        let text = body.text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         var d = Draft(identityId: draftIdentity(for: message), to: message.to, cc: message.cc, subject: message.subject,
-                      body: text, inReplyTo: message.inReplyTo ?? message.references.last, references: message.references)
+                      inReplyTo: message.inReplyTo ?? message.references.last, references: message.references)
+        if let html = body.html {
+            let content = await Task.detached { MessageParts.recoverDraft(html: html) }.value
+            guard let content, body.inlineImages.isEmpty else {
+                lastError = "Courier can’t preserve this draft’s formatting. Edit it in the original app."
+                return nil
+            }
+            (d.body, d.format, d.links) = content
+        } else {
+            d.body = body.text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        }
+        guard access.canDraft, isServerDraftEditable(message) else { return nil }
+        if let existing = drafts.first(where: { $0.serverEmailId == message.id }) { return existing }
         d.bcc = message.bcc.isEmpty ? nil : message.bcc
         let files = body.attachments.sorted { $0.index < $1.index }
             .map { DraftAttachment(blobId: $0.blobId, name: $0.name, type: $0.type, size: $0.size) }

@@ -22,16 +22,20 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
 
     override func didReceive(_ request: UNNotificationRequest, withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
         guard let content = request.content.mutableCopy() as? UNMutableNotificationContent else { return contentHandler(request.content) }
-        if let recipient = content.userInfo["recipient"] as? String {
+        if content.userInfo["recipient"] != nil || content.userInfo["sealed"] != nil || content.userInfo["ephemeral"] != nil {
             let directory = PushDirectory.load()
-            guard !directory.unreadable,
+            guard let recipient = content.userInfo["recipient"] as? String, !directory.unreadable,
                   let entry = directory.accounts.first(where: { PushCrypto.recipient($0.id) == recipient }),
                   entry.retiredUntil == nil, entry.alerts,
                   let info = try? PushCrypto.open(content.userInfo, service: CourierBuild.baseID, account: entry.id),
                   info["accountId"] as? String == entry.serverAccountId,
                   let device = info["deviceId"] as? String, entry.deviceId == device,
                   let aps = info["aps"] as? [String: Any], let text = aps["alert"] as? [String: String] else {
-                return contentHandler(request.content)
+                // An invalid or retired envelope must never supply actions, previews or deep links.
+                let generic = UNMutableNotificationContent()
+                generic.title = "Courier"
+                generic.body = "Open Courier to see what’s new."
+                return contentHandler(generic)
             }
             content.userInfo = info
             content.title = text["title"] ?? "Courier"

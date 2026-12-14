@@ -328,6 +328,27 @@ extension Database {
     }
 }
 
+/// A settings read can race a save, even one already acknowledged before the response arrives.
+struct SettingSnapshot {
+    private let key: String
+    private let pendingKey: String
+    let text: String?
+    let pending: Bool
+
+    init(_ db: Database, key: String, pending: String) throws {
+        self.key = key
+        pendingKey = pending
+        text = try db.meta(key)
+        self.pending = try db.meta(pending) != nil
+    }
+
+    func apply(_ value: Data, to db: Database) throws -> Bool {
+        guard !pending, try db.meta(pendingKey) == nil, try db.meta(key) == text else { return false }
+        try db.setMeta(key, String(decoding: value, as: UTF8.self))
+        return true
+    }
+}
+
 // MARK: - Writes from sync
 
 /// A thread's senders as its row shows them (the Main artboard): one person by full name, several by first name,

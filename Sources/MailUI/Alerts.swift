@@ -285,7 +285,8 @@ public final class AlertCenter {
         let pending = registrations[model.id]
         await pending?.value
         registrations[model.id] = nil
-        if CourierBuild.pushEnvironment != nil { PushCrypto.forget(service: CourierBuild.baseID, account: model.id) }
+        // Drop the key immediately. AccountRegistry checks deletion again before clearing the removal marker.
+        if CourierBuild.pushEnvironment != nil { try? PushCrypto.forget(service: CourierBuild.baseID, account: model.id) }
         let off: Bool
         do {
             try await model.context.registerPush(token, level: .off)
@@ -315,7 +316,6 @@ public final class AlertCenter {
     /// Removals a quit cut off, finished at launch with their push registrations gone: their entries stay a day.
     func finishedRemovals(_ ids: [String]) async {
         for id in ids {
-            if CourierBuild.pushEnvironment != nil { PushCrypto.forget(service: CourierBuild.baseID, account: id) }
             retiring[id] = Date().addingTimeInterval(86_400)
             UserDefaults.standard.removeObject(forKey: Self.levelKey(id))
             UserDefaults.standard.removeObject(forKey: Self.eventAlertsKey(id))

@@ -44,7 +44,11 @@ public struct AccountRegistry: Sendable {
     public let root: URL
     let keychainService: String
 
-    public init(root: URL, keychainService: String = CourierBuild.baseID) {
+    private let removePushKey: @Sendable (String) throws -> Void
+
+    public init(root: URL, keychainService: String = CourierBuild.baseID,
+                removePushKey: @escaping @Sendable (String) throws -> Void = { _ in }) {
+        self.removePushKey = removePushKey
         self.root = root
         self.keychainService = keychainService
     }
@@ -219,6 +223,7 @@ public struct AccountRegistry: Sendable {
         if try !list().contains(where: { $0.id == id && $0.isShared }) {
             try Keychain.delete(service: keychainService, account: id)
         }
+        try removePushKey(id)
         try update { $0.removeAll { $0.id == id } }
     }
 
@@ -236,7 +241,7 @@ public struct AccountRegistry: Sendable {
             defer { if given == nil { (transport as? URLSessionTransport)?.invalidate() } }
             // A grant the Keychain can't read now is revoked at a later launch rather than left at the server.
             let read: String?
-            do { read = try Keychain.read(service: keychainService, account: r.id) } catch { left.append(r.id); continue }
+            do { read = try Keychain.read(service: keychainService, account: r.id, migrateLegacy: false) } catch { left.append(r.id); continue }
             // This device's push registration goes first, while the token still works: a pasted token has no grant
             // to revoke, so its server would otherwise go on pushing. One the server can't be told of now waits.
             if read != nil, FileManager.default.fileExists(atPath: directory(for: r.id).path),
@@ -270,7 +275,8 @@ public struct AccountRegistry: Sendable {
     }
 
     public func token(for id: String) -> String? {
-        Keychain.get(service: keychainService, account: id)
+        guard (try? list().contains { $0.id == id && $0.removing != true }) == true else { return nil }
+        return Keychain.get(service: keychainService, account: id)
     }
 
     /// The account's context. With no grant on this device (a restored backup: the Keychain item is device-only),
@@ -287,7 +293,7 @@ public struct AccountRegistry: Sendable {
             let client = JMAPClient(login: login.client, sharedAccountId: id, transport: transport)
             return try AccountContext(id: record.id, directory: directory(for: record.id), client: client)
         }
-        let stored = try Keychain.read(service: keychainService, account: record.id)
+        let stored = try Keychain.read(service: keychainService, account: record.id, migrateLegacy: record.removing != true)
         let service = keychainService, id = record.id
         var credential = stored.map(Credential.decode) ?? Credential(accessToken: "")
         // The token endpoint was checked at sign-in; check it again, since the refresh token goes there.
@@ -362,13 +368,15 @@ enum Keychain {
     }
 
     /// Migrate only a missing item. A locked keychain or a failed write leaves the original intact.
-    static func read(service: String, account: String) throws -> String? {
+    static func read(service: String, account: String, migrateLegacy: Bool = true) throws -> String? {
         let match = query(service: service, account: account, protected: protected)
         if let value = try lookup(match) { return value }
         #if os(macOS)
         if protected {
             let legacy = query(service: service, account: account, protected: false)
             guard let value = try lookup(legacy) else { return nil }
+            // A pending removal may still need the grant for server sign-out. Never re-import it.
+            guard migrateLegacy else { return value }
             // Add only. A concurrent token refresh must win over this older credential.
             var copy = match
             copy[kSecValueData as String] = Data(value.utf8)
@@ -390,10 +398,21 @@ enum Keychain {
     }
 
     static func delete(service: String, account: String) throws {
+        try deleteCopies(protected: protected) { selected in
+            try remove(query(service: service, account: account, protected: selected))
+        }
+    }
+
+    /// A failure in either store keeps the account marked for removal, without skipping the other store.
+    static func deleteCopies(protected: Bool, erase: (Bool) throws -> Void) throws {
+        var failure: Error?
+        do { try erase(protected) } catch { failure = error }
         #if os(macOS)
-        if protected { try remove(query(service: service, account: account, protected: false)) }
+        if protected {
+            do { try erase(false) } catch { if failure == nil { failure = error } }
+        }
         #endif
-        try remove(query(service: service, account: account, protected: protected))
+        if let failure { throw failure }
     }
 }
 

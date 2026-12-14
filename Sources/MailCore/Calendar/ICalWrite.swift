@@ -81,9 +81,9 @@ struct ICalDoc: Sendable, Hashable {
         return ICalDoc(root: root)
     }
 
-    /// A create replay must match the entire calendar, including alarms and exceptions.
+    /// A PUT replay must match the entire calendar, including alarms and exceptions.
     /// Ignore wire formatting and scheduling parameters the server consumes on PUT.
-    static func matchesCreate(_ sent: String, stored: String) -> Bool {
+    static func matchesPut(_ sent: String, stored: String) -> Bool {
         guard let a = parse(sent), let b = parse(stored), !a.events.isEmpty,
               a.events.allSatisfy({ $0.first("UID")?.value.isEmpty == false && $0.first("DTSTART") != nil }) else { return false }
         func normalized(_ input: Component) -> Component {

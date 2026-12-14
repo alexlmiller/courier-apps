@@ -53,6 +53,7 @@ final class FakeCalDAV: HTTPTransport, Sendable {
         var forced: [Int] = []
         /// A PUT is stored with SEQUENCE raised and answered without an ETag, as a scheduling server may.
         var rewritesPuts = false
+        var dropNextPutReply = false
     }
     let state = Mutex(State())
     let mail: FakeJMAPServer
@@ -92,7 +93,7 @@ final class FakeCalDAV: HTTPTransport, Sendable {
         func ok(_ href: String, _ props: String) -> String {
             "<d:response><d:href>\(href)</d:href><d:propstat><d:prop>\(props)</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
         }
-        return state.withLock { s in
+        return try state.withLock { s in
             if s.noCalDAV { return reply(404, "") }
             if s.signedOut { return reply(401, "") }
             if r.httpMethod == "PROPFIND" { s.auth[path] = r.value(forHTTPHeaderField: "Authorization") ?? "" }
@@ -188,6 +189,10 @@ final class FakeCalDAV: HTTPTransport, Sendable {
                 }
                 let etag = "\"e\(s.token)\""
                 s.events[path] = (etag, s.rewritesPuts ? body.replacingOccurrences(of: "END:VEVENT", with: "X-SERVER:1\r\nEND:VEVENT") : body)
+                if s.dropNextPutReply {
+                    s.dropNextPutReply = false
+                    throw URLError(.timedOut)
+                }
                 return reply(current == nil ? 201 : 204, "", headers: s.rewritesPuts ? [:] : ["ETag": etag])
             default:
                 return reply(405, "")

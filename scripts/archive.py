@@ -68,8 +68,8 @@ def project(folder, mac, production, *, cloud=False):
             if cloud:
                 props.update(CFBundleVersion="$(CURRENT_PROJECT_VERSION)",
                              CFBundleShortVersionString="$(MARKETING_VERSION)")
-                if main:
-                    props["ITSAppUsesNonExemptEncryption"] = False
+            if main:
+                props["ITSAppUsesNonExemptEncryption"] = False
             write(plist, props)
             grants = {GROUP: ["group." + BASE], KEYCHAIN: [TEAM + "." + BASE]}
             if main:

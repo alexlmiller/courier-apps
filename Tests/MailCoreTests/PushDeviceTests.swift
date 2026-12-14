@@ -22,6 +22,22 @@ import Testing
     var devices: [[String: JSONValue]] { server.with { Array($0.pushDevices.values) } }
 
     #if os(macOS)
+    @Test func cleanupAttemptsBothStoresAndReportsEitherFailure() throws {
+        for failingStore in [true, false] {
+            var attempts: [Bool] = []
+            #expect(throws: KeychainError.status(errSecInteractionNotAllowed)) {
+                try Keychain.deleteCopies(protected: true) { store in
+                    attempts.append(store)
+                    if store == failingStore { throw KeychainError.status(errSecInteractionNotAllowed) }
+                }
+            }
+            #expect(attempts == [true, false])
+        }
+        var attempts: [Bool] = []
+        try Keychain.deleteCopies(protected: false) { attempts.append($0) }
+        #expect(attempts == [false])
+    }
+
     @Test func credentialsUseTheSelectedKeychain() {
         for protected in [true, false] {
             let query = Keychain.query(service: "test", account: "test", protected: protected)

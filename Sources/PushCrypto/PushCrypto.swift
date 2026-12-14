@@ -41,8 +41,9 @@ public enum PushCrypto {
         return recipient(account) + "." + key.publicKey.x963Representation.base64EncodedString()
     }
 
-    public static func forget(service: String, account: String) {
-        SecItemDelete(query(service, account) as CFDictionary)
+    public static func forget(service: String, account: String) throws {
+        let status = SecItemDelete(query(service, account) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure.unavailable }
     }
 
     public static func open(_ info: [AnyHashable: Any], service: String, account: String) throws -> [String: Any] {
