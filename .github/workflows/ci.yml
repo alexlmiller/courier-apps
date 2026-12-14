@@ -38,7 +38,8 @@ jobs:
         with:
           persist-credentials: false
       - run: swift --version
-      - run: swift test
+      # Keep the loopback socket and timing tests off a saturated executor.
+      - run: swift test --no-parallel
       - name: Build alternate-identity development apps without signing credentials
         env:
           COURIER_AD_HOC: "1"
