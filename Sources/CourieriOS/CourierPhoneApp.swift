@@ -42,6 +42,7 @@ struct CourierPhoneApp: App {
 
     private var root: some View {
         PhoneRoot()
+            .courierOpenItems(app)
             .toggleStyle(ThemedSwitch())
             .environment(app)
             .dynamicTypeSize(...TextSize.largest)

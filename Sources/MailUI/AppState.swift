@@ -8,6 +8,7 @@ import SwiftUI
 @MainActor @Observable
 public final class AppState {
     public let registry: AccountRegistry
+    public let incoming = IncomingItems()
     public internal(set) var models: [AccountModel] = []
     @ObservationIgnored var stackPreferences = SharedStackPreferences()
     @ObservationIgnored var pendingStack: String?

@@ -148,12 +148,13 @@ public struct CalendarSettingsView: View {
     }
 
     /// A pasted feed address: `https:`, `webcal:` or `webcals:` (sent as `https:`), with a host.
-    static func feedAddress(_ typed: String) -> URL? {
+    nonisolated static func feedAddress(_ typed: String) -> URL? {
         var text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = text.lowercased()
         if lower.hasPrefix("webcals://") { text = "https://" + text.dropFirst("webcals://".count) }
         else if lower.hasPrefix("webcal://") { text = "https://" + text.dropFirst("webcal://".count) }
-        guard let url = URL(string: text), url.scheme?.lowercased() == "https", let host = url.host, host.contains(".") else { return nil }
+        guard let url = URL(string: text), url.scheme?.lowercased() == "https", let host = url.host, host.contains("."),
+              url.user == nil, url.password == nil else { return nil }
         return url
     }
 

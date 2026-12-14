@@ -13,6 +13,16 @@ Edits stay on this device. Remove the sample account to delete them.
 
 **Settings → Appearance → Theme** switches between Vellum and Clean on this device.
 
+On Mac, choose **Settings → Default Apps** to open email links, calendar files and
+calendar subscriptions in Courier. On iPhone, approved builds can be selected under
+**Settings → Apps → Default Apps → Email**. [iOS has no default calendar app setting](https://support.apple.com/guide/iphone/change-the-default-apps-iphc57feab64/ios).
+
+Drop an `.ics` file onto the calendar, or choose **Import Calendar File** from File
+on Mac or Calendars on iPhone. In iPhone Files, use **Share → Courier**. Review the
+events and choose a calendar before importing personal copies without guests or
+alerts. Imports support up to 100 events per file (2 MB). Calendar subscriptions
+ask separately before your server fetches the feed.
+
 **Have a server?** Open **My account → Apps** on your server. Add a passkey if you need one.
 Copy the server address or scan the QR code on iPhone. Sign in with your own login and
 passkey. Shared inboxes appear automatically. App passwords sync mail only.
@@ -90,6 +100,12 @@ These builds need no Apple team.
 For a persistent local Mac signature, set `COURIER_LOCAL_IDENTITY`. The standard Mac script
 prefers a matching development profile. The Simulator has no push, and iPhone development
 builds with a wildcard profile omit push and sharing.
+
+For default email on iPhone, the Apple Account Holder must request the
+[mail client entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.mail-client)
+and refresh the iOS app profiles after approval. Local signed builds use the grant
+automatically. Set `COURIER_REQUIRE_DEFAULT_MAIL=1` to require it or to include it in
+a project generated for automatic signing. Leave it unset for Simulator builds.
 
 ### Notifications and signing
 

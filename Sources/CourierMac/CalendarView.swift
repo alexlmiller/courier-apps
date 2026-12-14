@@ -57,6 +57,7 @@ struct CalendarView: View {
         .animation(.snappy(duration: 0.15), value: screen.detailsFor)
         .animation(.snappy(duration: 0.2), value: screen.sidebar)
         .background(Theme.ground)
+        .calendarFileDropTarget()
         .onAppear { screen.load() }
         .onChange(of: screen.model.calendars) { screen.load() }
     }

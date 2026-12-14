@@ -290,12 +290,18 @@ import Testing
         #expect(made.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 
-    @Test func bothAppsRegisterTheCallbackScheme() throws {
+    @Test func bothAppsRegisterEnrollmentMailAndCalendar() throws {
         let root = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         for plist in ["Resources/Info.plist", "Resources/Info-iOS.plist"] {
             let d = try #require(NSDictionary(contentsOf: root.appending(path: plist)) as? [String: Any])
             let schemes = (d["CFBundleURLTypes"] as? [[String: Any]])?.flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] }
-            #expect(schemes == [OAuth.callbackScheme], "\(plist)")
+            #expect(schemes == [OAuth.callbackScheme, "mailto", "webcal", "webcals"], "\(plist)")
+            let docs = try #require(d["CFBundleDocumentTypes"] as? [[String: Any]])
+            #expect(docs.first?["LSItemContentTypes"] as? [String] == ["com.apple.ical.ics"])
+            #expect(docs.first?["LSHandlerRank"] as? String == "Alternate")
+            if plist.hasSuffix("-iOS.plist") {
+                #expect(d["LSSupportsOpeningDocumentsInPlace"] as? Bool == false)
+            }
         }
     }
 

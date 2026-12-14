@@ -289,6 +289,13 @@ struct InboxScreen: View {
         .onDisappear { LeftAt.places[model.id] = (path, root, lastSharedSplit) }
         // ⌘K's calendar command or an event alert: the iPhone has no day panel, so it opens the agenda.
         .onChange(of: model.dayPanel) { showPendingCalendar() }
+        .onChange(of: model.importedEventDay, initial: true) { _, day in
+            guard let day else { return }
+            model.importedEventDay = nil
+            phoneCalendar.open = nil
+            phoneCalendar.go(day)
+            openCalendar()
+        }
         // A command that changes the list changes the root, leaving a stack or search open over it for the list it
         // picked. Search Mail opens search.
         .onChange(of: model.selectedMailbox) { _, now in

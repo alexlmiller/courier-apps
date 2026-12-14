@@ -495,14 +495,33 @@ extension AccountContext {
     /// A new event on `calendar` (nil: the first writable one). Returns its href.
     @discardableResult
     public func createEvent(_ f: EventFields, calendar: String? = nil, notify: Bool = true, now: Date = Date()) throws -> String {
-        let cal = try writableCalendar(calendar)
+        let change = try newChange(f, calendar: writableCalendar(calendar), notify: notify, now: now)
+        try queue([change])
+        return change.href
+    }
+
+    /// Import reviewed copies as one local change and one Undo. Never replay the source's UID or invitees.
+    public func importEvents(_ events: [EventFields], calendar: String) throws {
+        guard !events.isEmpty else { throw ICalImport.Failure.noEvents }
+        guard events.count <= ICalImport.maxEvents else { throw ICalImport.Failure.tooMany }
+        let cal = try writableCalendar(calendar), now = Date()
+        let changes = try events.map { event in
+            var copy = event
+            copy.guests = []
+            copy.alerts = []
+            copy.emailLink = nil
+            return try newChange(copy, calendar: cal, notify: false, now: now)
+        }
+        try queue(changes)
+    }
+
+    private func newChange(_ f: EventFields, calendar cal: String, notify: Bool, now: Date) throws -> CalendarChange {
         let uid = UUID().uuidString
         let href = CalDAVClient.canonical(cal + (cal.hasSuffix("/") ? "" : "/") + uid + ".ics")
         let ics = try newEventText(f, uid: uid, now: now)
-        try queue([CalendarChange(id: 0, href: href, calendar: cal, method: "PUT", ics: ics, ifMatch: nil, isNew: true, quiet: !notify,
-                                  before: EventSnapshot(href: href, calendar: cal), after: EventSnapshot(href: href, calendar: cal, ics: ics),
-                                  summary: f.summary, attempts: 0, nextAt: nil)])
-        return href
+        return CalendarChange(id: 0, href: href, calendar: cal, method: "PUT", ics: ics, ifMatch: nil, isNew: true, quiet: !notify,
+                              before: EventSnapshot(href: href, calendar: cal), after: EventSnapshot(href: href, calendar: cal, ics: ics),
+                              summary: f.summary, attempts: 0, nextAt: nil)
     }
 
     func newEventText(_ f: EventFields, uid: String, now: Date, base: ICalDoc.Component? = nil) throws -> String {

@@ -35,6 +35,40 @@ import Testing
         return EventFields(summary: summary, start: s, end: s.addingTimeInterval(hours * 3600), timeZone: TimeZone(identifier: "UTC"))
     }
 
+    @Test func importMakesIndependentCopiesInTheChosenCalendarWithOneUndo() async throws {
+        let ctx = try await context()
+        let work = "/dav/calendars/me/work/"
+        try ctx.mail.write { try $0.execute(sql: "INSERT INTO calendar (href, name, read_only, position) VALUES (?, 'Work', 0, 1)", arguments: [work]) }
+        var coffee = fields("Coffee", "20261203T150000")
+        coffee.guests = [.init(email: "guest@example.test")]
+        coffee.alerts = [600]
+        coffee.emailLink = "private@example.test"
+        try await ctx.importEvents([coffee, fields("Lunch", "20261204T180000")], calendar: work)
+        let changes = try pending(ctx)
+        #expect(changes.count == 2)
+        #expect(Set(changes.map(\.href)).count == 2)
+        #expect(changes.allSatisfy { $0.calendar == work && $0.isNew && $0.quiet })
+        for change in changes {
+            let text = try #require(change.ics)
+            #expect(!text.contains("ATTENDEE") && !text.contains("ORGANIZER") && !text.contains("mid:"))
+            #expect(text.contains("ACTION:NONE") && !text.contains("ACTION:DISPLAY") && !text.contains("ACTION:EMAIL"))
+        }
+        #expect(try items(ctx).map(\.summary) == ["Coffee", "Lunch"])
+        #expect(try await ctx.undoCalendarChange())
+        #expect(try items(ctx).isEmpty)
+        #expect(try pending(ctx).isEmpty)
+    }
+
+    @Test func importRechecksTheCalendarBeforeWriting() async throws {
+        let ctx = try await context()
+        let events = [fields("Lunch", "20261204T180000")]
+        try ctx.mail.write { try $0.execute(sql: "UPDATE calendar SET read_only = 1") }
+        await #expect(throws: CalendarWriteError.readOnly) { try await ctx.importEvents(events, calendar: Self.cal) }
+        await #expect(throws: CalendarWriteError.noCalendar) { try await ctx.importEvents(events, calendar: "/gone/") }
+        #expect(try items(ctx).isEmpty)
+        #expect(try pending(ctx).isEmpty)
+    }
+
     @Test func aNewEventShowsAtOnceAndLandsWithItsETag() async throws {
         let ctx = try await context()
         let href = try await ctx.createEvent(fields("Coffee", "20261203T150000"))

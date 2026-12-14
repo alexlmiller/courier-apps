@@ -4,6 +4,8 @@ import plistlib
 import sys
 import tempfile
 import unittest
+import zipfile
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +18,7 @@ with patch.object(os, "environ", SETTINGS), patch.dict(sys.modules):
     sys.modules.pop("apple_build", None)
     sys.modules.pop("archive", None)
     import apple_build as apple
-    from archive import project
+    import archive
 
 
 def read(path):
@@ -24,6 +26,60 @@ def read(path):
 
 
 class Build(unittest.TestCase):
+    def test_device_mail_requires_explicit_app_grant_even_with_push_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            plist, ent = folder / "Info.plist", folder / "courier.entitlements"
+            apple.write(plist, read(apple.RESOURCES / "Info-iOS.plist"))
+            app_id = apple.TEAM + "." + apple.BASE
+            apple.write(ent, {"application-identifier": app_id})
+            for identifier, grant, enabled in [(app_id, True, True), (app_id, False, False), (app_id, "true", False),
+                                               (apple.TEAM + ".*", True, False), (app_id + ".notifications", True, False),
+                                               ("OTHER12345." + apple.BASE, True, False)]:
+                with self.subTest(identifier=identifier, grant=grant):
+                    apple.ios_device_info(plist, ent, {"application-identifier": identifier, apple.MAIL_CLIENT: grant})
+                    self.assertIs(read(plist)["CourierDefaultMailEnabled"], enabled)
+                    self.assertEqual(read(plist)["CourierPushMode"], "off")
+                    self.assertEqual(apple.MAIL_CLIENT in read(ent), enabled)
+                    apple.verify_default_mail(read(plist), read(ent))
+            with patch.object(apple, "REQUIRE_MAIL", True), self.assertRaisesRegex(SystemExit, "device app profile"):
+                apple.ios_device_info(plist, ent, {})
+
+    def test_distribution_mail_matches_only_selected_profile(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)):
+            folder = Path(directory) / "Library/MobileDevice/Provisioning Profiles"
+            folder.mkdir(parents=True)
+            (folder / "example.mobileprovision").touch()
+            profile = dict(Name="phone", Platform=["iOS"], ExpirationDate=datetime(2099, 1, 1),
+                           Entitlements={"application-identifier": apple.TEAM + "." + apple.BASE, apple.MAIL_CLIENT: True})
+            for change, enabled in [({}, True), (dict(Name="other"), False), (dict(Platform=["OSX"]), False),
+                                    (dict(ExpirationDate=datetime(2020, 1, 1)), False), (dict(Entitlements={}), False)]:
+                with self.subTest(change=change), patch.object(apple.subprocess, "check_output",
+                                                               return_value=plistlib.dumps({**profile, **change})):
+                    self.assertIs(archive.distribution_default_mail(), enabled)
+
+    def test_export_checks_final_signature(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app.ipa"
+            with zipfile.ZipFile(path, "w") as ipa:
+                ipa.writestr("Payload/CourieriOS.app/Info.plist", plistlib.dumps({"CourierDefaultMailEnabled": True}))
+                ipa.writestr("Payload/CourieriOS.app/CourieriOS", b"example")
+            with patch.object(apple.subprocess, "check_output", return_value=plistlib.dumps({apple.MAIL_CLIENT: True})) as signed:
+                archive.verify_ipa(path, "CourieriOS")
+                signed.return_value = plistlib.dumps({})
+                with self.assertRaisesRegex(SystemExit, "Default mail"):
+                    archive.verify_ipa(path, "CourieriOS")
+
+    def test_automatic_signing_requires_explicit_opt_in(self):
+        for enabled in [True, False]:
+            with tempfile.TemporaryDirectory() as directory, patch.object(archive, "REQUIRE_MAIL", enabled):
+                folder = Path(directory)
+                archive.project(folder, False, True, cloud=True)
+                plists = folder / "Distribution"
+                self.assertIs(read(plists / "iOS/CourieriOS.plist")["CourierDefaultMailEnabled"], enabled)
+                for path in plists.glob("*/*.entitlements"):
+                    self.assertEqual(apple.MAIL_CLIENT in read(path), enabled and path.stem == "CourieriOS")
+
     def test_ad_hoc(self):
         with tempfile.TemporaryDirectory() as directory:
             props = apple.info(apple.RESOURCES / "Info.plist", Path(directory) / "Info.plist")
@@ -39,10 +95,10 @@ class Build(unittest.TestCase):
 
     def test_native(self):
         apple.validate()
-        for mac in [True, False]:
-            with self.subTest(mac=mac), tempfile.TemporaryDirectory() as directory:
+        for mac, mail in [(True, False), (False, False), (False, True)]:
+            with self.subTest(mac=mac, mail=mail), tempfile.TemporaryDirectory() as directory:
                 folder = Path(directory)
-                wrapper, app, export = project(folder, mac, True)
+                wrapper, app, export = archive.project(folder, mac, True, default_mail=mail)
                 self.assertEqual(read(export)["destination"], "export")
                 profiles = read(export)["provisioningProfiles"]
                 self.assertEqual(len(profiles), 2 if mac else 3)
@@ -64,11 +120,19 @@ class Build(unittest.TestCase):
                     self.assertEqual(props["CFBundleShortVersionString"], "2.1")
                     self.assertIn(props["CFBundleIdentifier"], profiles)
                     if name == app:
-                        self.assertEqual(props["CFBundleURLTypes"][0]["CFBundleURLSchemes"], [apple.BASE])
+                        schemes = {s for route in props["CFBundleURLTypes"] for s in route["CFBundleURLSchemes"]}
+                        self.assertEqual(schemes, {apple.BASE, "mailto", "webcal", "webcals"})
+                        self.assertIn("com.apple.ical.ics", props["CFBundleDocumentTypes"][0]["LSItemContentTypes"])
+                        if not mac:
+                            self.assertIs(props["CourierDefaultMailEnabled"], mail)
                         resources = root / ("Resources" if mac else "")
                         resources.mkdir(exist_ok=True)
                         (resources / "PrivacyInfo.xcprivacy").write_bytes((apple.RESOURCES / "PrivacyInfo.xcprivacy").read_bytes())
+                    else:
+                        self.assertNotIn("CFBundleURLTypes", props)
+                        self.assertNotIn("CourierDefaultMailEnabled", props)
                     ent = read(folder / (name + ".entitlements"))
+                    self.assertEqual(apple.MAIL_CLIENT in ent, mail and name == app)
                     ent["com.apple.developer.team-identifier"] = apple.TEAM
                     ent["com.apple.application-identifier" if mac else "application-identifier"] = apple.TEAM + "." + props["CFBundleIdentifier"]
                     grants[str(product)] = ent
@@ -77,6 +141,10 @@ class Build(unittest.TestCase):
                     apple.verify(bundle, release=True)
                     apple.verify(bundle)
                     service = bundle / ("Contents" if mac else "") / "PlugIns/CourierNotifications.appex"
+                    grants[str(service)][apple.MAIL_CLIENT] = True
+                    with self.assertRaisesRegex(SystemExit, "Unexpected default mail"):
+                        apple.verify(bundle, release=True)
+                    del grants[str(service)][apple.MAIL_CLIENT]
                     hidden = service.rename(service.with_suffix(".excluded"))
                     with self.assertRaisesRegex(SystemExit, "Missing required bundle"):
                         apple.verify(bundle)
