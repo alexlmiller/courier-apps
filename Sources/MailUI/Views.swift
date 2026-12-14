@@ -614,7 +614,7 @@ struct MessageView<Files: View>: View {
     var deleteDraft: (() -> Void)? = nil
     /// A name was picked: the contact view opens.
     var contact: (EmailAddress) -> Void = { _ in }
-    /// An earlier message of the conversation is shown above it, so its quoted history is folded under `•••`.
+    /// Only collapse history when an earlier message is available in the conversation.
     var foldsQuote = false
     var toggle: () -> Void = {}
     @ViewBuilder var attachments: () -> Files
@@ -622,14 +622,14 @@ struct MessageView<Files: View>: View {
     @State private var details = false
     /// Show Original from the message's menu: nil follows whether the mail is designed (`MailDocument.isDesigned`).
     @State private var originalPick: Bool?
-    /// `•••` was tapped: the quoted history shows.
-    @State private var showsQuote = false
+    @State private var showsFullMessage = false
+    @Environment(\.findHighlight) private var findHighlight
 
-    /// Designed mail keeps its sender's colors, on white in a card; written mail follows the app's appearance.
-    private var original: Bool {
-        guard let html = content?.html else { return false }
-        return originalPick ?? MailDocument.isDesigned(html)
+    private var reading: ReadingBody? {
+        content.map { ReadingBody.cached(id: message.id, body: $0, foldsQuote: foldsQuote) }
     }
+
+    private var original: Bool { originalPick ?? reading?.designed ?? false }
 
     var body: some View {
         #if os(macOS)
@@ -664,29 +664,30 @@ struct MessageView<Files: View>: View {
         return all.count > 1 ? "to \(first.displayName) and \(all.count - 1) more" : "to \(first.displayName)"
     }
 
-    /// The body as the conversation shows it: its quoted history folded unless `•••` was tapped. `folded`: there is
-    /// history to show.
-    private var shown: (html: String?, text: String, folded: Bool)? {
-        guard let content else { return nil }
-        guard foldsQuote, let fold = QuoteFolds.fold(id: message.id, content) else { return (content.html, content.text, false) }
-        return showsQuote ? (content.html, content.text, true) : (fold.html, fold.text, true)
+    /// Show the full part while searching, so a hit in a folded section can be highlighted.
+    @ViewBuilder private func page(_ reading: ReadingBody) -> some View {
+        let canFold = reading.hasFoldedContent && !original && !message.isDraft && message.listUnsubscribe == nil
+            && !QuotedHistory.isForwardSubject(message.subject) && (findHighlight ?? "").isEmpty
+        let expanded = !canFold || showsFullMessage
+        let onWhite = original || (reading.designedHistory && expanded && originalPick == nil)
+        let shown = reading.visible(expanded: expanded)
+        let mode: RemoteContent.Mode = images ? .images : .none
+        let document = reading.isHTML
+            ? MailDocument.html(shown, mode: mode, original: onWhite, designed: reading.designed || (reading.designedHistory && expanded))
+            : MailDocument.text(shown)
+        let placeholder = reading.isHTML ? message.preview : String(shown.prefix(20_000))
+        let key = message.id + (onWhite ? "#original" : "") + (expanded ? "" : "#folded")
+        // Keep the same WebView when a section opens. Only its remembered height changes keys.
+        let view = BodyView(document: document, mode: mode, key: key, placeholder: placeholder, onWhite: onWhite).id(message.id)
+        if onWhite {
+            view.padding(12)
+                .background(Theme.mailCard, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
+                .overlay(RoundedRectangle(cornerRadius: Metrics.cardRadius).strokeBorder(Theme.raisedEdge))
+        } else {
+            view
+        }
+        if canFold { messageToggle }
     }
-
-    /// Plain-text mail is escaped into the same locked-down page as HTML, so links and selection behave the same.
-    private var document: String? {
-        guard let shown else { return nil }
-        if let html = shown.html { return MailDocument.html(html, mode: images ? .images : .none, original: original) }
-        return MailDocument.text(shown.text)
-    }
-
-    /// What shows until the page has drawn: a text message's own text, or an HTML one's preview.
-    private var placeholder: String {
-        guard let shown, shown.html == nil else { return message.preview }
-        return String(shown.text.prefix(20_000))
-    }
-
-    /// The remembered page height for what is shown: the folded and the whole body differ.
-    private var bodyKey: String { showsQuote ? message.id + "#quote" : message.id }
 
     private var collapsed: some View {
         HStack(spacing: 12) {
@@ -790,18 +791,8 @@ struct MessageView<Files: View>: View {
                 }
             }
             if blocked { imagesStrip }
-            if let document {
-                if original {
-                    BodyView(document: document, mode: images ? .images : .none, key: bodyKey, placeholder: placeholder, onWhite: true)
-                        .id(bodyKey)
-                        .padding(12)
-                        .background(Theme.mailCard, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
-                        .overlay(RoundedRectangle(cornerRadius: Metrics.cardRadius).strokeBorder(Theme.raisedEdge))
-                } else {
-                    BodyView(document: document, mode: images ? .images : .none, key: bodyKey, placeholder: placeholder)
-                        .id(bodyKey)
-                }
-                if shown?.folded == true { quoteToggle }
+            if let reading {
+                page(reading)
             } else {
                 Text(message.preview).modifier(BodyFont()).foregroundStyle(Theme.secondary)
             }
@@ -863,9 +854,8 @@ struct MessageView<Files: View>: View {
         .onTapGesture { withAnimation(.snappy(duration: 0.2)) { details = false } }
     }
 
-    /// Gmail's `•••`: shows or hides the quoted history under the message's own words.
-    private var quoteToggle: some View {
-        Button { showsQuote.toggle() } label: {
+    private var messageToggle: some View {
+        Button { showsFullMessage.toggle() } label: {
             Image(systemName: "ellipsis")
                 .scaledFont(12, weight: .bold)
                 .foregroundStyle(Theme.secondary)
@@ -873,13 +863,16 @@ struct MessageView<Files: View>: View {
                 .background(Theme.fill, in: Capsule())
                 #if os(iOS)
                 .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                #else
+                .frame(minHeight: 22)
                 #endif
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(showsQuote ? "Hide quoted text" : "Show quoted text")
-        #if os(macOS)
-        .help(showsQuote ? "Hide quoted text" : "Show quoted text")
+        .accessibilityLabel(showsFullMessage ? "Collapse message" : "Show full message")
+        .accessibilityValue(showsFullMessage ? "Expanded" : "Collapsed")
+        #if os(iOS)
+        .padding(.vertical, -7)
         #endif
     }
 
@@ -1024,30 +1017,5 @@ public struct UndoToast: View {
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
         .transition(.move(edge: .bottom).combined(with: .opacity))
-    }
-}
-
-/// Each message's body with its quoted history folded (`QuotedHistory`), worked out once per body: a body is read
-/// again on every redraw of its conversation.
-@MainActor enum QuoteFolds {
-    private static var cache: [String: (body: MessageBody, fold: (html: String?, text: String)?)] = [:]
-
-    /// The folded body, or nil when the message has no quoted history to fold.
-    static func fold(id: String, _ body: MessageBody) -> (html: String?, text: String)? {
-        if let hit = cache[id], hit.body == body { return hit.fold }
-        let fold = make(body)
-        if cache.count > 200 { cache.removeAll() }
-        cache[id] = (body, fold)
-        return fold
-    }
-
-    /// The HTML is what is shown when there is some, so it alone decides; plain text otherwise.
-    nonisolated static func make(_ body: MessageBody) -> (html: String?, text: String)? {
-        if let html = body.html {
-            guard let folded = QuotedHistory.fold(html) else { return nil }
-            return (folded, QuotedHistory.split(body.text)?.own ?? body.text)
-        }
-        guard let split = QuotedHistory.split(body.text) else { return nil }
-        return (nil, split.own)
     }
 }

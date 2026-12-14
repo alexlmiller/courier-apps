@@ -1,9 +1,7 @@
 import Foundation
 @testable import MailCore
-@testable import MailUI
 import Testing
 
-/// A conversation shows each message's own words, its quoted history folded under `•••` (design.md "Reading").
 struct QuotedHistoryTests {
     // MARK: Plain text
 
@@ -21,11 +19,42 @@ struct QuotedHistoryTests {
         #expect(QuotedHistory.split(german)?.own == "Ja.")
     }
 
+    @Test func wrapsAttributionsWithoutChangingTheOriginalLineEndings() throws {
+        let own = "Café Friday? ☕️\r\nI can do three.\nSee you then."
+        for separator in ["\r\n", "\r", "\n"] {
+            let quote = ["", "", "On Fri, Dec 9,", "at 3 PM, Sam Lee", "<sam@example.org>", "wrote:", "",
+                         "\t> Where?", " > How about Friday?", ">> Previous note", ""].joined(separator: separator)
+            let split = try #require(QuotedHistory.split(own + quote))
+            #expect(split.own == own)
+            #expect(split.quote == quote)
+        }
+    }
+
+    @Test func foldsLocalizedAttributionsOnlyTogetherWithTheirQuote() {
+        for attribution in ["Le 9 déc., Sam a écrit\u{a0}:", "Em 9 de dez., Sam escreveu:",
+                            "El vie, 9 dic, Sam escribió:", "Il giorno 9 dicembre Sam ha scritto:",
+                            "Op 9 dec schreef Sam:", "2026年12月9日 Sam <sam@example.org> 写道："] {
+            let reply = "OK.\n\n" + attribution
+            #expect(QuotedHistory.split(reply + "\n> Lunch?")?.own == "OK.")
+            #expect(QuotedHistory.split(reply + "\nUnquoted answer.") == nil)
+        }
+    }
+
     @Test func foldsOutlookHeaders() throws {
         let outlook = "Approved.\n\n________________________________\nFrom: Sam Lee <sam@example.com>\nSent: Tuesday, December 9, 2026 3:00 PM\nTo: Dana\nSubject: RE: Budget\n\nCan you approve?"
         #expect(QuotedHistory.split(outlook)?.own == "Approved.")
         let original = "Done.\n\n-----Original Message-----\nFrom: Sam\nSent: Tuesday\nSubject: Task\n\nPlease do it"
         #expect(QuotedHistory.split(original)?.own == "Done.")
+    }
+
+    @Test func requiresOutlookHeadersAndKeepsForwardedSubjects() {
+        let german = "Ja.\n\n-----Ursprüngliche Nachricht-----\nVon: Sam\nGesendet: Freitag\nAn: Dana\nBetreff: AW: Mittagessen\nWo?"
+        let french = "Oui.\n\nDe\u{a0}: Sam\nEnvoyé : mardi\nÀ : Dana\nObjet : RE: Déjeuner\nOù ?"
+        #expect(QuotedHistory.split(german)?.own == "Ja.")
+        #expect(QuotedHistory.split(french)?.own == "Oui.")
+        #expect(QuotedHistory.split("FYI\n-----Original Message-----\nFROM: Sam\nDate: Monday\nSUBJECT:\tFwd: Plans\nBody") == nil)
+        #expect(QuotedHistory.split("Draft\n-----Original Message-----\nHere’s my suggestion.") == nil)
+        #expect(QuotedHistory.split("FYI\n-------- Mensaje reenviado --------\nDe: Sam\nFecha: Hoy\nAsunto: Reunión\n> Hola") == nil)
     }
 
     @Test func aForwardIsNewContent() {
@@ -49,6 +78,12 @@ struct QuotedHistoryTests {
         #expect(QuotedHistory.split("On Tue Sam wrote:\n> Lunch Friday?\nYes.") == nil)
     }
 
+    @Test func numericComparisonsAndInlineOutlookAnswersAreContent() {
+        #expect(QuotedHistory.split("Budget\n>= $500") == nil)
+        #expect(QuotedHistory.split("Capacity\n> 200 seats") == nil)
+        #expect(QuotedHistory.split("My notes\nFrom: Sam\nSent: Tue\nSubject: Dinner\n> When?\nAfter six.") == nil)
+    }
+
     @Test func nothingFoldsWithoutOwnWords() {
         #expect(QuotedHistory.split("On Tue Sam wrote:\n> Lunch Friday?") == nil)
         #expect(QuotedHistory.split("Plain message with no quote.") == nil)
@@ -70,13 +105,36 @@ struct QuotedHistoryTests {
         #expect(folded(html) == "<html><body><div>Yes.</div><div><br>")
     }
 
+    @Test func foldsTheAttributionOutsideTheQuoteIncludingLinksAndBreaks() {
+        let own = "<div>Oui, à bientôt ☕️</div>"
+        let apple = "<div>Le 9 déc.,<br><a href='mailto:sam@example.org'>Sam</a> a écrit&nbsp;:</div><br><blockquote type='cite'>Café ?</blockquote>"
+        let gmail = "<div class='gmail_attr'>On Friday, Sam wrote:<br></div><blockquote class='gmail_quote'>Coffee?</blockquote>"
+        let bare = "<p>On Friday, Sam wrote:</p><blockquote>Coffee?</blockquote>"
+        for history in [apple, gmail, bare] {
+            #expect(folded(own + history) == own)
+            #expect(folded(history) == nil)
+            #expect(folded(own + history + "<div>Another thought.</div>") == nil)
+        }
+    }
+
+    @Test func foldsCommonReplyWrappers() {
+        let own = "<p>Yes.</p>"
+        for history in ["<div id='yahoo_quoted_123'><div>Lunch?</div></div>",
+                        "<div class='moz-cite-prefix'>On Tue, Sam wrote:</div><blockquote type='cite'>Lunch?</blockquote>",
+                        "<div class='protonmail_quote'>Lunch?</div>",
+                        "<div id='divRplyFwdMsg'><b>Von:</b> Sam<br><b>Betreff:</b> AW: Mittagessen</div><div>Wo?</div>"] {
+            #expect(folded(own + history) == own)
+        }
+    }
+
     @Test func foldsOutlookFromTheRuleAboveItsHeader() {
         let web = "<div>Approved.</div><div id=\"appendonsend\"></div><hr><div id=\"divRplyFwdMsg\"><b>From:</b> Sam<br><b>Subject:</b> RE: Budget</div><div>Can you approve?</div>"
         #expect(folded(web) == "<div>Approved.</div>")
         let noAppend = "<div>Approved.</div><hr style=\"display:inline-block\"><div id=\"divRplyFwdMsg\"><b>From:</b> Sam</div><div>Can you approve?</div>"
         #expect(folded(noAppend) == "<div>Approved.</div>")
-        let desktop = "<p>Done.</p><div style=\"border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in\"><p><b>From:</b> Sam</p></div><p>Please do it</p>"
+        let desktop = "<p>Done.</p><div style=\"border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0in 0in 0in\"><p><b>From:</b> Sam<br><b>Sent:</b> Tuesday<br><b>Subject:</b> Task</p></div><p>Please do it</p>"
         #expect(folded(desktop) == "<p>Done.</p>")
+        #expect(folded("<p>Quote</p><div style='border-top:solid #E1E1E1 1pt'>From: $499</div><div>Total $599</div>") == nil)
     }
 
     @Test func htmlForwardsAndInlineAnswersStayWhole() {
@@ -99,12 +157,24 @@ struct QuotedHistoryTests {
         #expect(folded(html) == "<div>Yes.</div>")
     }
 
-    @Test func foldUsesTheHTMLWhenThereIsSome() throws {
-        let body = MessageBody(text: "Yes.\n\nOn Tue Sam wrote:\n> Lunch?", html: "<div>Yes.</div><blockquote type=\"cite\">Lunch?</blockquote>")
-        let fold = try #require(QuoteFolds.make(body))
-        #expect(fold.html == "<div>Yes.</div>")
-        #expect(fold.text == "Yes.")
-        #expect(QuoteFolds.make(MessageBody(text: "Yes.\n\nOn Tue Sam wrote:\n> Lunch?", html: "<div>Yes.</div>")) == nil)
-        #expect(QuoteFolds.make(MessageBody(text: "Yes.\n\nOn Tue Sam wrote:\n> Lunch?", html: nil))?.text == "Yes.")
+    @Test func keepsInlineAnswersInsideAGmailWrapper() {
+        let start = "<div>My notes</div><div class='gmail_quote'><div class='gmail_attr'>On Tuesday, Sam wrote:</div>"
+        let question = "<blockquote class='gmail_quote'>Lunch?</blockquote>"
+        #expect(folded(start + "<p>Yes, please proceed.</p>" + question + "</div>") == nil)
+        #expect(folded(start + question + "<div>Sure</div>" + question + "</div>") == nil)
+        #expect(folded(start + question + "<img src='cid:answer'></div>") == nil)
+        #expect(folded(start + question + "<br>&nbsp;</div>") == "<div>My notes</div>")
+    }
+
+    @Test func keepsForwardsMalformedQuotesAndUnrelatedDesignElements() {
+        let lead = "<div>FYI</div>"
+        for rest in ["<div>Begin forwarded message:</div><blockquote type='cite'>Please review.</blockquote>",
+                     "<hr><div id='divRplyFwdMsg'><b>Von:</b> Sam<br><b>Betreff:</b> WG: Rechnung</div><p>Text</p>",
+                     "<div style='border-top: solid #E1E1E1 1pt'><b>Order total</b> $9</div>",
+                     "<div id='appendonsend'></div><div>My last line</div>",
+                     "<blockquote type='cite'>Lunch?<div>Another thought.</div>",
+                     "<blockquote type='cite'>Lunch?</blockquote><img src='cid:reply'>"] {
+            #expect(folded(lead + rest) == nil)
+        }
     }
 }
