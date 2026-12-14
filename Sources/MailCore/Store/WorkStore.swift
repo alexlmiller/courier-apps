@@ -37,6 +37,21 @@ public struct Draft: Sendable, Hashable, Identifiable, Codable {
     public var discarded: Bool? = nil
     /// Files sent with the message by reference to blobs already on the server, such as a forward's attachments.
     public var attachments: [DraftAttachment]? = nil
+    /// Composer file IDs stay stable across autosaves and send fingerprints. Each saved MIME
+    /// revision gives the same files new part IDs, independent of the original upload's expiry.
+    var fileBlobs: [String: String]?
+    struct FileRefresh: Codable, Hashable, Sendable {
+        let emailId: String
+        let files: [DraftAttachment]
+    }
+    /// A committed create awaiting its attachment IDs. Resume this read before replacing any copy.
+    var fileRefresh: FileRefresh?
+
+    mutating func refreshFiles(from emailId: String, files: [DraftAttachment]?) {
+        fileRefresh = files.flatMap { $0.isEmpty ? nil : FileRefresh(emailId: emailId, files: $0) }
+        if fileRefresh == nil { fileBlobs = nil }
+    }
+
     /// The email this draft forwards.
     public var forwardOf: String? = nil
     /// Formatting over UTF-16 ranges of `body` (design.md "Composing"). Nil: plain text.
@@ -92,7 +107,7 @@ public struct Draft: Sendable, Hashable, Identifiable, Codable {
         self.staleEmailIds = []
     }
 
-    public var isSynced: Bool { serverEmailId != nil && syncedRevision == revision }
+    public var isSynced: Bool { serverEmailId != nil && syncedRevision == revision && fileRefresh == nil }
     /// Everyone the message goes to.
     public var hasRecipients: Bool { !to.isEmpty || !cc.isEmpty || !(bcc ?? []).isEmpty }
     /// What the user wrote is the same: identity, recipients, subject, text, threading and tracking choice.
@@ -264,6 +279,12 @@ public final class WorkStore: Sendable {
                 // The same text again is not a new revision (a close or a send saves what is already stored).
                 if existing.sameContent(as: draft) { return true }
                 d.serverEmailId = existing.serverEmailId
+                d.fileBlobs = existing.fileBlobs
+                d.fileRefresh = existing.fileRefresh
+                if existing.isSynced, existing.fileBlobs == nil, let emailId = existing.serverEmailId {
+                    // A revision saved by a build that still referenced uploads or an earlier Email.
+                    d.refreshFiles(from: emailId, files: existing.attachments)
+                }
                 d.sharedDraftKey = existing.sharedDraftKey
                 d.syncedRevision = existing.syncedRevision
                 d.revision = existing.revision + 1
@@ -286,6 +307,29 @@ public final class WorkStore: Sendable {
             d.updatedAt = Date()
             try Self.write(d, db)
             return true
+        }
+    }
+
+    /// Called only on confirmed cancellation. A plain JMAP send already retired its local ID.
+    /// Keep that tombstone so a late save from the original composer stays harmless.
+    func reopenCanceled(_ sent: Draft, emailId: String, submissionId: String, filed: Bool) throws -> Draft {
+        try pool.write { db in
+            let existing = try Self.draft(sent.id, db)
+            var draft = existing ?? Self.unsynced(sent)
+            if existing == nil {
+                draft.sharedDraftKey = sent.sharedDraftKey
+                draft.refreshFiles(from: emailId, files: sent.attachments)
+                draft.serverEmailId = filed ? emailId : nil
+                draft.syncedRevision = filed ? draft.revision : nil
+            } else if !filed, draft.serverEmailId == emailId {
+                // The cancel succeeded but the move failed. Never send a non-draft Email.
+                draft.serverEmailId = nil
+                draft.syncedRevision = nil
+            }
+            draft.updatedAt = Date()
+            try Self.write(draft, db)
+            try db.execute(sql: "DELETE FROM send_intent WHERE submission_id = ? AND draft_id = ?", arguments: [submissionId, sent.id])
+            return draft
         }
     }
 

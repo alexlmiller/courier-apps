@@ -56,9 +56,9 @@ public struct ContactView: View {
                 }
                 Rectangle().fill(Theme.hairline).frame(height: 1).padding(.top, 22)
                 HStack {
-                    Text("Always load images").scaledFont(Self.body)
+                    Text("Load images from verified domains").scaledFont(Self.body)
                     Spacer(minLength: 8)
-                    Toggle("Always load images", isOn: Binding(
+                    Toggle("Load images from verified domains", isOn: Binding(
                         get: { model.alwaysLoadsImages(address.email) },
                         set: { model.setAlwaysLoadImages(address.email, $0) }))
                         .labelsHidden().toggleStyle(.switch).tint(Theme.switchOn)

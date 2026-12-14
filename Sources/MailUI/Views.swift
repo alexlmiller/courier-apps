@@ -884,13 +884,14 @@ struct MessageView<Files: View>: View {
     }
 
     private var imagesStrip: some View {
-        HStack(spacing: 6) {
+        let verified = message.dmarc?.lowercased() == "pass" && message.from.count == 1
+        return HStack(spacing: 6) {
             #if os(macOS)
-            Text("Images not loaded ·").foregroundStyle(Theme.secondary)
+            Text(verified ? "Images not loaded ·" : "Sender unverified ·").foregroundStyle(Theme.secondary)
             Button("Load images", action: loadImages).buttonStyle(.plain).foregroundStyle(Theme.accent).help("⇧L")
             Spacer()
             #else
-            Text("Remote images not loaded").foregroundStyle(Theme.secondary)
+            Text(verified ? "Remote images not loaded" : "Sender unverified").foregroundStyle(Theme.secondary)
             Text("·").foregroundStyle(Theme.secondary)
             Button("Load images", action: loadImages).buttonStyle(.plain).foregroundStyle(Theme.accent).fontWeight(.medium)
             Spacer()

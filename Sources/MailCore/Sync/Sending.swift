@@ -113,6 +113,9 @@ extension AccountContext {
             }
         }
 
+        if let refresh = start.fileRefresh, !start.isDiscarded {
+            try await refreshDraftFiles(id, refresh, account: acct)
+        }
         guard var d = try work.draft(id) else { return nil }
         if d.isDiscarded || d.isSynced {
             let hadStale = !d.staleEmailIds.isEmpty
@@ -170,7 +173,8 @@ extension AccountContext {
         if let bcc = d.bcc, !bcc.isEmpty { create["bcc"] = try .from(bcc) }
         if let files = d.attachments, !files.isEmpty {
             create["attachments"] = .array(files.map { f in
-                .object(["blobId": .string(f.blobId), "type": .string(f.type), "name": .string(f.name), "disposition": .string("attachment")])
+                .object(["blobId": .string(d.fileBlobs?[f.blobId] ?? f.blobId), "type": .string(f.type),
+                         "name": .string(f.name), "disposition": .string("attachment")])
             })
         }
         if let r = d.inReplyTo { create["inReplyTo"] = [.string(r)] }
@@ -200,7 +204,7 @@ extension AccountContext {
         // A draft discarded while the request was out gets the new copy queued for removal instead.
         // An older version a send may have delivered is let go, never destroyed.
         let delivered = try work.deliveredMaybe(id)
-        try work.mutate(id) { stored in
+        let saved = try work.mutate(id) { stored in
             stored.pendingMessageId = nil
             stored.pendingSince = nil
             if stored.isDiscarded {
@@ -209,6 +213,7 @@ extension AccountContext {
                 if let old = stored.serverEmailId, !delivered.contains(old) { stored.staleEmailIds.append(old) }
                 stored.serverEmailId = newId
                 stored.syncedRevision = version
+                stored.refreshFiles(from: newId, files: d.attachments)
             }
             if let old = replaces, stored.staleEmailIds.contains(old) {
                 if stored.draftReplacedBy == nil { stored.draftReplacedBy = [:] }
@@ -218,6 +223,9 @@ extension AccountContext {
         emit(.draftsChanged)
         // Suspended (a suspend's flush uploading it), the resume syncs.
         requestSyncIfAwake()
+        if let refresh = saved?.fileRefresh, saved?.isDiscarded == false {
+            try await refreshDraftFiles(id, refresh, account: acct)
+        }
         try await destroyStale(id)
         if let after = try work.draft(id), after.isDiscarded, after.staleEmailIds.isEmpty {
             try work.finish(id, reason: "discarded")
@@ -225,6 +233,31 @@ extension AccountContext {
             return nil
         }
         return try work.draft(id)
+    }
+
+    private func refreshDraftFiles(_ id: String, _ refresh: Draft.FileRefresh, account: JSONValue) async throws {
+        var request = RequestBuilder()
+        let get = request.add("Email/get", ["accountId": account, "ids": [.string(refresh.emailId)],
+                                             "properties": ["id", "attachments"]])
+        let result = try await client.call(request).result(get, as: GetDTO<EmailBodyDTO>.self)
+        guard let parts = result.list.first(where: { $0.id == refresh.emailId })?.attachments,
+              parts.count == refresh.files.count else {
+            throw SendError.draftNotSaved("Couldn't verify the saved attachments. The prior copy was kept.")
+        }
+        var blobs: [String: String] = [:]
+        for (file, part) in zip(refresh.files, parts) {
+            guard let blob = part.blobId, !blob.isEmpty, part.name == nil || part.name == file.name,
+                  part.size == nil || file.size == 0 || part.size == file.size else {
+                throw SendError.draftNotSaved("Check the saved attachments in Drafts.")
+            }
+            blobs[file.blobId] = blob
+        }
+        try work.mutate(id) { stored in
+            guard stored.fileRefresh == refresh else { return }
+            stored.fileBlobs = blobs
+            stored.fileRefresh = nil
+        }
+        emit(.draftsChanged)
     }
 
     /// Destroys older versions, but only those still drafts in Drafts: one another client sent (or filed) since is not
@@ -454,31 +487,56 @@ extension AccountContext {
         try await tracked { try await self.send(draftId: draftId, replacing: nil, holdFor: holdFor) }
     }
 
-    /// Cancels a delayed `EmailSubmission` before its `HOLDFOR` window expires. Returns true when canceled,
-    /// false when the server already released it (`cannotUnsend`).
-    public func cancelSend(submissionId: String) async throws -> Bool {
-        guard !closed else { return false }
+    /// Cancel and reverse the filing in the same submission request. A server can accept
+    /// cancellation but reject the implicit Email/set, so check both results separately.
+    private func cancel(_ submissionId: String) async throws -> JSONValue? {
+        guard !closed else { return nil }
         let acct = JSONValue.string(try await client.accountId())
-        var b = RequestBuilder()
-        let set = b.add("EmailSubmission/set", [
+        var args: [String: JSONValue] = [
             "accountId": acct,
             "update": [submissionId: ["undoStatus": .string("canceled")]],
-        ])
-        let res = try await client.call(b).result(set)
-        if res["updated"]?[submissionId] != nil {
-            if let intent = try work.intents().first(where: { $0.submissionId == submissionId }) {
-                try resolveSendDone(intent.id, restore: true)
-                try work.deleteIntent(intent.id)
-                emit(.sendsChanged)
-                emit(.draftsChanged)
+        ]
+        if let drafts = try mail.read({ try $0.mailboxId(role: "drafts") }) {
+            var patch: [String: JSONValue] = ["keywords/$draft": true, "mailboxIds/\(drafts)": true]
+            if let sent = try mail.read({ try $0.mailboxId(role: "sent") }) {
+                patch["mailboxIds/\(sent)"] = .null
             }
-            requestSync()
-            return true
+            args["onSuccessUpdateEmail"] = [submissionId: .object(patch)]
         }
-        if let err = res["notUpdated"]?[submissionId]?["type"]?.string, err == "cannotUnsend" || err == "notFound" {
-            return false
+        var b = RequestBuilder()
+        let set = b.add("EmailSubmission/set", args)
+        let response = try await client.call(b)
+        let res = try response.result(set)
+        guard res["updated"]?[submissionId] != nil else {
+            let type = res["notUpdated"]?[submissionId]?["type"]?.string
+            if type == "cannotUnsend" || type == "notFound" { return nil }
+            throw JMAPError.badResponse("Couldn't confirm cancellation. Check Sent before trying again.")
         }
-        return false
+        return response.all(set).first { $0.name == "Email/set" }?.args["updated"] ?? .null
+    }
+
+    /// A confirmed cancellation can reopen even a local draft retired by a standard JMAP send.
+    public func cancelAndReopen(submissionId: String, emailId: String, draft: Draft) async throws -> Draft? {
+        guard let filed = try await cancel(submissionId) else { return nil }
+        let intent = try work.intents().first { $0.submissionId == submissionId }
+        let restored = try work.reopenCanceled(draft, emailId: emailId, submissionId: submissionId, filed: filed[emailId] != nil)
+        if let intent { try resolveSendDone(intent.id, restore: true) }
+        emit(.sendsChanged)
+        emit(.draftsChanged)
+        requestSync()
+        return restored
+    }
+
+    public func cancelSend(submissionId: String) async throws -> Bool {
+        guard try await cancel(submissionId) != nil else { return false }
+        if let intent = try work.intents().first(where: { $0.submissionId == submissionId }) {
+            try resolveSendDone(intent.id, restore: true)
+            try work.deleteIntent(intent.id)
+            emit(.sendsChanged)
+            emit(.draftsChanged)
+        }
+        requestSync()
+        return true
     }
 
     /// Runs a send the user asked for as a task the account knows of, so `stopWork` and `close` can cancel it and wait

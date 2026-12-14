@@ -19,6 +19,7 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
         var to: [String] = ["me@example.test"]
         var messageId: String
         var body: String
+        var truncated = false
         var listId: String?
         var attachments: [FakeAttachment] = []
         /// The triage extension's `triage` property, returned only when asked for.
@@ -858,11 +859,12 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
                     s.nextId += 1
                     let id = "s\(s.nextId)"
                     s.submissions[id] = (emailId, v["identityId"]?.string ?? "")
-                    if s.outbound { s.sendStates[id] = ("queued", nil, nil) }
+                    let delayed = s.maxDelayedSend > 0 && v["envelope"]?["mailFrom"]?["parameters"]?["HOLDFOR"] != nil
+                    if s.outbound || delayed { s.sendStates[id] = ("queued", nil, nil) }
                     if s.tracking, v["track"] == true { s.tracked.insert(id) }
                     for k in keys { s.idempotency[k] = id }
                     Self.log(&s, "EmailSubmission", id)
-                    created[cid] = ["id": .string(id), "undoStatus": s.outbound ? "pending" : "final"]
+                    created[cid] = ["id": .string(id), "undoStatus": s.outbound || delayed ? "pending" : "final"]
                     createdIds[cid] = id
                 }
                 // RFC 8621 section 7.5: only `undoStatus: canceled` may be set, and only while the send can be stopped
@@ -893,7 +895,8 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
                 if let onSuccess = args["onSuccessUpdateEmail"]?.object {
                     var update: [String: JSONValue] = [:]
                     for (ref, patch) in onSuccess {
-                        guard let id = createdIds[String(ref.dropFirst())], let sub = s.submissions[id] else { continue }
+                        let resolved = ref.hasPrefix("#") ? createdIds[String(ref.dropFirst())] : (updated[ref] != nil ? ref : nil)
+                        guard let id = resolved, let sub = s.submissions[id] else { continue }
                         update[sub.emailId] = patch
                     }
                     out.append(("Email/set", Self.emailSet(&s, ["update": .object(update)])))
@@ -1303,7 +1306,7 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
             "messageId": [.string(e.messageId)], "preview": .string(String(e.body.prefix(80))), "size": .number(Double(size)),
             "hasAttachment": .bool(hasAttachment(e)), "header:List-Id:asText": e.listId.map(JSONValue.string) ?? .null, "triage": e.triage ?? .null,
             "textBody": [["partId": "1", "type": type]], "htmlBody": [["partId": "1", "type": type]],
-            "bodyValues": ["1": ["value": .string(e.body), "isTruncated": false]],
+            "bodyValues": ["1": ["value": .string(e.body), "isTruncated": .bool(e.truncated)]],
             "attachments": .array(e.attachments.enumerated().map { i, a in
                 ["partId": .string("a\(i)"), "blobId": .string("att-\(e.id)-\(i)"), "type": .string(a.type),
                  "name": a.name.map(JSONValue.string) ?? .null, "size": .number(Double(a.data.count)),
@@ -1329,12 +1332,31 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
                 notCreated[cid] = ["type": "invalidProperties", "properties": ["mailboxIds"]]
                 continue
             }
+            // Each revision owns its own part blobs. Destroying a message retires its blob IDs.
+            var files: [FakeAttachment] = []
+            for file in v["attachments"]?.array ?? [] {
+                let blob = file["blobId"]?.string
+                var data = s.uploads.first { $0.blobId == blob }?.data
+                if data == nil {
+                    for email in s.emails.values {
+                        for (i, part) in email.attachments.enumerated() where "att-\(email.id)-\(i)" == blob {
+                            data = part.data
+                        }
+                    }
+                }
+                guard let data else {
+                    notCreated[cid] = ["type": "invalidProperties", "properties": ["attachments"]]
+                    break
+                }
+                files.append(FakeAttachment(name: file["name"]?.string, type: file["type"]?.string ?? "application/octet-stream", data: data))
+            }
+            if notCreated[cid] != nil { continue }
             s.emails[id] = Email(
                 id: id, threadId: "t\(s.nextId)", mailboxIds: Set(v["mailboxIds"]?.object?.keys ?? [:].keys),
                 keywords: Set(v["keywords"]?.object?.keys ?? [:].keys), receivedAt: Date(),
                 subject: v["subject"]?.string ?? "", from: v["from"]?.array?.first?["email"]?.string ?? "me@example.test",
                 to: v["to"]?.array?.compactMap { $0["email"]?.string } ?? [],
-                messageId: v["messageId"]?.array?.first?.string ?? "\(id)@example.test", body: body)
+                messageId: v["messageId"]?.array?.first?.string ?? "\(id)@example.test", body: body, attachments: files)
             s.createArgs[id] = v
             log(&s, "Email", id)
             created[cid] = ["id": .string(id), "threadId": .string("t\(s.nextId)"), "blobId": .string("b-\(id)")]

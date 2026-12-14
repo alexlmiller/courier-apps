@@ -73,6 +73,7 @@ public final class AccountModel: Identifiable {
     public struct PendingUndoSend: Identifiable, Equatable, Sendable {
         public let id: String
         public let submissionId: String
+        public let emailId: String
         public let draft: Draft
     }
 
@@ -611,10 +612,9 @@ public final class AccountModel: Identifiable {
         drafts = all.filter { !out.contains($0.id) }
         remarkDrafts()
         draftSubjects = Dictionary(all.map { ($0.id, $0.subject) }, uniquingKeysWith: { a, _ in a })
-        var unavailable = Set(stored.filter(\.isDiscarded).flatMap { $0.staleEmailIds + [$0.serverEmailId].compactMap { $0 } })
-        for d in all where out.contains(d.id) {
+        var unavailable = Set(stored.flatMap(\.staleEmailIds))
+        for d in stored where d.isDiscarded || out.contains(d.id) {
             if let id = d.serverEmailId { unavailable.insert(id) }
-            unavailable.formUnion(d.staleEmailIds)
         }
         unavailableServerDraftIds = unavailable
     }
@@ -1237,7 +1237,15 @@ public final class AccountModel: Identifiable {
 
     /// The user loaded the message's images, or always loads its sender's (the contact view's switch).
     public func showsImages(_ id: String) -> Bool {
-        imagesShown.contains(id) || messages.first { $0.id == id }?.from.contains { imageSenders.contains($0.email.lowercased()) } == true
+        if imagesShown.contains(id) { return true }
+        guard let message = messages.first(where: { $0.id == id }) else { return false }
+        return Self.permitsRemoteImages(message, trusted: imageSenders, mailboxes: mailboxes)
+    }
+
+    nonisolated static func permitsRemoteImages(_ message: MessageSummary, trusted: Set<String>, mailboxes: [MailboxInfo]) -> Bool {
+        guard message.dmarc?.lowercased() == "pass", message.from.count == 1,
+              trusted.contains(message.from[0].email.lowercased()), !message.mailboxIds.isEmpty else { return false }
+        return message.mailboxIds.allSatisfy { id in mailboxes.contains { $0.id == id && $0.role != "junk" } }
     }
 
     /// Senders whose remote images load without asking, on this device.
@@ -1640,6 +1648,12 @@ public final class AccountModel: Identifiable {
         activeThreadDraft() != nil || serverDraftMessage() != nil
     }
 
+    nonisolated static func draftEditWarning(_ body: MessageBody) -> String? {
+        if body.truncated { return "Only part of this draft downloaded. Open the full draft before editing." }
+        if body.html != nil { return "Editing here would remove formatting. Use the app that created this draft." }
+        return nil
+    }
+
     /// Opens an existing server-synced draft for editing, reusing its local `work.sqlite` draft if one already tracks
     /// `message.id`, or adopting it into `work.sqlite` with `serverEmailId = message.id` and `syncedRevision = 0`.
     /// Downloads the full body first if not already cached so editing never truncates the draft to its preview.
@@ -1656,11 +1670,15 @@ public final class AccountModel: Identifiable {
             if isThreadReply { replyThreads[existing.id] = message.threadId }
             return existing
         }
-        if storedDrafts.contains(where: { $0.isDiscarded && ($0.staleEmailIds.contains(message.id) || $0.serverEmailId == message.id) }) {
+        if storedDrafts.contains(where: { $0.staleEmailIds.contains(message.id) || ($0.isDiscarded && $0.serverEmailId == message.id) }) {
             return nil
         }
-        guard let body = await body(of: message) else {
+        guard let body = await body(of: message, requireCurrent: true), !message.hasAttachment || !body.attachments.isEmpty else {
             lastError = "This draft couldn't be downloaded. Try again online."
+            return nil
+        }
+        if let warning = Self.draftEditWarning(body) {
+            lastError = warning
             return nil
         }
         let text = body.text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
@@ -1852,12 +1870,15 @@ public final class AccountModel: Identifiable {
 
     /// A message's body, downloaded first when the stored one isn't current. The open thread's is used only when the
     /// stored body is current, not an older one still shown while the whole message is fetched.
-    private func body(of last: MessageSummary) async -> MessageBody? {
+    private func body(of last: MessageSummary, requireCurrent: Bool = false) async -> MessageBody? {
         let mail = context.mail
         let stored = (try? mail.read { try $0.body(last.id) }) ?? nil
-        if stored?.isCurrent == true, let b = bodies[last.id] { return b }
+        if !requireCurrent, stored?.isCurrent == true, let b = bodies[last.id] { return b }
         if stored?.isCurrent != true { try? await context.fetchBody(last.id) }
-        return await Task.detached { (try? mail.read { try $0.body(last.id) })??.decode() }.value
+        return await Task.detached { () -> MessageBody? in
+            guard let body = try? mail.read({ try $0.body(last.id) }), !requireCurrent || body.isCurrent else { return nil }
+            return body.decode()
+        }.value
     }
 
     /// The newest message of a thread that is not a draft, and its text. The open thread's are loaded already;
@@ -2104,14 +2125,10 @@ public final class AccountModel: Identifiable {
         let ctx = context
         Task {
             do {
-                let canceled = try await ctx.cancelSend(submissionId: pending.submissionId)
-                if canceled {
-                    var restored = pending.draft
-                    restored.serverEmailId = nil
-                    restored.revision += 1
-                    try? await ctx.saveDraftLocally(restored)
+                if let restored = try await ctx.cancelAndReopen(submissionId: pending.submissionId, emailId: pending.emailId,
+                                                                draft: pending.draft) {
                     reloadWork()
-                    show(notice: "Send canceled")
+                    show(notice: restored.serverEmailId == nil ? "Send canceled. The copy in Sent couldn't be moved." : "Send canceled")
                     reopen(restored)
                 } else {
                     show(notice: "Already sent")
@@ -2139,7 +2156,7 @@ public final class AccountModel: Identifiable {
                 replyThreads[d.id] = nil
                 if let delay, let subId = intent.submissionId,
                    await context.maxDelayedSend() >= delay {
-                    let pending = PendingUndoSend(id: intent.id, submissionId: subId, draft: d)
+                    let pending = PendingUndoSend(id: intent.id, submissionId: subId, emailId: intent.emailId, draft: d)
                     undoSend = pending
                     undoSendTask?.cancel()
                     undoSendTask = Task {
