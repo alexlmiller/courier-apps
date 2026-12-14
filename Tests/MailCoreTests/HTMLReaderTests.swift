@@ -104,6 +104,17 @@ struct HTMLReaderTests {
         #expect(MailDocument.zoomed(MailDocument.text("Hi"), by: 1.3).hasPrefix(RemoteContent.cspTag(.none)))
     }
 
+    @MainActor @Test func provisionalWidthDoesNotShrinkTheMessageBeforeLayout() {
+        for width: CGFloat in [330, 354] {
+            let provisional = MailWebView.fit(contentWidth: 980, contentHeight: 0, viewWidth: width, pageWidth: width, zoom: 1)
+            #expect(provisional.zoom == 1)
+            #expect(provisional.height == 0)
+            let drawn = MailWebView.fit(contentWidth: width, contentHeight: 140, viewWidth: width, pageWidth: width, zoom: provisional.zoom)
+            #expect(drawn.zoom == 1)
+            #expect(drawn.height == 144)
+        }
+    }
+
     @MainActor @Test func aZoomedPageFitsAsFarAsAPlainOne() {
         // 600 px of table is 780 px at a text zoom of 1.3: fitted, it ends at the same scale on screen.
         let plain = MailWebView.fit(contentWidth: 600, contentHeight: 100, viewWidth: 354, pageWidth: 354, zoom: 1)

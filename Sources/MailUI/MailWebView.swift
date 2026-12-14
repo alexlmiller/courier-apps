@@ -110,6 +110,9 @@ public struct MailWebView: PlatformViewRepresentable {
     /// out at, which is the view's at `zoom` once WebKit has applied it.
     static func fit(contentWidth: CGFloat, contentHeight: CGFloat, viewWidth: CGFloat, pageWidth: CGFloat = 0, zoom: CGFloat,
                     textZoom: CGFloat = 1) -> (zoom: CGFloat, height: CGFloat) {
+        // Before layout WebKit can report its default 980px width with no content yet.
+        // Don't shrink the message or count the height padding until there is a layout.
+        guard contentHeight > 0 else { return (zoom, 0) }
         var z = zoom
         let laidOut = pageWidth > 0 ? pageWidth : viewWidth / zoom
         if viewWidth > 0, contentWidth > laidOut + 12 { z = max(min(viewWidth / contentWidth, 1), minZoom / textZoom) }
