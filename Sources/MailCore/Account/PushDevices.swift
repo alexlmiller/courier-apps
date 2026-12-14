@@ -100,7 +100,7 @@ extension AccountContext {
         if mode == "direct" {
             return (cap["encrypted"]?.bool == true, environment != nil && cap["direct"]?.bool == true && cap["encrypted"]?.bool == true)
         }
-        return (true, cap["enabled"]?.bool ?? false)
+        return (true, false)
     }
 
     /// Whether the account's server sends event alerts (`Capability.calendar` with `eventAlerts`). Nil while the

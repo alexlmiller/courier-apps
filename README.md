@@ -17,7 +17,7 @@ Edits stay on this device. Remove the sample account to delete them.
 Copy the server address or scan the QR code on iPhone. Sign in with your own login and
 passkey. Shared inboxes appear automatically. App passwords sync mail only.
 
-[Download the app source](https://github.com/alexlmiller/courier-apps/releases/tag/v1.0.0-beta.2).
+[Download the app source](https://github.com/alexlmiller/courier-apps/releases/tag/v1.0.0-beta.3).
 Open the extracted folder in Codex or Claude Code and paste this prompt.
 
 ```text
@@ -79,13 +79,12 @@ or scan it on iPhone. Check the hostname before you sign in.
 ```sh
 export COURIER_BUNDLE_ID=org.example.courier
 COURIER_AD_HOC=1 scripts/build-mac-app.sh --debug
-scripts/build-ios-app.sh --run "iPhone Duo"
+scripts/build-ios-app.sh --run
 python3 -B scripts/test_apple_build.py
 ```
 
-If the simulator opens in the background, choose **Xcode → Open Developer Tool →
-[Device Hub](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub)**
-and select **iPhone Duo**.
+The script prefers a booted iPhone. Pass `--run "Simulator Name"` or a UDID to pick one.
+If needed, [create a simulator in Xcode](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub).
 
 These builds need no Apple team.
 For a persistent local Mac signature, set `COURIER_LOCAL_IDENTITY`. The standard Mac script

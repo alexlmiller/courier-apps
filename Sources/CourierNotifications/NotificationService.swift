@@ -37,6 +37,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             content.title = text["title"] ?? "Courier"
             content.subtitle = text["subtitle"] ?? ""
             content.body = text["body"] ?? ""
+            content.badge = aps["badge"] as? NSNumber
+            switch aps["interruption-level"] as? String {
+            case "passive": content.interruptionLevel = .passive
+            case "time-sensitive": content.interruptionLevel = .timeSensitive
+            default: content.interruptionLevel = .active
+            }
             content.categoryIdentifier = aps["category"] as? String ?? ""
             content.threadIdentifier = aps["thread-id"] as? String ?? ""
             if let sound = aps["sound"] as? String {

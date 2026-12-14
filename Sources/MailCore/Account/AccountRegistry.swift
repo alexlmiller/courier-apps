@@ -311,59 +311,89 @@ public enum RemovalError: Error, Sendable {
 }
 
 enum Keychain {
-    /// Updates the item in place, or adds it: a failed write never leaves the account with no stored grant.
-    static func set(_ value: String, service: String, account: String) throws {
-        let match: [String: Any] = [
+    // Local ad-hoc builds and SwiftPM tests have no application identifier.
+    private static let protected: Bool = {
+        #if os(macOS)
+        guard let task = SecTaskCreateFromSelf(nil) else { return false }
+        return SecTaskCopyValueForEntitlement(task, "com.apple.application-identifier" as CFString, nil) is String
+        #else
+        return true
+        #endif
+    }()
+
+    static func query(service: String, account: String, protected: Bool) -> [String: Any] {
+        var match: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        let updated = SecItemUpdate(match as CFDictionary, [kSecValueData as String: Data(value.utf8)] as CFDictionary)
-        if updated == errSecSuccess { return }
-        guard updated == errSecItemNotFound else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(updated)) }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: Data(value.utf8),
-            // This device only: a backup restored elsewhere carries no token, so revoking a device is enough.
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecAttrSynchronizable as String: false,
-        ]
-        let status = SecItemAdd(query as CFDictionary, nil)
-        guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        #if os(macOS)
+        match[kSecUseDataProtectionKeychain as String] = protected
+        #endif
+        return match
     }
 
-    static func get(service: String, account: String) -> String? { (try? read(service: service, account: account)) ?? nil }
+    /// Update in place so a failed write never removes a usable grant.
+    static func set(_ value: String, service: String, account: String) throws {
+        var match = query(service: service, account: account, protected: protected)
+        let data = Data(value.utf8)
+        let updated = SecItemUpdate(match as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else { throw KeychainError.status(updated) }
+        match[kSecValueData as String] = data
+        match[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        match[kSecAttrSynchronizable as String] = false
+        let status = SecItemAdd(match as CFDictionary, nil)
+        guard status == errSecSuccess else { throw KeychainError.status(status) }
+    }
 
-    /// Nil only when there is no item; another failure (the Keychain locked, say) throws, so a grant that is there is
-    /// never taken for none.
-    static func read(service: String, account: String) throws -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
+    static func get(service: String, account: String) -> String? { try? read(service: service, account: account) }
+
+    private static func lookup(_ match: [String: Any]) throws -> String? {
+        var query = match
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &out)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = out as? Data else { throw KeychainError.status(status) }
-        return String(data: data, encoding: .utf8)
+        guard let value = String(data: data, encoding: .utf8) else { throw KeychainError.status(errSecDecode) }
+        return value
+    }
+
+    /// Migrate only a missing item. A locked keychain or a failed write leaves the original intact.
+    static func read(service: String, account: String) throws -> String? {
+        let match = query(service: service, account: account, protected: protected)
+        if let value = try lookup(match) { return value }
+        #if os(macOS)
+        if protected {
+            let legacy = query(service: service, account: account, protected: false)
+            guard let value = try lookup(legacy) else { return nil }
+            // Add only. A concurrent token refresh must win over this older credential.
+            var copy = match
+            copy[kSecValueData as String] = Data(value.utf8)
+            copy[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            copy[kSecAttrSynchronizable as String] = false
+            let status = SecItemAdd(copy as CFDictionary, nil)
+            guard status == errSecSuccess || status == errSecDuplicateItem else { throw KeychainError.status(status) }
+            guard let saved = try lookup(match) else { throw KeychainError.status(errSecItemNotFound) }
+            try remove(legacy)
+            return saved
+        }
+        #endif
+        return nil
+    }
+
+    private static func remove(_ match: [String: Any]) throws {
+        let status = SecItemDelete(match as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError.status(status) }
     }
 
     static func delete(service: String, account: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
-        }
+        #if os(macOS)
+        if protected { try remove(query(service: service, account: account, protected: false)) }
+        #endif
+        try remove(query(service: service, account: account, protected: protected))
     }
 }
 

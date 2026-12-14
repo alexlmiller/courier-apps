@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 @testable import MailCore
 
@@ -20,6 +21,15 @@ import Testing
 
     var devices: [[String: JSONValue]] { server.with { Array($0.pushDevices.values) } }
 
+    #if os(macOS)
+    @Test func credentialsUseTheSelectedKeychain() {
+        for protected in [true, false] {
+            let query = Keychain.query(service: "test", account: "test", protected: protected)
+            #expect(query[kSecUseDataProtectionKeychain as String] as? Bool == protected)
+        }
+    }
+    #endif
+
     @Test func aServerWithoutApnsSaysSo() async throws {
         let ctx = try context(apns: false)
         await #expect(throws: PushDeviceError.unsupported) { try await ctx.registerPush(token(), level: .important) }
@@ -30,7 +40,7 @@ import Testing
     @Test func theFirstRegistrationCreatesTheDeviceAtItsLevel() async throws {
         let ctx = try context()
         let a = await ctx.pushAvailability()
-        #expect(a?.supported == true && a?.enabled == true)
+        #expect(a?.supported == true && a?.enabled == false)
         let r = try #require(try await ctx.registerPush(token(), level: .codes))
         #expect(r.alertLevel == .codes)
         #expect(r.deviceToken == String(repeating: "ab", count: 32))

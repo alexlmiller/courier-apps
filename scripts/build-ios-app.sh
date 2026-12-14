@@ -3,7 +3,7 @@
 #   scripts/build-ios-app.sh                  debug build for the iOS Simulator: build/courier-ios.app
 #   scripts/build-ios-app.sh --release        release build for the iOS Simulator
 #   scripts/build-ios-app.sh --run [device]   simulator debug build, then install and launch it on a simulator
-#                                             (default "iPhone 18 Pro"). COURIER_DEV_SESSION_URL and
+#                                             (prefers a booted iPhone). COURIER_DEV_SESSION_URL and
 #                                             COURIER_DEV_TOKEN, when set, are passed to the app.
 #   scripts/build-ios-app.sh --device <name|udid>
 #                                             debug build for a paired iPhone, over the cable or Wi-Fi
@@ -23,7 +23,7 @@ GROUP=group.$BUNDLE
 PUSH_MODE=${COURIER_PUSH_MODE:-direct}
 CONFIG=Debug
 RUN=""
-DEVICE="iPhone 18 Pro"
+DEVICE=""
 PHONE=""
 case "${1:-}" in
   --archive) exec python3 -B scripts/archive.py ios ;;
@@ -33,6 +33,17 @@ case "${1:-}" in
   "") ;;
   *) echo "Expected --archive, --release, --run or --device" >&2; exit 1 ;;
 esac
+if [[ -n "$RUN" && -z "$DEVICE" ]]; then
+  DEVICE=$(xcrun simctl list devices available --json | python3 -c '
+import json, sys
+phones = [d for runtime, devices in json.load(sys.stdin)["devices"].items()
+          if ".iOS-" in runtime for d in devices if ".iPhone-" in d.get("deviceTypeIdentifier", "")]
+if not phones:
+    sys.exit("Create an iPhone simulator in Xcode or pass --run <name|UDID>.")
+print(next((d for d in phones if d["state"] == "Booted"), phones[0])["udid"])
+')
+  echo "Using iPhone simulator $DEVICE"
+fi
 if [[ $PUSH_MODE == relay ]]; then
   echo "Relay delivery needs a production --archive build. Use direct or off for development." >&2
   exit 1
