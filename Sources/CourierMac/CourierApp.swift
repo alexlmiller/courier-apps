@@ -17,6 +17,8 @@ struct CourierApp: App {
     var body: some Scene {
         WindowGroup("courier", id: "main") {
             RootView()
+                .courierOpenItems(app)
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 .environment(app)
                 .frame(minWidth: 900, minHeight: 560)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -30,6 +32,8 @@ struct CourierApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("New Message") { app.compose(reply: false) }.keyboardShortcut("n")
                     .disabled(app.current?.access.canDraft != true)
+                Button("Import Calendar File…") { app.incoming.choosingFile = true }
+                    .disabled(app.current == nil || app.composer != nil)
             }
             CommandGroup(after: .toolbar) {
                 MeetingBarToggle()
@@ -78,6 +82,7 @@ struct CourierApp: App {
 private enum MacSettingsPane: String, CaseIterable, Identifiable, Hashable {
     case accounts
     case appearance
+    case defaultApps
     case activity
     case splits
     case calendar
@@ -94,6 +99,7 @@ private enum MacSettingsPane: String, CaseIterable, Identifiable, Hashable {
         case .activity: "Activity"
         case .accounts: "Accounts"
         case .appearance: "Appearance"
+        case .defaultApps: "Default Apps"
         case .splits: "Splits"
         case .calendar: "Calendar"
         case .routing: "Routing Rules"
@@ -109,6 +115,7 @@ private enum MacSettingsPane: String, CaseIterable, Identifiable, Hashable {
         case .activity: "clock"
         case .accounts: "person.crop.circle"
         case .appearance: "paintpalette"
+        case .defaultApps: "checkmark.app"
         case .splits: "rectangle.split.3x1"
         case .calendar: "calendar"
         case .routing: "arrow.triangle.branch"
@@ -125,7 +132,7 @@ private struct MacSettingsView: View {
     @State private var selected: MacSettingsPane? = .accounts
 
     private var availablePanes: [MacSettingsPane] {
-        var panes: [MacSettingsPane] = [.accounts, .appearance]
+        var panes: [MacSettingsPane] = [.accounts, .appearance, .defaultApps]
         if let model = app.current {
             let owner = app.inboxOwner(for: model)
             panes.append(.splits)
@@ -188,7 +195,7 @@ private struct MacSettingsView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .navigationTitle(activePane.title)
                     // Every pane but these edits one account: the window says which.
-                    .navigationSubtitle([.accounts, .appearance, .notifications].contains(activePane) ? "" : settingsModel?.record.name ?? "")
+                    .navigationSubtitle([.accounts, .appearance, .defaultApps, .notifications].contains(activePane) ? "" : settingsModel?.record.name ?? "")
             }
             .id(activePane)
         }
@@ -205,6 +212,8 @@ private struct MacSettingsView: View {
             AccountsList()
         case .appearance:
             AppearanceSettings()
+        case .defaultApps:
+            DefaultAppsSettings()
         case .splits:
             if let model = app.current {
                 SplitsSettingsView(model: model).id(model.id)

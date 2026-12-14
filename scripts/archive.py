@@ -1,14 +1,50 @@
 """Generate shared or local Xcode targets. The local archive command never uploads."""
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
+import tempfile
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
 
-from apple_build import (BASE, ENV, GROUP, KEYCHAIN, MODE, PUSH_IOS, PUSH_MAC, RESOURCES,
-                         ROOT, SANDBOX, SUFFIX, TEAM, info, require, setting, validate, verify, write)
+from apple_build import (BASE, ENV, GROUP, KEYCHAIN, MAIL_CLIENT, MODE, PUSH_IOS, PUSH_MAC, REQUIRE_MAIL,
+                         RESOURCES, ROOT, SANDBOX, SUFFIX, TEAM, allows_default_mail, info, require, setting,
+                         signed_entitlements, validate, verify, verify_default_mail, write)
 
 
-def project(folder, mac, production, *, cloud=False):
+def distribution_default_mail():
+    """Check the selected local App Store profile. Xcode still validates it when signing."""
+    selector = setting("IOS_PROFILE")
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    for folder in ("Developer/Xcode/UserData", "MobileDevice"):
+        profiles = Path.home() / "Library" / folder / "Provisioning Profiles"
+        for path in profiles.glob("*.mobileprovision"):
+            try:
+                profile = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", str(path)],
+                                                                stderr=subprocess.DEVNULL))
+            except (subprocess.CalledProcessError, plistlib.InvalidFileException):
+                continue
+            if selector not in (profile.get("Name"), profile.get("UUID")) or profile.get("ExpirationDate", now) <= now:
+                continue
+            grants = profile.get("Entitlements", {})
+            if "iOS" in profile.get("Platform", []) and not grants.get("get-task-allow") and allows_default_mail(grants):
+                return True
+    return False
+
+
+def verify_ipa(path, app):
+    # Export can re-sign the app. Check the entitlement in the shipped executable too.
+    with zipfile.ZipFile(path) as ipa, tempfile.TemporaryDirectory() as folder:
+        root = f"Payload/{app}.app/"
+        props = plistlib.loads(ipa.read(root + "Info.plist"))
+        executable = Path(folder) / app
+        executable.write_bytes(ipa.read(root + app))
+        verify_default_mail(props, signed_entitlements(executable))
+
+
+def project(folder, mac, production, *, cloud=False, default_mail=False):
     """Keep one source list. Xcode supplies NSExtensionMain for its native extension targets."""
     folder.mkdir(parents=True, exist_ok=True)
     project = folder / ("Courier.xcodeproj" if cloud else "CourierDistribution.xcodeproj")
@@ -62,7 +98,9 @@ def project(folder, mac, production, *, cloud=False):
                 profiles[identifier] = setting(specs[name] + "_PROFILE")
             plist = output / (name + ".plist")
             entitlements = output / (name + ".entitlements")
-            props = info(RESOURCES / plists[name], plist, environment, mac)
+            # Automatic signing has no installed profile when generating the shared project.
+            mail = main and not mac and (REQUIRE_MAIL if cloud else default_mail)
+            props = info(RESOURCES / plists[name], plist, environment, mac, default_mail=mail)
             if not mac:
                 props.pop("UIDeviceFamily", None)
             if cloud:
@@ -72,6 +110,8 @@ def project(folder, mac, production, *, cloud=False):
                 props["ITSAppUsesNonExemptEncryption"] = False
             write(plist, props)
             grants = {GROUP: ["group." + BASE], KEYCHAIN: [TEAM + "." + BASE]}
+            if mail:
+                grants[MAIL_CLIENT] = True
             if main:
                 grants[PUSH_MAC if mac else PUSH_IOS] = environment
                 grants["com.apple.developer.usernotifications.time-sensitive"] = True
@@ -183,7 +223,8 @@ def main():
         setting("VERSION")
         setting("PUSH_MODE")
     folder = ROOT / "build" / ("archive-" + sys.argv[1] if production else "mac-development")
-    project_file, app, options = project(folder, mac, production)
+    default_mail = not mac and not check_only and distribution_default_mail()
+    project_file, app, options = project(folder, mac, production, default_mail=default_mail)
     destination = "platform=macOS" if mac else "generic/platform=iOS"
     build = ["xcodebuild", "-project", str(project_file), "-scheme", "Courier", "-destination", destination,
              "-configuration", "Release", "-derivedDataPath", str(folder / "dd"), "-onlyUsePackageVersionsFromResolvedFile"]
@@ -204,6 +245,8 @@ def main():
     subprocess.run(["xcodebuild", "-exportArchive", "-archivePath", str(archive), "-exportOptionsPlist", str(options),
                     "-exportPath", str(export)], check=True)
     require(any(export.glob("*.pkg" if mac else "*.ipa")), f"Missing exported package in {export}")
+    if not mac:
+        verify_ipa(next(export.glob("*.ipa")), app)
     print(export)
 
 

@@ -23,7 +23,26 @@
 	<array><dict>
 		<key>CFBundleURLName</key><string>net.alexmiller.courier.oauth</string>
 		<key>CFBundleURLSchemes</key><array><string>net.alexmiller.courier</string></array>
+	</dict>
+	<dict>
+		<key>CFBundleTypeRole</key><string>Editor</string>
+		<key>CFBundleURLName</key><string>net.alexmiller.courier.mail</string>
+		<key>CFBundleURLSchemes</key><array><string>mailto</string></array>
+	</dict>
+	<dict>
+		<key>CFBundleTypeRole</key><string>Viewer</string>
+		<key>CFBundleURLName</key><string>net.alexmiller.courier.calendar</string>
+		<key>CFBundleURLSchemes</key><array><string>webcal</string><string>webcals</string></array>
 	</dict></array>
+	<key>CFBundleDocumentTypes</key>
+	<array><dict>
+		<key>CFBundleTypeName</key><string>iCalendar</string>
+		<key>CFBundleTypeRole</key><string>Viewer</string>
+		<key>LSHandlerRank</key><string>Alternate</string>
+		<key>LSItemContentTypes</key><array><string>com.apple.ical.ics</string></array>
+	</dict></array>
+	<!-- Import a private copy from Files. Courier never edits a source document in place. -->
+	<key>LSSupportsOpeningDocumentsInPlace</key><false/>
 	<!-- Alerts are communication notifications, so each shows its sender's avatar (design.md "Push"). -->
 	<key>NSUserActivityTypes</key>
 	<array><string>INSendMessageIntent</string></array>

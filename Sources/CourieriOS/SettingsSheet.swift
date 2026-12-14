@@ -2,6 +2,7 @@
 import MailCore
 import MailUI
 import SwiftUI
+import UIKit
 
 /// Settings, from the title menu or by holding an avatar: accounts (add, or remove one with its local mail), what
 /// each swipe does on this iPhone, and the current account's quick actions (design.md "iPhone").
@@ -20,6 +21,14 @@ struct SettingsSheet: View {
             List {
                 Section("Appearance") {
                     ThemePicker()
+                }
+                if Bundle.main.object(forInfoDictionaryKey: "CourierDefaultMailEnabled") as? Bool == true,
+                   let settings = URL(string: UIApplication.openDefaultApplicationsSettingsURLString) {
+                    Section {
+                        Link("Default Email App", destination: settings)
+                    } footer: {
+                        Text("Choose Email, then Courier in iPhone Settings.")
+                    }
                 }
                 ForEach(app.unopened, id: \.record.id) { u in
                     Section(u.record.name) {

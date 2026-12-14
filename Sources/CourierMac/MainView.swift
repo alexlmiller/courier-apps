@@ -117,6 +117,12 @@ struct MainView: View {
                 }
             }
         }
+        .onChange(of: model.importedEventDay, initial: true) { _, day in
+            guard let day else { return }
+            model.importedEventDay = nil
+            window.openCalendar()
+            window.calendar.goTo(day)
+        }
         .onChange(of: window.panelShown) { _, on in storedPanelShown = on }
         .onChange(of: window.panelTab) { _, tab in storedPanelTab = tab.rawValue }
         .background(Theme.ground)

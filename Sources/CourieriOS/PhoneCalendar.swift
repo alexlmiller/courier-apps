@@ -495,6 +495,7 @@ struct PhoneCalendarScreen: View {
             }
         }
         .background(Theme.ground)
+        .calendarFileDropTarget()
         .stillUnderKeyboard()
         .toolbar(.hidden, for: .navigationBar)
         .onAppear {
@@ -725,6 +726,7 @@ struct PhoneCalendarScreen: View {
 /// app's switch style. Explicit buttons also let Only act independently of the rest of the row.
 private struct PhoneCalendarPicker: View {
     let cal: PhoneCalendar
+    @Environment(AppState.self) private var app
     @State private var options = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var width
@@ -733,7 +735,7 @@ private struct PhoneCalendarPicker: View {
     var body: some View {
         let calendars = cal.model.calendars
         let row = max(44, line), rows = min(max(calendars.count, 1), 6)
-        let height = CGFloat(rows + (options ? 4 : 2)) * row + 16
+        let height = CGFloat(rows + (options ? 5 : 3)) * row + 16
         VStack(spacing: 0) {
             HStack {
                 Text("Calendars").scaledFont(17, weight: .semibold).foregroundStyle(Theme.ink)
@@ -776,6 +778,14 @@ private struct PhoneCalendarPicker: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .frame(idealHeight: CGFloat(rows) * row, maxHeight: CGFloat(rows) * row)
+            Divider()
+            Button {
+                dismiss()
+                app.incoming.choosingFile = true
+            } label: {
+                Label("Import Calendar File…", systemImage: "square.and.arrow.down")
+                    .frame(maxWidth: .infinity, minHeight: row, alignment: .leading)
+            }
             Divider()
             HStack {
                 Button("Show all") { cal.showOnly(nil) }.frame(minHeight: 44)

@@ -290,6 +290,8 @@ public final class AccountModel: Identifiable {
     public var dayPanel = false { didSet { if !dayPanel { agendaFocus = nil } } }
     /// The day the panel starts at, from "Show X beside the mail" in the command menu; nil starts at today.
     public var agendaFocus: Date?
+    /// Consumed once by the full calendar, including after a switch to the chosen account.
+    public var importedEventDay: Date?
     /// Bumped when the day panel is asked for (an event alert, the palette): the Mac leaves a thread to show it.
     public var dayPanelAsked = 0
 
