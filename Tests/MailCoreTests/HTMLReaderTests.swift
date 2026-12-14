@@ -23,6 +23,72 @@ struct HTMLReaderTests {
         #expect(MailDocument.zoomed(doc, by: 1.2).contains("zoom:1.200"))
     }
 
+    @Test func templateLayoutsStayIntactEvenOnWhite() {
+        for html in [
+            "<table role='Presentation'><tr><td>Order #123</td></tr></table>",
+            "<table width=600><tr><td>Receipt</td></tr></table>",
+            "<table style='width: 100% !important'><tr><td>Receipt</td></tr></table>",
+            "<table><tr><td><table><tr><td>Total</td></tr></table></td></tr></table>",
+            "<div style='max-width:640px;margin:auto'>Your order</div>",
+            "<style>@media screen and (max-width:480px){.card{display:block}}</style><div class=card>Sale</div>",
+            "<div class='hidden preheader'>This week</div><h1>Updates</h1>",
+            "<p>Weekly news</p><a href='https://example.test/unsubscribe'>Opt out</a>",
+            "<style>.offer{background-color : #fff4df}</style><p class=offer>Ends today</p>",
+            "<td bgcolor = '#fff123'>Order details</td>",
+            "<td background='https://example.test/bg'>Sale</td>",
+        ] {
+            #expect(MailDocument.isDesigned(html))
+            let original = MailDocument.html(html, mode: .none, original: true)
+            #expect(original == RemoteContent.cspTag(.none) + MailDocument.original + html)
+            // Even explicitly changing appearance shouldn't rewrite the sender's typography.
+            #expect(!MailDocument.html(html, mode: .none).contains(MailDocument.correspondence))
+        }
+    }
+
+    @Test func correspondenceCanIncludeClientResetsSignaturesAndExamples() {
+        for html in [
+            "<!-- <table role=presentation> --><p>Try setting background: navy</p>",
+            "<style>p.MsoNormal{background-color: #fff !important}</style><p class=MsoNormal>Hi</p>",
+            "<div style='background:rgba(255, 255, 255, 1)'>Let's meet Friday.</div>",
+            "<p>Totals</p><table><tr><th>Days</th><td>3</td></tr></table>",
+            "<p>Thanks!</p><div class=gmail_signature><div><table role=presentation><tr><td bgcolor=navy>Sam</td></tr></table></div></div>",
+        ] {
+            #expect(!MailDocument.isDesigned(html))
+        }
+        #expect(MailDocument.isDesigned("<div class=gmail_signature><div>Sam</div></div><table role=presentation>"))
+    }
+
+    @Test func clientTypographyIsScopedToWrittenMailAndLeavesMarkupAlone() {
+        let html = """
+            <div class=WordSection1><p class=MsoNormal><span style="font-family:Aptos;font-size:11pt">
+            <strong>Next steps</strong></span></p><ol><li><em>Review</em> <a href="https://example.test/">brief</a></li></ol>
+            <pre><code>x &lt; y</code></pre><img src="cid:diagram"><img src="https://example.test/diagram">
+            <blockquote type=cite>Earlier</blockquote></div>
+            """
+        #expect(!MailDocument.isDesigned(html))
+        for mode in RemoteContent.Mode.allCases {
+            let doc = MailDocument.html(html, mode: mode)
+            #expect(doc.hasPrefix(RemoteContent.cspTag(mode)))
+            #expect(doc.contains(MailDocument.correspondence))
+            #expect(doc.hasSuffix(html))
+            #expect(!MailDocument.html(html, mode: mode, original: true).contains(MailDocument.correspondence))
+            #expect(!MailDocument.html(html, mode: mode, designed: true).contains(MailDocument.correspondence))
+        }
+    }
+
+    @Test func foldedFragmentsLoseOnlyTheirBlankTail() {
+        let body = "<div>First<br>Second<br><br>Last 🧭</div>"
+        for suffix in ["<br><br>", "<div><br></div>", "<p class=MsoNormal><span><o:p>&nbsp;</o:p></span></p>", "<br>\n<div>&#8203;</div>"] {
+            #expect(MailDocument.trimmingTrailingBlanks(body + suffix) == body)
+        }
+        for html in [
+            body, body + "<br><img src='cid:map'>", body + "<br><hr>", body + "<pre>code<br></pre>",
+            body + "<br><span>PS</span>", body + "<br><div style='broken", "<p>&nbsp;</p>",
+        ] {
+            #expect(MailDocument.trimmingTrailingBlanks(html) == html)
+        }
+    }
+
     @Test func everyDocumentStartsWithItsCSP() {
         let doc = MailDocument.html("<p>Hi</p>", mode: .none)
         #expect(doc.hasPrefix(RemoteContent.cspTag(.none)))

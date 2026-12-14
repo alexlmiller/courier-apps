@@ -63,33 +63,153 @@ public enum MailDocument {
     static let original = "<meta http-equiv='x-dns-prefetch-control' content='off'><meta name='color-scheme' content='light only'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
         "<style>html{background:#fff;color:#111}" + layout + "</style>"
 
-    /// Mail that sets its own background: a newsletter or receipt rather than a written message. White, transparent and
-    /// `none`, which mail clients write into plain replies, don't count.
+    /// Office, Gmail and Apple Mail often set a different default on each paragraph or span. Match common
+    /// editor defaults only. Leave emphasis, colors, indentation, tables, code and intentional typefaces alone.
+    static let correspondence = """
+        <style>
+        body{font-family:-apple-system,system-ui!important;font-size:15px!important;line-height:1.45!important;margin:0!important}
+        body :is(p,div,span,font,li,a):is(
+          .MsoNormal,.MsoListParagraph,.Apple-style-span,
+          [style*="calibri" i],[style*="aptos" i],[style*="arial" i],[style*="helvetica" i],
+          [style*="segoe ui" i],[style*="-apple-system" i],[style*="sans-serif" i],
+          [face*="arial" i],[face*="helvetica" i],[face*="sans-serif" i]
+        ):not(table *,pre *,code *,kbd *,samp *){
+          font-family:inherit!important;font-size:inherit!important;line-height:inherit!important
+        }
+        body p.MsoNormal:not(table *){margin-block:0!important}
+        body>p:first-child,body>div:first-child>p:first-child{margin-block-start:0}
+        body>p:last-child,body>div:last-child>p:last-child{margin-block-end:0}
+        body blockquote:is([type=cite i],.gmail_quote){
+          margin-inline:0!important;padding-inline-start:.85em!important;border-inline-start:2px solid #8886!important
+        }
+        </style>
+        """
+
+    /// Preserve template layouts even on a white background. Look at the markup, not CSS examples in
+    /// message text or the table and logo a client may append in a personal signature.
     public static func isDesigned(_ html: String) -> Bool {
-        let h = html.lowercased()
-        for key in ["bgcolor=", "background-color:", "background:", "background-image:"] {
-            var rest = h[...]
-            while let r = rest.range(of: key) {
-                let start = rest[r.upperBound...].drop { $0 == "\"" || $0 == "'" || $0.isWhitespace }
-                let value = String(start.prefix { !";\"'>".contains($0) }.filter { !$0.isWhitespace })
-                if !value.isEmpty, !plainBackgrounds.contains(where: { value.hasPrefix($0) }) { return true }
-                rest = rest[r.upperBound...]
+        var designed = false, tables = 0
+        var sheet: Int?, signature: (name: String, depth: Int)?
+        HTMLTokens.scan(html, limit: maxHTML) { token, range in
+            if var s = signature {
+                switch token {
+                case .start(let name, _) where name == s.name: s.depth += 1
+                case .end(let name) where name == s.name: s.depth -= 1
+                default: break
+                }
+                signature = s.depth > 0 ? s : nil
+                return true
+            }
+            switch token {
+            case .start(let name, let attrs):
+                if MailSignature.isWrapper(name, attrs), !HTMLTokens.void.contains(name) {
+                    signature = (name, 1)
+                    return true
+                }
+                if name == "style" { sheet = range.upperBound }
+                if name == "table" { tables += 1 }
+                designed = tables > 1 || hasLayout(name, attrs)
+            case .end("table"): tables = max(0, tables - 1)
+            case .end("style"):
+                if let start = sheet {
+                    // The tokenizer deliberately skips raw stylesheet content.
+                    let css = html.utf8.dropFirst(start).prefix(range.lowerBound - start)
+                    designed = designedCSS(String(decoding: css, as: UTF8.self))
+                    sheet = nil
+                }
+            default: break
+            }
+            return !designed
+        }
+        return designed
+    }
+
+    private static func hasLayout(_ name: String, _ attrs: [String: String]) -> Bool {
+        if let color = attrs["bgcolor"], !plainBackgrounds.contains(compact(color)) { return true }
+        if let image = attrs["background"], !image.isEmpty { return true }
+        if name == "table" {
+            if let role = attrs["role"]?.lowercased(), role == "presentation" || role == "none" { return true }
+            if let width = attrs["width"], wide(compact(width)) { return true }
+        }
+        if name == "a", let url = attrs["href"]?.lowercased(), url.contains("unsubscribe") { return true }
+        if attrs["class"]?.lowercased().contains("preheader") == true { return true }
+        if let style = attrs["style"] { return designedCSS(style, element: name) }
+        return false
+    }
+
+    private static func wide(_ value: String) -> Bool {
+        if value == "100%" { return true }
+        let pixels = value.hasSuffix("px") ? value.dropLast(2) : value[...]
+        return (Int(pixels) ?? 0) >= 400
+    }
+
+    private static func compact(_ value: String) -> String { value.lowercased().filter { !$0.isWhitespace } }
+
+    private static func designedCSS(_ css: String, element: String? = nil) -> Bool {
+        let css = compact(css)
+        if element == nil, css.contains("@media"), css.contains("max-width:") || css.contains("min-width:") || css.contains("device-width:") { return true }
+        guard css.contains("background") || css.contains("width:") else { return false }
+        // Consume one declaration at a time, even on a stylesheet full of tiny rules.
+        var rest = css[...]
+        while !rest.isEmpty {
+            let part = rest.prefix { $0 != ";" && $0 != "{" && $0 != "}" }
+            rest = rest[part.endIndex...].dropFirst()
+            guard let colon = part.firstIndex(of: ":") else { continue }
+            let key = part[..<colon], raw = part[part.index(after: colon)...]
+            let value = String(raw.hasSuffix("!important") ? raw.dropLast("!important".count) : raw)
+            switch key {
+            case "background", "background-color", "background-image":
+                if !plainBackgrounds.contains(value) { return true }
+            case "width", "max-width":
+                if element == "table", wide(value) { return true }
+                if key == "max-width", element == "div", value.hasSuffix("px"), wide(value) { return true }
+            default: break
             }
         }
         return false
     }
 
-    private static let plainBackgrounds = ["transparent", "none", "inherit", "initial", "unset", "white", "#fff", "#ffffff",
-                                           "rgb(255,255,255)", "rgba(255,255,255", "rgba(0,0,0,0)", "window"]
+    // Exact values only. Pale colors like #fff4df are deliberate, even though they start with #fff.
+    private static let plainBackgrounds: Set<String> = ["", "transparent", "none", "inherit", "initial", "unset", "white", "#fff", "#ffffff",
+        "rgb(255,255,255)", "rgba(255,255,255,1)", "rgba(255,255,255,0)", "rgba(0,0,0,0)", "window"]
+
+    /// For a folded fragment only. CSS `:last-child` ignores text nodes, so it could remove even the
+    /// break between two lines of a reply. Cut only a blank tail and let WebKit close open wrappers.
+    public static func trimmingTrailingBlanks(_ html: String) -> String {
+        var cut: Int?, pre = 0, content = false
+        let complete = HTMLTokens.scan(html, limit: maxHTML) { token, range in
+            switch token {
+            case .text(let text):
+                if !text.allSatisfy({ $0.isWhitespace || $0 == "\u{200B}" }) {
+                    cut = nil
+                    content = true
+                }
+            case .start(let name, _):
+                if name == "pre" { pre += 1 }
+                if pre == 0, content, ["br", "div", "p", "span", "o:p"].contains(name) {
+                    cut = cut ?? range.lowerBound
+                } else {
+                    cut = nil
+                    if name == "img" { content = true }
+                }
+            case .end("pre"): pre = max(0, pre - 1)
+            case .end: break
+            }
+            return true
+        }
+        guard complete, let cut else { return html }
+        return String(decoding: html.utf8.prefix(cut), as: UTF8.self)
+    }
 
     /// A message's HTML behind its policy. Shadow roots, MathML and `<link>` elements never get there, in either
     /// mode: a preconnect or DNS prefetch reaches its host whatever the CSP and the rule list say. `original` keeps the
     /// sender's colors on white; otherwise the page follows the app's appearance and dark flattens its colors.
-    public static func html(_ html: String, mode: RemoteContent.Mode, original: Bool = false) -> String {
+    public static func html(_ html: String, mode: RemoteContent.Mode, original: Bool = false, designed: Bool? = nil) -> String {
         // Cut at the cap on bytes, then decode leniently: a cut through a character must not lose the whole text.
         guard html.utf8.count <= maxHTML else { return text(PlainText.fromHTML(String(decoding: Data(html.utf8.prefix(maxHTML)), as: UTF8.self))) }
         let safe = HTMLScan.removeLinkElements(HTMLScan.removeShadowRootsAndMath(html))
-        return RemoteContent.cspTag(mode) + (original ? Self.original : style + flatten) + safe
+        let head = original ? Self.original : style + ((designed ?? isDesigned(html)) ? "" : correspondence) + flatten
+        return RemoteContent.cspTag(mode) + head + safe
     }
 
     /// `document` with everything in it drawn `zoom` times larger (the iPhone's text size setting), laid out to the
