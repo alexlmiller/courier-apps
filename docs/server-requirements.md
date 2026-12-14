@@ -41,6 +41,7 @@ The server defines these operations in `src/household/shared.ts`, `src/jmap/subm
 Read and write `Setting` with account scope. Use the collection’s `state` for `ifInState`. A split classification version cannot substitute for that state.
 
 - Prefer `server.splits`, then legacy `courier.lanes`, then `Triage/classifications.splits`. A saved `[]` means no configured splits. Loading a mailbox does not publish a starter list. `starterVersion` and `presets` identify available server templates. Keep disabled entries and per-device presentation. Compute Other locally.
+- **Always include** and **Never include** use the category’s existing `overrides.always` and `overrides.never` expressions. The first eligible match sets the category. A veto applies only to its split. Display rules can overlap, with Important taking priority.
 - Preview with `Triage/previewSplits` and `device` set to `mac` or `iPhone`. Sample counts are per message. `Triage/retriage` on a versioned Courier Server leaves mail in place. Older servers can route eligible newsletters during re-sorting.
 - `server.routingRules` controls forwarding and disposal. An explicit move or review answer can trigger an enabled newsletter rule. Offer daily review only with `triage.splitReview` or a cached batch. Hosted processing requires both deployment support and `server.hostedProcessing` consent.
 - See `docs/extensions/settings.md` and `docs/extensions/triage.md` in Courier Server for validation, review, digest and hosted processing behavior.

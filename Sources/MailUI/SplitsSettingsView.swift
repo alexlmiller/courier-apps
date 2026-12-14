@@ -351,8 +351,14 @@ public struct SplitsSettingsView: View {
     private func row(_ lane: Lane) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(lane.name.isEmpty ? "New Split" : lane.name)
-                    .foregroundStyle(lane.name.isEmpty ? Theme.secondary : Theme.ink)
+                HStack(spacing: 6) {
+                    Text(lane.name.isEmpty ? "New Split" : lane.name)
+                        .foregroundStyle(lane.name.isEmpty ? Theme.secondary : Theme.ink)
+                    if lane.overrides?.isEmpty == false {
+                        Label("Rules", systemImage: "line.3.horizontal.decrease")
+                            .font(.caption).foregroundStyle(Theme.secondary)
+                    }
+                }
                 if let desc = lane.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
                     Text(desc).font(.callout).foregroundStyle(Theme.secondary).lineLimit(1)
                 }
@@ -444,7 +450,6 @@ private struct SplitForm: View {
     @Environment(\.dismiss) private var dismiss
     @State private var creatingRollup: RollupKey?
     @State private var cancelled = false
-    @State private var showOverrides = false
     @State private var showingPreview = false
 
     var body: some View {
@@ -458,7 +463,15 @@ private struct SplitForm: View {
                 }
             }
             if isCategory {
-                Section("What belongs here") {
+                Section {
+                    SplitRuleEditor(title: "Always include", rule: overrideRule(\.always))
+                    SplitRuleEditor(title: "Never include", rule: overrideRule(\.never))
+                } header: {
+                    Text("Sorting rules")
+                } footer: {
+                    Text("The first matching split sets the category before AI sorting. Never include wins within this split. Important still takes priority.")
+                }
+                Section("AI sorting") {
                     if let hint = editor.ruleHint { Text(hint).font(.callout).foregroundStyle(Theme.secondary) }
                     SettingsField("What goes here") {
                         TextField(
@@ -528,33 +541,7 @@ private struct SplitForm: View {
                 }
             }
             Section {
-                DisclosureGroup(editor.ruleHint == nil ? "Rule overrides" : "Match rules", isExpanded: $showOverrides) {
-                    if isCategory {
-                        let alwaysBinding = Binding(
-                            get: { lane.wrappedValue.overrides?.always ?? "" },
-                            set: { val in
-                                var ov = lane.wrappedValue.overrides ?? SplitOverrides()
-                                ov.always = val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : val
-                                lane.wrappedValue.overrides = ov.isEmpty ? nil : ov
-                            }
-                        )
-                        let neverBinding = Binding(
-                            get: { lane.wrappedValue.overrides?.never ?? "" },
-                            set: { val in
-                                var ov = lane.wrappedValue.overrides ?? SplitOverrides()
-                                ov.never = val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : val
-                                lane.wrappedValue.overrides = ov.isEmpty ? nil : ov
-                            }
-                        )
-                        SettingsTextField("Always include", example: "list:updates.example.test", text: alwaysBinding, monospaced: true)
-                        if let p = alwaysBinding.wrappedValue.isEmpty ? nil : Lane.ruleProblem(alwaysBinding.wrappedValue) {
-                            Label(p, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger).font(.callout)
-                        }
-                        SettingsTextField("Never include", example: "from:@promo.example", text: neverBinding, monospaced: true)
-                        if let p = neverBinding.wrappedValue.isEmpty ? nil : Lane.ruleProblem(neverBinding.wrappedValue) {
-                            Label(p, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger).font(.callout)
-                        }
-                    }
+                DisclosureGroup("Display rule") {
                     if id == Lane.other.id {
                         Text("Mail no other split takes").foregroundStyle(Theme.secondary)
                     } else {
@@ -611,6 +598,7 @@ private struct SplitForm: View {
             if isNewSheet,
                lane.wrappedValue.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                (lane.wrappedValue.description?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+               lane.wrappedValue.overrides?.isEmpty != false,
                lane.wrappedValue.rollups.isEmpty {
                 editor.discardNewSplit(id)
                 return
@@ -635,6 +623,18 @@ private struct SplitForm: View {
         }
         .safeAreaInset(edge: .bottom) { SettingsUndoBar(editor.undo) }
         .animation(.default, value: editor.undo.text)
+    }
+
+    private func overrideRule(_ key: WritableKeyPath<SplitOverrides, String?>) -> Binding<String> {
+        let lane = editor.binding(id)
+        return Binding(
+            get: { lane.wrappedValue.overrides?[keyPath: key] ?? "" },
+            set: { value in
+                var rules = lane.wrappedValue.overrides ?? SplitOverrides()
+                rules[keyPath: key] = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : value
+                lane.wrappedValue.overrides = rules.isEmpty ? nil : rules
+            }
+        )
     }
 
     private func rollupRow(_ r: RollupRule) -> some View {

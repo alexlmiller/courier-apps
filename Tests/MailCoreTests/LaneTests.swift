@@ -241,6 +241,71 @@ import Testing
         #expect(try ctx.mail.read { try $0.laneSummaries() }.map(\.id) == ["everything", "other"])
     }
 
+    @Test func guidedConditionsAreLiteralAndKeepTheWholeExpression() throws {
+        typealias Field = RuleBuilder.Condition
+        for field in Field.allCases {
+            #expect(field.problem(field.example) == nil)
+            let rule = field.adding(field.example, to: "", using: .or)
+            #expect(Lane.ruleProblem(rule) == nil)
+            let key = field == .domain ? "from" : field.rawValue
+            let value = field == .domain ? "@example.com" : field.example.lowercased()
+            #expect(try LaneRule.parse(rule) == .term(key, value))
+        }
+        let initial = "list:news.example or not subject:receipt"
+        let next = Field.domain.adding(" @example.com ", to: initial, using: .and)
+        #expect(next == "(\(initial)) and from:@example.com")
+        #expect(Field.domain.adding("   ", to: initial, using: .or) == initial)
+        #expect(Field.domain.problem("name@example.com") != nil)
+        #expect(Field.domain.problem("@example.com") == nil)
+        for invalid in ["known", "@example.com", "First name@example.com", "a@b@example.com"] {
+            #expect(Field.from.problem(invalid) != nil)
+        }
+        #expect(Lane.ruleProblem("from:known") == nil)
+        let quoted = #"price (\new) "today" or from:known"#
+        let extended = Field.subject.adding(quoted, to: next, using: .or)
+        #expect(try LaneRule.parse(extended) == .or(LaneRule.parse(next), .term("subject", quoted)))
+    }
+
+    @Test func signingRuleSurvivesSyncAndPreservesDisplayPriority() throws {
+        let always = #"list:example.test or ((from:@docusign.net or from:@docusign.com) and (reason:"document signing" or sender:"via docusign" or subject:"complete with docusign" or subject:"please docusign" or subject:"signature requested"))"#
+        var admin = Lane(id: "admin", name: "Admin", rule: "category:admin",
+                         overrides: SplitOverrides(always: always, never: "subject:excluded"))
+        let saved = Lane.savable([admin], over: [])
+        #expect(saved == [admin])
+        let value = try JSONDecoder.jmap.decode(JSONValue.self, from: JSONEncoder.jmap.encode(saved))
+        let decoded = try LaneSync.decode(value)
+        #expect(decoded.first?.overrides == admin.overrides)
+        admin.overrides?.always = always + " and ("
+        #expect(Lane.savable([admin], over: saved) == saved)
+
+        let lanes = CompiledLanes(Lane.defaults + decoded)
+        func placed(_ facts: MessageFacts) -> [String] { lanes.place([facts], Self.context) }
+        #expect(placed(Self.facts(listId: "<example.test>")) == ["admin"])
+        var message = Self.facts(from: "team@mail.docusign.com")
+        message.category = "other"
+        #expect(placed(message) == ["other"])
+        message.importanceReason = "Document signing"
+        #expect(placed(message) == ["admin"])
+        message.importanceReason = ""
+        message.fromName = "Dana via DocuSign"
+        #expect(placed(message) == ["admin"])
+        message.fromName = ""
+        message.from = "team@docusign.net"
+        for subject in ["Complete with DocuSign", "Please DocuSign", "Signature requested"] {
+            message.subject = subject
+            #expect(placed(message) == ["admin"])
+        }
+        message.from = "team@notdocusign.net"
+        #expect(placed(message) == ["other"])
+        message.from = "team@docusign.net"
+        message.keywords = ["$important"]
+        #expect(placed(message) == ["important"])
+        message.keywords = []
+        message.category = "admin"
+        message.subject += " excluded"
+        #expect(placed(message) == ["other"])
+    }
+
     @Test func theRuleBuilderShowsSimpleRulesAsFields() throws {
         var b = try #require(RuleBuilder(rule: "from:@example.test or from:pal@example.test"))
         #expect(b.text(.from) == "@example.test, pal@example.test")

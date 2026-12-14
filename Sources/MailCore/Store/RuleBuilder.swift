@@ -53,14 +53,74 @@ public struct RuleBuilder: Sendable, Equatable {
         let groups = Field.allCases.compactMap { f -> String? in
             let vals = values[f] ?? []
             guard !vals.isEmpty else { return nil }
-            return vals.map { Self.term(f, $0) }.joined(separator: " or ")
+            return vals.map { Self.term(f.rawValue, $0) }.joined(separator: " or ")
         }
         return groups.count == 1 ? groups[0] : groups.map { $0.contains(" or ") ? "(\($0))" : $0 }.joined(separator: " and ")
     }
 
-    static func term(_ f: Field, _ v: String) -> String {
-        let plain = v.allSatisfy { !$0.isWhitespace && $0 != "(" && $0 != ")" && $0 != "\"" }
-        return plain ? "\(f.rawValue):\(v)" : "\(f.rawValue):\"\(v.replacingOccurrences(of: "\"", with: "\\\""))\""
+    private static func term(_ key: String, _ value: String) -> String {
+        if value.allSatisfy({ !$0.isWhitespace && !"()\"\\".contains($0) }) { return "\(key):\(value)" }
+        let quoted = value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        return "\(key):\"\(quoted)\""
+    }
+
+    /// Append one literal condition without translating an existing expression back into simple fields.
+    public enum Condition: String, CaseIterable, Sendable {
+        case from, domain, sender, subject, to, cc, list
+        public enum Join: String, Sendable { case and, or }
+
+        public var title: String {
+            switch self {
+            case .from: "From address"
+            case .domain: "Sender domain"
+            case .sender: "Sender contains"
+            case .subject: "Subject contains"
+            case .to: "To"
+            case .cc: "Cc"
+            case .list: "List ID"
+            }
+        }
+
+        public var example: String {
+            switch self {
+            case .from: "name@example.com"
+            case .domain: "example.com"
+            case .sender: "via DocuSign"
+            case .subject: "Signature requested"
+            case .to, .cc: "team@example.com"
+            case .list: "news.example.com"
+            }
+        }
+
+        /// Field prompts ask for a literal address. Keywords such as from:known stay available in expressions.
+        public func problem(_ value: String) -> String? {
+            let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let error = Lane.ruleProblem(adding(text, to: "", using: .or))
+            switch self {
+            case .from, .to, .cc:
+                guard error == nil, text.contains("@"), !text.hasPrefix("@"),
+                      !text.contains(where: { $0.isWhitespace || "<>,;".contains($0) }) else {
+                    return "Enter one email address, like \(example)."
+                }
+                return nil
+            case .domain: return error == nil ? nil : "Enter a domain, like \(example)."
+            default: return error
+            }
+        }
+
+        public func adding(_ value: String, to rule: String, using join: Join) -> String {
+            let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return rule }
+            let term = self == .domain
+                ? RuleBuilder.term("from", text.hasPrefix("@") ? text : "@\(text)")
+                : RuleBuilder.term(rawValue, text)
+            let base = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+            if base.isEmpty { return term }
+            // AND binds more tightly than OR. Apply the new condition to the whole existing expression.
+            if join == .and, case .or = try? LaneRule.parse(base) { return "(\(base)) and \(term)" }
+            return "\(base) \(join.rawValue) \(term)"
+        }
     }
 
     private static func conjuncts(_ r: LaneRule) -> [LaneRule] {

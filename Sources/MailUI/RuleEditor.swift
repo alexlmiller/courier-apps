@@ -77,3 +77,75 @@ public struct RuleEditor: View {
         advanced = on
     }
 }
+
+/// Keep the draft local until Add so typing a partial condition never starts sorting mail.
+struct SplitRuleEditor: View {
+    let title: String
+    @Binding var rule: String
+    @State private var field: RuleBuilder.Condition?
+    @State private var value = ""
+
+    var body: some View {
+        let empty = rule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let problem = Lane.ruleProblem(rule)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title).font(.headline)
+                Spacer()
+                Menu {
+                    ForEach(RuleBuilder.Condition.allCases, id: \.self) { condition in
+                        Button(condition.title) { field = condition }
+                    }
+                } label: {
+                    Label("Add condition", systemImage: "plus")
+                }
+                .fixedSize()
+                .accessibilityLabel("Add condition to \(title)")
+            }
+            TextField(title, text: $rule, prompt: Text("No rule"), axis: .vertical)
+                .labelsHidden()
+                .font(.system(.callout, design: .monospaced))
+                .lineLimit(1...6)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+            if let problem { warning(problem) }
+            if let field {
+                let blank = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let issue = field.problem(value)
+                SettingsTextField(field.title, example: field.example, text: $value)
+                if let issue { warning(issue) }
+                HStack {
+                    Button("Cancel") { reset() }
+                    Spacer()
+                    Group {
+                        if !empty {
+                            Button("And") { add(field, using: .and) }
+                                .accessibilityLabel("Require both conditions")
+                        }
+                        Button(empty ? "Add" : "Or") { add(field, using: .or) }
+                            .accessibilityLabel(empty ? "Add condition" : "Match either condition")
+                    }
+                    .disabled(blank || issue != nil || problem != nil)
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func warning(_ problem: String) -> some View {
+        Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger).font(.callout)
+    }
+
+    private func add(_ condition: RuleBuilder.Condition, using join: RuleBuilder.Condition.Join) {
+        rule = condition.adding(value, to: rule, using: join)
+        reset()
+    }
+
+    private func reset() {
+        field = nil
+        value = ""
+    }
+}
