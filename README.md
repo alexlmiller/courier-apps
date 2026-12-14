@@ -17,7 +17,7 @@ Edits stay on this device. Remove the sample account to delete them.
 Copy the server address or scan the QR code on iPhone. Sign in with your own login and
 passkey. Shared inboxes appear automatically. App passwords sync mail only.
 
-[Download the app source](https://github.com/alexlmiller/courier-apps/archive/b9e0b703e8fce56798cb16d260420c688de5d3a5.zip).
+[Download the app source](https://github.com/alexlmiller/courier-apps/archive/d05d5221e0edb06b0c8b3ba55c73fac14c945b44.zip).
 Open the extracted folder in Codex or Claude Code and paste this prompt.
 
 ```text
