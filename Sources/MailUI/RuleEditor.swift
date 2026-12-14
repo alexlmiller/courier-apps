@@ -53,7 +53,7 @@ public struct RuleEditor: View {
                 }
                 .font(.callout)
             }
-            Toggle("Advanced", isOn: Binding(get: { advanced }, set: setAdvanced))
+            Toggle("Advanced", isOn: Binding(get: { advanced }, set: { setAdvanced($0) }))
                 .disabled(advanced && RuleBuilder(rule: rule) == nil)
         }
         .task(id: rule) {
