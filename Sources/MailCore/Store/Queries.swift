@@ -1,0 +1,382 @@
+import Foundation
+import GRDB
+
+/// One row of a thread list, read from `thread_row` only.
+public struct ThreadSummary: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var latestAt: Date
+    /// The newest message's time in the listed mailbox: the list's order and its page cursor. Equal to
+    /// `latestAt` when the row was read without a mailbox.
+    public var sortAt: Date
+    public var subject: String
+    public var preview: String
+    public var participants: String
+    public var messageCount: Int
+    public var unreadCount: Int
+    public var flagged: Bool
+    public var hasDraft: Bool
+    public var hasAttachment: Bool
+    /// The newest message that isn't a draft, which the row's Reply and quick actions answer.
+    public var answerId: String?
+    /// The message the row previews: the newest that isn't a draft, or in search the one that matched. List Reply and
+    /// Forward answer it, and a quick action runs only when it is also the newest.
+    public var shownId: String?
+
+    init(_ r: Row) {
+        id = r["thread_id"]
+        latestAt = Date(timeIntervalSince1970: r["latest_at"])
+        sortAt = (r["sort_at"] as Double?).map(Date.init(timeIntervalSince1970:)) ?? latestAt
+        subject = r["subject"]
+        preview = r["preview"]
+        participants = r["participants"]
+        messageCount = r["message_count"]
+        unreadCount = r["unread_count"]
+        flagged = r["flagged"]
+        hasDraft = r["has_draft"]
+        hasAttachment = r["has_attachment"]
+        answerId = r["answer_id"]
+        shownId = answerId
+    }
+}
+
+/// A position in a mailbox list: its order is `sortAt` descending, then thread id descending.
+public struct ListKey: Sendable, Hashable, Comparable {
+    public var sortAt: Date
+    public var id: String
+    public init(sortAt: Date, id: String) { self.sortAt = sortAt; self.id = id }
+    /// Earlier in the list (newer) compares greater.
+    public static func < (a: ListKey, b: ListKey) -> Bool { (a.sortAt, a.id) < (b.sortAt, b.id) }
+}
+
+extension ThreadSummary {
+    public var listKey: ListKey { ListKey(sortAt: sortAt, id: id) }
+}
+
+public struct MailboxInfo: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var role: String?
+    public var unread: Int
+    public var parentId: String? = nil
+
+    /// The name, with its parents' names before it ("Work/Receipts") when another mailbox has the same name.
+    public func displayName(among all: [MailboxInfo]) -> String {
+        guard all.contains(where: { $0.id != id && $0.name == name }) else { return name }
+        var parts = [name], seen: Set<String> = [id], next = parentId
+        while let p = next, !seen.contains(p), let m = all.first(where: { $0.id == p }) {
+            parts.insert(m.name, at: 0); seen.insert(p); next = m.parentId
+        }
+        return parts.joined(separator: "/")
+    }
+}
+
+/// One message of an open thread.
+public struct MessageSummary: Sendable, Hashable, Identifiable {
+    public var id: String
+    public var threadId: String
+    public var receivedAt: Date
+    public var from: [EmailAddress]
+    public var to: [EmailAddress]
+    public var cc: [EmailAddress]
+    public var replyTo: [EmailAddress]
+    public var subject: String
+    public var preview: String
+    public var messageId: String?
+    public var references: [String]
+    public var seen: Bool
+    public var isDraft: Bool
+    public var mailboxIds: Set<String>
+    /// The List-Unsubscribe header as sent, if the message has one and it was stored.
+    public var listUnsubscribe: String? = nil
+    public var unsubscribed: Bool = false
+    /// The server's login code/link key facts and DMARC result (`email.key_code`, `email.login_link`, `email.dmarc`).
+    public var keyCode: String? = nil
+    public var keyCodeConfidence: String? = nil
+    public var loginLink: URL? = nil
+    public var loginLinkConfidence: String? = nil
+    public var loginLinkKind: String? = nil
+    public var dmarc: String? = nil
+    /// The server says the message has files, which only its fetched body lists.
+    public var hasAttachment: Bool = false
+    /// Stored only for mail this account sent: delivered mail leaves the header out.
+    public var bcc: [EmailAddress] = []
+    /// The Message-ID this message replies to, if any.
+    public var inReplyTo: String? = nil
+}
+
+/// A list a view can show.
+public enum MailboxSelector: Sendable, Hashable {
+    case role(String)
+    case id(String)
+    /// A lane's inbox threads (design.md "Lanes").
+    case lane(String)
+    /// Threads with a starred message, wherever they are (design.md "Navigation").
+    case starred
+    /// A search's results (design.md "Search"): not a stored list, so it resolves to no mailbox.
+    case search(String)
+
+    public var isLane: Bool { if case .lane = self { true } else { false } }
+    public var isSearch: Bool { if case .search = self { true } else { false } }
+    static let starredList = "view:starred"
+}
+
+/// A lane as a tab or a stack shows it.
+public struct LaneSummary: Sendable, Hashable, Identifiable {
+    public var lane: Lane
+    public var count: Int
+    public var unread: Int
+    /// The newest threads' senders, for a stack row.
+    public var senders: [String]
+    public var id: String { lane.id }
+}
+
+func decodeAddresses(_ text: String?) -> [EmailAddress] {
+    guard let text else { return [] }
+    return (try? JSONDecoder().decode([EmailAddress].self, from: Data(text.utf8))) ?? []
+}
+
+extension Database {
+    public func mailboxList() throws -> [MailboxInfo] {
+        try Row.fetchAll(self, sql: "SELECT id, name, role, unread, parent_id FROM mailbox ORDER BY sort_order, name").map {
+            MailboxInfo(id: $0["id"], name: $0["name"], role: $0["role"], unread: $0["unread"], parentId: $0["parent_id"])
+        }
+    }
+
+    public func resolve(_ selector: MailboxSelector) throws -> String? {
+        switch selector {
+        case .id(let id): return id
+        case .role(let role): return try mailboxId(role: role)
+        case .lane(let id): return Lane.listId(id)
+        case .starred: return MailboxSelector.starredList
+        case .search: return nil
+        }
+    }
+
+    /// Each lane with its counts, Other last. Covered-index reads only.
+    public func laneSummaries() throws -> [LaneSummary] {
+        let stored = try lanes().filter(\.isVisible)
+        let attention = stored.filter { $0.kind == .attention }
+        let categories = stored.filter { $0.kind != .attention }
+        return try (attention + [Lane.other] + categories).map { lane in
+            let key = lane.listId
+            let count = try Int.fetchOne(cachedStatement(sql: "SELECT COUNT(*) FROM thread_mailbox WHERE mailbox_id = ?"), arguments: [key]) ?? 0
+            let top = try Row.fetchAll(cachedStatement(sql: """
+                SELECT t.participants, t.unread_count FROM thread_mailbox m JOIN thread_row t ON t.thread_id = m.thread_id
+                WHERE m.mailbox_id = ? ORDER BY m.latest_at DESC, m.thread_id DESC LIMIT 3
+                """), arguments: [key])
+            let unread = try Int.fetchOne(cachedStatement(sql: """
+                SELECT COUNT(*) FROM thread_mailbox m JOIN thread_row t ON t.thread_id = m.thread_id
+                WHERE m.mailbox_id = ? AND t.unread_count > 0
+                """), arguments: [key]) ?? 0
+            var senders: [String] = []
+            for r in top {
+                let first = (r["participants"] as String).split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                    .last { $0 != Participants.me } ?? ""
+                if !first.isEmpty, !senders.contains(first) { senders.append(first) }
+            }
+            return LaneSummary(lane: lane, count: count, unread: unread, senders: senders)
+        }
+    }
+
+    /// Every thread in a list now, loaded or not: what Delete in a split takes.
+    public func threadIds(inList listId: String) throws -> [String] {
+        try String.fetchAll(self, sql: "SELECT thread_id FROM thread_mailbox WHERE mailbox_id = ?", arguments: [listId])
+    }
+
+    /// A page of a mailbox's threads, newest first. `after` is the last row of the previous page; the
+    /// thread id breaks ties, so threads sharing a time are never skipped. The order and the cursor are both the
+    /// thread's newest message in this mailbox (`sortAt`), not across all mailboxes.
+    public func threads(in mailboxId: String, after: ThreadSummary, limit: Int = 200) throws -> [ThreadSummary] {
+        try threads(in: mailboxId, after: after.listKey, limit: limit)
+    }
+
+    public func threads(in mailboxId: String, after: ListKey? = nil, limit: Int = 200) throws -> [ThreadSummary] {
+        guard let after else {
+            return try Row.fetchAll(
+                self,
+                sql: """
+                    SELECT t.*, m.latest_at AS sort_at FROM thread_mailbox m JOIN thread_row t ON t.thread_id = m.thread_id
+                    WHERE m.mailbox_id = ? ORDER BY m.latest_at DESC, m.thread_id DESC LIMIT ?
+                    """,
+                arguments: [mailboxId, limit]
+            ).map(ThreadSummary.init)
+        }
+        let at = after.sortAt.timeIntervalSince1970
+        return try Row.fetchAll(
+            self,
+            sql: """
+                SELECT t.*, m.latest_at AS sort_at FROM thread_mailbox m JOIN thread_row t ON t.thread_id = m.thread_id
+                WHERE m.mailbox_id = ? AND (m.latest_at, m.thread_id) < (?, ?)
+                ORDER BY m.latest_at DESC, m.thread_id DESC LIMIT ?
+                """,
+            arguments: [mailboxId, at, after.id, limit]
+        ).map(ThreadSummary.init)
+    }
+
+    /// The given threads as they now stand in a mailbox. A thread no longer in it is absent. Read in
+    /// chunks of 500 ids, well under SQLite's limit on bound variables.
+    /// One thread's row wherever it is filed, such as one an alert opened outside the list shown.
+    public func thread(_ id: String) throws -> ThreadSummary? {
+        try Row.fetchOne(self, sql: "SELECT t.*, t.latest_at AS sort_at FROM thread_row t WHERE t.thread_id = ?", arguments: [id])
+            .map(ThreadSummary.init)
+    }
+
+    public func threads(ids: [String], in mailboxId: String) throws -> [ThreadSummary] {
+        var out: [ThreadSummary] = []
+        for chunk in ids.chunked(500) {
+            out += try Row.fetchAll(
+                self,
+                sql: """
+                    SELECT t.*, m.latest_at AS sort_at FROM thread_mailbox m JOIN thread_row t ON t.thread_id = m.thread_id
+                    WHERE m.mailbox_id = ? AND m.thread_id IN (\(databaseQuestionMarks(count: chunk.count)))
+                    """,
+                arguments: StatementArguments([mailboxId] + chunk)
+            ).map(ThreadSummary.init)
+        }
+        return out
+    }
+
+    /// A thread's messages, oldest first, with their mailboxes: two queries whatever its length.
+    public func messages(inThread threadId: String) throws -> [MessageSummary] {
+        let rows = try Row.fetchAll(
+            self, sql: "SELECT * FROM email WHERE thread_id = ? ORDER BY received_at", arguments: [threadId])
+        var boxes: [String: Set<String>] = [:]
+        for r in try Row.fetchAll(self, sql: """
+            SELECT m.email_id, m.mailbox_id FROM email_mailbox m JOIN email e ON e.id = m.email_id WHERE e.thread_id = ?
+            """, arguments: [threadId]) {
+            boxes[r["email_id"], default: []].insert(r["mailbox_id"])
+        }
+        return rows.map { r in
+            let id: String = r["id"]
+            return MessageSummary(
+                id: id, threadId: r["thread_id"], receivedAt: Date(timeIntervalSince1970: r["received_at"]),
+                from: decodeAddresses(r["from_json"]), to: decodeAddresses(r["to_json"]),
+                cc: decodeAddresses(r["cc_json"]), replyTo: decodeAddresses(r["reply_to_json"]),
+                subject: r["subject"], preview: r["preview"], messageId: r["message_id"],
+                references: ((r["refs"] as String?) ?? "").split(separator: " ").map(String.init),
+                seen: r["seen"], isDraft: r["draft"], mailboxIds: boxes[id] ?? [], listUnsubscribe: r["list_unsubscribe"],
+                unsubscribed: (r["list_unsubscribe"] as String?) != nil &&
+                    (try? JSONDecoder().decode([String].self, from: Data((r["keywords"] as String).utf8)))?.contains("courier-unsubscribed") == true,
+                keyCode: r["key_code"], keyCodeConfidence: r["key_code_confidence"],
+                loginLink: (r["login_link"] as String?).flatMap(SignInLink.clean),
+                loginLinkConfidence: r["login_link_confidence"], loginLinkKind: r["login_link_kind"],
+                dmarc: r["dmarc"], hasAttachment: r["has_attachment"] ?? false,
+                bcc: decodeAddresses(r["bcc_json"]),
+                inReplyTo: ((r["in_reply_to"] as String?) ?? "").split(separator: " ").first.map(String.init))
+        }
+    }
+
+    /// A thread's unread messages.
+    public func unreadIds(inThread threadId: String) throws -> Set<String> {
+        Set(try String.fetchAll(self, sql: "SELECT id FROM email WHERE thread_id = ? AND seen = 0", arguments: [threadId]))
+    }
+
+    /// The stored bodies of a thread's messages, compressed, in one query. `except`: ids already decoded.
+    public func storedBodies(inThread threadId: String, except: Set<String> = []) throws -> [String: StoredBody] {
+        var out: [String: StoredBody] = [:]
+        for r in try Row.fetchAll(self, sql: """
+            SELECT b.email_id, b.format, b.data, b.parts, b.truncated FROM body b JOIN email e ON e.id = b.email_id WHERE e.thread_id = ?
+            """, arguments: [threadId]) where !except.contains(r["email_id"]) {
+            out[r["email_id"]] = StoredBody(format: r["format"], data: r["data"], parts: r["parts"], truncated: r["truncated"])
+        }
+        guard !out.isEmpty else { return out }
+        for a in try attachments(inThread: threadId) where out[a.emailId] != nil { out[a.emailId]?.attachments.append(a) }
+        return out
+    }
+
+    /// A message's stored body, or nil if it has not been fetched.
+    public func body(_ emailId: String) throws -> StoredBody? {
+        guard var b = try Row.fetchOne(self, sql: "SELECT format, data, parts, truncated FROM body WHERE email_id = ?", arguments: [emailId])
+            .map({ StoredBody(format: $0["format"], data: $0["data"], parts: $0["parts"], truncated: $0["truncated"]) }) else { return nil }
+        b.attachments = try attachments(emailId)
+        return b
+    }
+
+    /// The stored body of a message as plain text, or nil if it has not been fetched.
+    public func bodyText(_ emailId: String) throws -> String? {
+        try body(emailId)?.decode().text
+    }
+
+    /// `meta` key: the primary send-as address, as the server's settings last said.
+    static let primaryIdentityKey = "identity.primary"
+
+    /// The account's identities, the primary first (the first of the server's send-as addresses, as last read), then
+    /// by address. New mail goes out from the first.
+    public func identities() throws -> [IdentityDTO] {
+        let access = try mailboxAccess()
+        let rows = try Row.fetchAll(self, sql: """
+            SELECT * FROM identity
+            ORDER BY lower(email) = lower(COALESCE((SELECT value FROM meta WHERE key = ?), '')) DESC, email
+            """, arguments: [Self.primaryIdentityKey]).map {
+            IdentityDTO(id: $0["id"], name: $0["name"], email: $0["email"], textSignature: $0["text_signature"])
+        }
+        guard let allowed = access?.allowed else { return rows }
+        return rows.filter { allowed.contains($0.email.lowercased()) }.sorted {
+            ($0.email.lowercased() == access?.primary ? 0 : 1) < ($1.email.lowercased() == access?.primary ? 0 : 1)
+        }
+    }
+
+    public func pendingOutboxCount() throws -> Int {
+        try Int.fetchOne(self, sql: "SELECT COUNT(*) FROM outbox") ?? 0
+    }
+}
+
+/// A body as stored: `text` (the sender's plain text), `html`, or `html-stripped` (text reduced from HTML by
+/// a build before the HTML reader, fetched again as HTML when opened).
+public struct StoredBody: Sendable {
+    public var format: String
+    public var data: Data
+    /// What the fetch stored: 1 with its attachment list, 2 with every display part. An older body is fetched again
+    /// when its thread opens, and shown meanwhile.
+    public var parts: Int = StoredBody.currentParts
+    /// A part was longer than the fetch's `maxBodyValueBytes`: the stored text is not the whole message.
+    public var truncated = false
+    public var attachments: [Attachment] = []
+
+    public static let currentParts = 2
+
+    public var isCurrent: Bool { format != "html-stripped" && parts >= Self.currentParts }
+
+    /// Decoded, off the main thread: the HTML's text is read here too, for quoting and the fallback.
+    public func decode() -> MessageBody {
+        let s = BodyCodec.decode(data)
+        var b = format == "html" ? MessageBody(text: PlainText.fromHTML(s), html: s) : MessageBody(text: s, html: nil)
+        // The reader doesn't draw `cid:` parts in the HTML yet, so every part is a chip, inline ones included:
+        // otherwise an invoice whose only file is an inline image couldn't be opened.
+        b.attachments = attachments
+        b.inlineImages = b.html == nil ? [] : attachments.filter(\.inline)
+        b.truncated = truncated
+        return b
+    }
+}
+
+/// A message's body as views use it.
+public struct MessageBody: Sendable, Equatable {
+    public var text: String
+    public var html: String?
+    /// Files shown as chips: every part, including the inline ones the HTML places with `cid:`.
+    public var attachments: [Attachment] = []
+    /// The inline parts the HTML places with `cid:` (also in `attachments`).
+    public var inlineImages: [Attachment] = []
+    /// Not the whole message: a part was too long to fetch in full.
+    public var truncated = false
+
+    public init(text: String, html: String?, attachments: [Attachment] = []) {
+        self.text = text
+        self.html = html
+        self.attachments = attachments
+    }
+}
+
+/// Bodies are stored LZFSE-compressed (design.md "Tables").
+public enum BodyCodec {
+    static func encode(_ text: String) -> Data {
+        let raw = Data(text.utf8)
+        return (try? (raw as NSData).compressed(using: .lzfse) as Data) ?? raw
+    }
+
+    public static func decode(_ data: Data) -> String {
+        if let d = try? (data as NSData).decompressed(using: .lzfse) as Data { return String(decoding: d, as: UTF8.self) }
+        return String(decoding: data, as: UTF8.self)
+    }
+}

@@ -1,0 +1,11 @@
+# Courier for Mac and iPhone
+
+- Follow [Self-builds](README.md#self-builds). Set `COURIER_BUNDLE_ID` to your own ID before
+  signing or enrollment. Never sign with the publisher’s ID. Ask before using signing
+  credentials, installing on a device or changing a server.
+- Use sample data or the [local server](README.md#local-server). Keep tests away from live
+  mailboxes. Never open links from mail or commit credentials, private mail or signing files.
+- Keep views local. Write changes and their outbox entries in one transaction. Never retry
+  a send with an unknown outcome. Check [server capabilities](docs/server-requirements.md).
+- Run `make check` and `python3 -B scripts/test_apple_build.py` before a PR. CI runs on
+  `main`, manual dispatch or the `run-ci` PR label.

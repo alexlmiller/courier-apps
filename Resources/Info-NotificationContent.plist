@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key><string>CourierNotificationContent</string>
+	<key>CFBundleIdentifier</key><string>net.alexmiller.courier.notification-content</string>
+	<key>CFBundleName</key><string>courier notification content</string>
+	<key>CFBundleDisplayName</key><string>courier</string>
+	<key>CFBundlePackageType</key><string>XPC!</string>
+	<key>CFBundleShortVersionString</key><string>0.1</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>MinimumOSVersion</key><string>26.0</string>
+	<key>UIDeviceFamily</key><array><integer>1</integer></array>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionPointIdentifier</key><string>com.apple.usernotifications.content-extension</string>
+		<key>NSExtensionPrincipalClass</key><string>NotificationViewController</string>
+		<key>NSExtensionAttributes</key>
+		<dict>
+			<key>UNNotificationExtensionCategory</key>
+			<array>
+				<string>MAIL</string>
+				<string>SIGN_IN_CODE</string>
+				<string>SIGN_IN_LINK</string>
+				<string>INVITATION</string>
+				<string>EVENT</string>
+				<string>EVENT_PLACE</string>
+				<string>EVENT_PLAIN</string>
+			</array>
+			<key>UNNotificationExtensionDefaultContentHidden</key><true/>
+			<key>UNNotificationExtensionInitialContentSizeRatio</key><real>0.5</real>
+		</dict>
+	</dict>
+</dict>
+</plist>

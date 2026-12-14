@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key><string>CourieriOS</string>
+	<key>CFBundleIdentifier</key><string>net.alexmiller.courier</string>
+	<key>CFBundleName</key><string>courier</string>
+	<key>CFBundleDisplayName</key><string>courier</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>0.1</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>MinimumOSVersion</key><string>26.0</string>
+	<key>NSCameraUsageDescription</key><string>Scan the server address from Courier’s Apps page.</string>
+	<key>LSRequiresIPhoneOS</key><true/>
+	<key>UIDeviceFamily</key><array><integer>1</integer></array>
+	<key>UILaunchScreen</key><dict/>
+	<key>UIApplicationSceneManifest</key>
+	<dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
+	<key>UISupportedInterfaceOrientations</key>
+	<array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+	<key>CFBundleURLTypes</key>
+	<array><dict>
+		<key>CFBundleURLName</key><string>net.alexmiller.courier.oauth</string>
+		<key>CFBundleURLSchemes</key><array><string>net.alexmiller.courier</string></array>
+	</dict></array>
+	<!-- Alerts are communication notifications, so each shows its sender's avatar (design.md "Push"). -->
+	<key>NSUserActivityTypes</key>
+	<array><string>INSendMessageIntent</string></array>
+	<key>LSApplicationQueriesSchemes</key>
+	<array><string>zoomus</string><string>zoommtg</string><string>gmeet</string></array>
+</dict>
+</plist>
