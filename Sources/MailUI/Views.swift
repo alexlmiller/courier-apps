@@ -622,8 +622,7 @@ struct MessageView<Files: View>: View {
     @State private var details = false
     /// Show Original from the message's menu: nil follows whether the mail is designed (`MailDocument.isDesigned`).
     @State private var originalPick: Bool?
-    @State private var showsQuote = false
-    @State private var showsSignature = false
+    @State private var showsFullMessage = false
     @Environment(\.findHighlight) private var findHighlight
 
     private var reading: ReadingBody? {
@@ -667,20 +666,17 @@ struct MessageView<Files: View>: View {
 
     /// Show the full part while searching, so a hit in a folded section can be highlighted.
     @ViewBuilder private func page(_ reading: ReadingBody) -> some View {
-        let fold = !original && !message.isDraft && message.listUnsubscribe == nil
+        let canFold = reading.hasFoldedContent && !original && !message.isDraft && message.listUnsubscribe == nil
             && !QuotedHistory.isForwardSubject(message.subject) && (findHighlight ?? "").isEmpty
-        let signature = !fold || showsSignature
-        let history = !fold || showsQuote
-        let onWhite = original || (reading.designedHistory && history && originalPick == nil)
-        let shown = reading.visible(showSignature: signature, showHistory: history)
+        let expanded = !canFold || showsFullMessage
+        let onWhite = original || (reading.designedHistory && expanded && originalPick == nil)
+        let shown = reading.visible(expanded: expanded)
         let mode: RemoteContent.Mode = images ? .images : .none
         let document = reading.isHTML
-            ? MailDocument.html(shown, mode: mode, original: onWhite, designed: reading.designed || (reading.designedHistory && history))
+            ? MailDocument.html(shown, mode: mode, original: onWhite, designed: reading.designed || (reading.designedHistory && expanded))
             : MailDocument.text(shown)
         let placeholder = reading.isHTML ? message.preview : String(shown.prefix(20_000))
-        let key = message.id + (onWhite ? "#original" : "") +
-            (reading.hasSignature && !signature ? "#no-signature" : "") +
-            (reading.hasHistory && !history ? "#no-history" : "")
+        let key = message.id + (onWhite ? "#original" : "") + (expanded ? "" : "#folded")
         // Keep the same WebView when a section opens. Only its remembered height changes keys.
         let view = BodyView(document: document, mode: mode, key: key, placeholder: placeholder, onWhite: onWhite).id(message.id)
         if onWhite {
@@ -690,15 +686,7 @@ struct MessageView<Files: View>: View {
         } else {
             view
         }
-        if fold && (reading.hasSignature || reading.hasHistory) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 18) { sections(reading) }.fixedSize(horizontal: true, vertical: false)
-                VStack(alignment: .leading, spacing: 0) { sections(reading) }
-            }
-            #if os(iOS)
-            .padding(.vertical, -7)
-            #endif
-        }
+        if canFold { messageToggle }
     }
 
     private var collapsed: some View {
@@ -866,29 +854,26 @@ struct MessageView<Files: View>: View {
         .onTapGesture { withAnimation(.snappy(duration: 0.2)) { details = false } }
     }
 
-    @ViewBuilder private func sections(_ reading: ReadingBody) -> some View {
-        if reading.hasSignature { disclosure("Signature", expanded: $showsSignature) }
-        if reading.hasHistory { disclosure("Quoted history", expanded: $showsQuote) }
-    }
-
-    private func disclosure(_ title: String, expanded: Binding<Bool>) -> some View {
-        Button { expanded.wrappedValue.toggle() } label: {
-            HStack(spacing: 5) {
-                Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.forward")
-                    .scaledFont(9, weight: .semibold).frame(width: 10)
-                Text(title).scaledFont(12, weight: .medium)
-            }
-            .foregroundStyle(Theme.secondary)
-            #if os(iOS)
-            .frame(minHeight: 44)
-            #else
-            .frame(minHeight: 22)
-            #endif
-            .contentShape(Rectangle())
+    private var messageToggle: some View {
+        Button { showsFullMessage.toggle() } label: {
+            Image(systemName: "ellipsis")
+                .scaledFont(12, weight: .bold)
+                .foregroundStyle(Theme.secondary)
+                .frame(width: 34, height: 16)
+                .background(Theme.fill, in: Capsule())
+                #if os(iOS)
+                .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                #else
+                .frame(minHeight: 22)
+                #endif
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityValue(expanded.wrappedValue ? "Expanded" : "Collapsed")
+        .accessibilityLabel(showsFullMessage ? "Collapse message" : "Show full message")
+        .accessibilityValue(showsFullMessage ? "Expanded" : "Collapsed")
+        #if os(iOS)
+        .padding(.vertical, -7)
+        #endif
     }
 
     private var imagesStrip: some View {

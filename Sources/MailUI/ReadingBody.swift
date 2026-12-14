@@ -1,7 +1,7 @@
 import MailCore
 
-/// A read-only view of the MIME part we actually display. Keep both cuts relative to that
-/// same string. Reopening both sections always returns the unmodified source.
+/// The reader folds the signature and quoted history together. Expanding always returns
+/// the unmodified MIME part.
 struct ReadingBody {
     let source: String
     let isHTML: Bool
@@ -9,8 +9,7 @@ struct ReadingBody {
     private(set) var designedHistory = false
     private let signature: Range<Int>?
     private let history: Int?
-    var hasSignature: Bool { signature != nil }
-    var hasHistory: Bool { history != nil }
+    var hasFoldedContent: Bool { signature != nil || history != nil }
 
     init(_ body: MessageBody, foldsQuote: Bool) {
         source = body.html ?? body.text
@@ -41,19 +40,17 @@ struct ReadingBody {
         }
     }
 
-    func visible(showSignature: Bool, showHistory: Bool) -> String {
-        let cut = showHistory ? nil : history
-        let omit = showSignature ? nil : signature
-        guard cut != nil || omit != nil else { return source }
-        let bytes = source.utf8.prefix(cut ?? source.utf8.count)
+    func visible(expanded: Bool) -> String {
+        guard !expanded, hasFoldedContent else { return source }
+        let bytes = source.utf8.prefix(history ?? source.utf8.count)
         let result: String
-        if let omit {
-            result = String(decoding: bytes.prefix(omit.lowerBound), as: UTF8.self)
-                + String(decoding: bytes.dropFirst(omit.upperBound), as: UTF8.self)
+        if let signature {
+            result = String(decoding: bytes.prefix(signature.lowerBound), as: UTF8.self)
+                + String(decoding: bytes.dropFirst(signature.upperBound), as: UTF8.self)
         } else {
             result = String(decoding: bytes, as: UTF8.self)
         }
-        return isHTML && (cut != nil || !hasHistory) ? MailDocument.trimmingTrailingBlanks(result) : result
+        return isHTML ? MailDocument.trimmingTrailingBlanks(result) : result
     }
 
     // A conversation redraws on every selection and sync. Reanalyze only a changed body.

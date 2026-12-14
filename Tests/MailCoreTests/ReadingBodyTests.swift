@@ -12,17 +12,15 @@ struct ReadingBodyTests {
         ReadingBody(MessageBody(text: "Preview", html: value), foldsQuote: true)
     }
 
-    @Test func plainSignatureAndQuotedHistoryOpenIndependently() {
+    @Test func plainSignatureAndQuotedHistoryOpenTogether() {
         let reply = "Oui, ça marche 👋\r\n\r\nMerci,\nRenée"
         let signature = "\r\n\r\n-- \r\nRenée L.\r\n+1 555 0100"
         let quote = "\r\n\r\nOn Tue, Sam wrote:\n> Lunch tomorrow?"
         let source = reply + signature + quote
         let reading = text(source)
-        #expect(reading.hasHistory && reading.hasSignature)
-        #expect(reading.visible(showSignature: false, showHistory: false) == reply)
-        #expect(reading.visible(showSignature: true, showHistory: false) == reply + signature)
-        #expect(reading.visible(showSignature: false, showHistory: true) == reply + quote)
-        #expect(reading.visible(showSignature: true, showHistory: true).utf8.elementsEqual(source.utf8))
+        #expect(reading.hasFoldedContent)
+        #expect(reading.visible(expanded: false) == reply)
+        #expect(reading.visible(expanded: true).utf8.elementsEqual(source.utf8))
     }
 
     @Test func htmlSignatureWithAnImageBeforeNestedGmailQuotes() {
@@ -32,21 +30,32 @@ struct ReadingBodyTests {
         let source = reply + "<br>" + signature + "<br>" + quote
         let reading = html(source)
         #expect(!reading.designed)
-        #expect(reading.hasSignature && reading.hasHistory)
-        #expect(reading.visible(showSignature: false, showHistory: false) == reply)
-        #expect(reading.visible(showSignature: true, showHistory: false) == reply + "<br>" + signature)
-        #expect(reading.visible(showSignature: false, showHistory: true) == reply + "<br><br>" + quote)
-        #expect(reading.visible(showSignature: true, showHistory: true).utf8.elementsEqual(source.utf8))
+        #expect(reading.hasFoldedContent)
+        #expect(reading.visible(expanded: false) == reply)
+        #expect(reading.visible(expanded: true).utf8.elementsEqual(source.utf8))
+    }
+
+    @Test func oneDisclosureRestoresEitherOrBothTails() {
+        let signature = "\n\nSent from my iPhone"
+        let history = "\n\nOn Friday, Jo wrote:\n> See you then?"
+        for tail in ["", signature, history, signature + history] {
+            let source = "Yes!" + tail
+            let reading = text(source)
+            #expect(reading.hasFoldedContent == !tail.isEmpty)
+            #expect(reading.visible(expanded: false) == "Yes!")
+            #expect(reading.visible(expanded: true) == source)
+            #expect(reading.visible(expanded: false) == "Yes!")
+        }
     }
 
     @Test func htmlIsAuthoritativeAndTheFirstMessageKeepsContext() {
         let plain = "Yes.\n\nOn Tue Sam wrote:\n> Lunch?"
         let different = MessageBody(text: plain, html: "<div>Yes.</div>")
-        #expect(!ReadingBody(different, foldsQuote: true).hasHistory)
-        #expect(text(plain).visible(showSignature: false, showHistory: false) == "Yes.")
+        #expect(!ReadingBody(different, foldsQuote: true).hasFoldedContent)
+        #expect(text(plain).visible(expanded: false) == "Yes.")
         let both = MessageBody(text: plain, html: "<div>Yes.</div><blockquote type=cite>Lunch?</blockquote>")
-        #expect(ReadingBody(both, foldsQuote: true).visible(showSignature: false, showHistory: false) == "<div>Yes.</div>")
-        #expect(!ReadingBody(both, foldsQuote: false).hasHistory)
+        #expect(ReadingBody(both, foldsQuote: true).visible(expanded: false) == "<div>Yes.</div>")
+        #expect(!ReadingBody(both, foldsQuote: false).hasFoldedContent)
     }
 
     @Test func signatureMarkersFromMailClients() {
@@ -64,19 +73,19 @@ struct ReadingBodyTests {
         ] {
             let source = reply + "<div><br></div>" + block + "<p>&nbsp;</p>"
             let reading = html(source)
-            #expect(reading.visible(showSignature: false, showHistory: false) == reply, "\(block)")
-            #expect(reading.visible(showSignature: true, showHistory: true) == source)
+            #expect(reading.visible(expanded: false) == reply, "\(block)")
+            #expect(reading.visible(expanded: true) == source)
         }
     }
 
     @Test func onlyIsolatedPhoneFootersFold() {
         for line in ["Sent from my iPhone", "Get Outlook for Android<https://aka.ms/example>", "Envoyé de mon iPhone"] {
-            #expect(text("OK\r\n\r\n" + line + "\n").visible(showSignature: false, showHistory: false) == "OK")
-            #expect(!text(line).hasSignature)
-            #expect(!text("OK\n" + line + "\nOne last question").hasSignature)
+            #expect(text("OK\r\n\r\n" + line + "\n").visible(expanded: false) == "OK")
+            #expect(!text(line).hasFoldedContent)
+            #expect(!text("OK\n" + line + "\nOne last question").hasFoldedContent)
         }
-        #expect(!html("<div>I keep seeing <span>Sent from my iPhone</span></div>").hasSignature)
-        #expect(!html("<div>OK</div><pre>Sent from my iPhone</pre>").hasSignature)
+        #expect(!html("<div>I keep seeing <span>Sent from my iPhone</span></div>").hasFoldedContent)
+        #expect(!html("<div>OK</div><pre>Sent from my iPhone</pre>").hasFoldedContent)
     }
 
     @Test func preserveSignOffsDividersAndImportantTails() {
@@ -86,7 +95,7 @@ struct ReadingBodyTests {
             "Details\n--\nPlease bring the invoice", "Hi\n-- \nDana\nPlease send it today.",
             "Draft\n--\n", "FYI\nBegin forwarded message:\nHi\n-- \nSam",
             "Subject\n--\nThe next paragraph is part of the message."
-        ] { #expect(!text(message).hasSignature, "\(message)") }
+        ] { #expect(!text(message).hasFoldedContent, "\(message)") }
         let signature = "<div class=gmail_signature>Sam</div>"
         for source in [
             signature, "<div>Hi</div>" + signature + "<p>P.S. Please call</p>",
@@ -94,7 +103,7 @@ struct ReadingBodyTests {
             "Hi<div class=gmail_signature>Sam", "Hi<div class=gmail_signature_extra>Sam</div>",
             "Hi<blockquote>" + signature + "</blockquote>", "Hi<div id=Signature>&nbsp;</div>",
             "Hi<!-- " + signature + " -->", "Hi" + signature + "<!--", "Hi<script>" + signature + "</script>"
-        ] { #expect(!html(source).hasSignature, "\(source)") }
+        ] { #expect(!html(source).hasFoldedContent, "\(source)") }
     }
 
     @Test func forwardSubjectsProtectAnUnmarkedOriginal() {
@@ -108,9 +117,9 @@ struct ReadingBodyTests {
         let reply = "<div>Thanks for the update!</div>"
         let quote = "<div class=gmail_quote><table role=presentation><tr><td>Total $12</td></tr></table></div>"
         let reading = html(reply + quote)
-        #expect(reading.hasHistory && !reading.designed && reading.designedHistory)
-        #expect(reading.visible(showSignature: false, showHistory: false) == reply)
-        #expect(reading.visible(showSignature: true, showHistory: true) == reply + quote)
+        #expect(reading.hasFoldedContent && !reading.designed && reading.designedHistory)
+        #expect(reading.visible(expanded: false) == reply)
+        #expect(reading.visible(expanded: true) == reply + quote)
     }
 
     @Test func designedAndTruncatedMailNeverFoldEvenWithReplyMarkers() {
@@ -118,20 +127,20 @@ struct ReadingBodyTests {
         for template in ["<table role=presentation><tr><td>Order</td></tr></table>", "<style>@media(max-width:600px){.a{width:100%}}</style>"] {
             let source = template + tail
             let reading = html(source)
-            #expect(reading.designed && !reading.hasHistory && !reading.hasSignature)
-            #expect(reading.visible(showSignature: false, showHistory: false) == source)
+            #expect(reading.designed && !reading.hasFoldedContent)
+            #expect(reading.visible(expanded: false) == source)
         }
         var body = MessageBody(text: "", html: tail)
         body.truncated = true
         let partial = ReadingBody(body, foldsQuote: true)
-        #expect(!partial.hasHistory && !partial.hasSignature)
+        #expect(!partial.hasFoldedContent)
     }
 
     @Test @MainActor func cacheFollowsBodyChangesAndThreadPosition() {
         let body = MessageBody(text: "Yes.\n> Lunch?", html: nil)
-        #expect(ReadingBody.cached(id: "A", body: body, foldsQuote: true).hasHistory)
-        #expect(!ReadingBody.cached(id: "A", body: body, foldsQuote: false).hasHistory)
+        #expect(ReadingBody.cached(id: "A", body: body, foldsQuote: true).hasFoldedContent)
+        #expect(!ReadingBody.cached(id: "A", body: body, foldsQuote: false).hasFoldedContent)
         let edited = MessageBody(text: "Yes.\nSent from my iPhone", html: nil)
-        #expect(ReadingBody.cached(id: "A", body: edited, foldsQuote: false).hasSignature)
+        #expect(ReadingBody.cached(id: "A", body: edited, foldsQuote: false).hasFoldedContent)
     }
 }
