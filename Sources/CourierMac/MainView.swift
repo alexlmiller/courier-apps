@@ -53,7 +53,7 @@ struct MainView: View {
     @SceneStorage("sidePanel.shown") private var storedPanelShown = true
     @SceneStorage("sidePanel.tab") private var storedPanelTab = MacWindow.PanelTab.opens.rawValue
 
-    var body: some View {
+    private var mailLayout: some View {
         HStack(spacing: 0) {
             Group {
                 if window.calendarOpen { CalendarView(screen: window.calendar).overlay(alignment: .bottom) { capsule.padding(.bottom, 32) } }
@@ -122,6 +122,10 @@ struct MainView: View {
         .background(Theme.ground)
         .background(WindowReader { window.window = $0 })
         .ignoresSafeArea(edges: .top)
+    }
+
+    private var presentedLayout: some View {
+        mailLayout
         .sheet(isPresented: Bindable(app).paletteOpen) {
             CommandPalette(commands: window.paletteCommands(), search: { text in
                 window.reading = false
@@ -154,6 +158,10 @@ struct MainView: View {
                 }
             }
         }
+    }
+
+    private var mailboxContent: some View {
+        presentedLayout
         .onAppear {
             model.readsOnSelect = false
             window.openSettings = { openSettings() }
@@ -211,6 +219,10 @@ struct MainView: View {
                 if !old.isSearch { window.searchFocus += 1 }
             }
         }
+    }
+
+    var body: some View {
+        mailboxContent
         .onChange(of: window.searchFocus) { searchFocused = true }
         .onChange(of: window.reading) { _, now in
             if now, app.composer?.accountId != model.id, !window.hasPendingWrite { pageFocused = true }
