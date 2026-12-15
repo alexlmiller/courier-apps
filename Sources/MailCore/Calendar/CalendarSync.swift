@@ -203,7 +203,10 @@ extension AccountContext {
     }
 
     /// A `StateChange` for a calendar type, or a reconnect: the next sync run includes the calendar.
-    func calendarChanged() { calendarDirty = true }
+    func calendarChanged() {
+        calendarDirty = true
+        feedsSyncedAt = nil
+    }
 
     /// How far recurring events are expanded: from a year back to two years ahead of this month's start.
     static func calendarWindow(now: Date = Date()) -> DateInterval {

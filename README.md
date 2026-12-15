@@ -13,6 +13,8 @@ Edits stay on this device. Remove the sample account to delete them.
 
 **Settings → Appearance → Theme** switches between Vellum and Clean on this device.
 
+**Available on `main` after beta 4**
+
 On Mac, choose **Settings → Default Apps** to open email links, calendar files and
 calendar subscriptions in Courier. On iPhone, approved builds can be selected under
 **Settings → Apps → Default Apps → Email**. [iOS has no default calendar app setting](https://support.apple.com/guide/iphone/change-the-default-apps-iphc57feab64/ios).
@@ -27,7 +29,8 @@ ask separately before your server fetches the feed.
 Copy the server address or scan the QR code on iPhone. Sign in with your own login and
 passkey. Shared inboxes appear automatically. App passwords sync mail only.
 
-[Download the app source](https://github.com/alexlmiller/courier-apps/releases/download/v1.0.0-beta.4/courier-apps-v1.0.0-beta.4.zip).
+[Download the beta 4 app source](https://github.com/alexlmiller/courier-apps/releases/download/v1.0.0-beta.4/courier-apps-v1.0.0-beta.4.zip).
+For default apps and calendar file imports, use [the latest source on `main`](https://github.com/alexlmiller/courier-apps/archive/refs/heads/main.zip).
 Open the extracted folder in Codex or Claude Code and paste this prompt.
 
 ```text
