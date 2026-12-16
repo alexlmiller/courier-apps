@@ -100,7 +100,7 @@ struct DayPanel: View {
                         defer { drawing = nil }
                         guard let d = drawing, let start = cal.date(byAdding: .minute, value: d.from * 15, to: day),
                               let end = cal.date(byAdding: .minute, value: d.to * 15, to: day) else { return }
-                        screen.openQuickAdd(QuickAdd.phrase(start: start, end: end, calendar: cal) + " ")
+                        screen.openQuickAdd(start: start, end: end)
                     })
                     ForEach(layout.blocks) { b in
                         let w = col / CGFloat(b.columns)

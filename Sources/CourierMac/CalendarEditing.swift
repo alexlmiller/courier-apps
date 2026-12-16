@@ -28,9 +28,20 @@ extension CalendarScreen {
     // MARK: Quick add
 
     func openQuickAdd(_ text: String = "") {
-        details = nil
+        closeDetails()
         quickAdd = QuickAddState(text: text)
         if !text.isEmpty { readQuickAdd() }
+    }
+
+    /// Drawing on either grid starts the same editable line as C, ready for a title.
+    func openQuickAdd(start: Date, end: Date) {
+        guard start < end else { return }
+        selected = nil
+        closeDetails()
+        var draft = QuickAddState(text: QuickAdd.phrase(start: start, end: end, calendar: calendar) + " ")
+        draft.drawnRange = start..<end
+        quickAdd = draft
+        readQuickAdd()
     }
 
     /// `B` on a thread: quick add written from it, the first time found in the line.
@@ -72,9 +83,7 @@ extension CalendarScreen {
             quickAdd = q
             readQuickAdd()
         } else if let t = r.tokens.first(where: { $0.kind == .guest && $0.range == g.range }) {
-            let kept = model.quickAddParser().restoring(t, in: r)
-            q.text = kept.text
-            q.result = kept
+            q.read(model.quickAddParser(), keepingAsTitle: r.keptAsTitle + [t.range])
             q.choice = 0
             quickAdd = q
         }
@@ -153,14 +162,6 @@ extension CalendarScreen {
             e.guestOnly = !d.mine
             editor = e
         }
-    }
-
-    /// A new event over the time drawn or double-clicked on the grid.
-    func newEvent(start: Date, end: Date) {
-        selected = nil
-        closeDetails()
-        editor = Self.editor(new: EventFields(summary: "", start: start, end: end, alerts: model.calendarSettings.defaultAlertIntervals),
-                             calendar: defaultCalendar, defaultAlertMinutes: model.calendarSettings.defaultAlertMinutes)
     }
 
     static func whenText(_ f: EventFields) -> String { EditorState.whenText(f) }
