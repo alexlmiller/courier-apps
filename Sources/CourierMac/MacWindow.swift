@@ -150,10 +150,7 @@ final class MacWindow {
     /// so a table made as search opens can't take the keys back and turn Backspace into Trash.
     private(set) var wantsList = true
 
-    /// Text is being edited in the key window (the search field, a reply's body): list focus is never taken from it
-    /// unasked.
-    /// No text has the keys: neither a field being edited nor selectable text, such as the beacon's code, which
-    /// keeps them until Esc.
+    /// Automatic focus changes must leave both editors and selectable text alone.
     static var focusIsFree: Bool {
         guard let w = NSApp.keyWindow, let r = w.firstResponder, r !== w else { return true }
         // The closing composer's own field or button, already out of the window or on its way out.
@@ -395,7 +392,7 @@ final class MacWindow {
     }
 
     /// True when the key was this window's.
-    private func handle(_ e: NSEvent) -> Bool {
+    func handle(_ e: NSEvent) -> Bool {
         guard let w = e.window, w === window, w.attachedSheet == nil else { return false }
         let spec = KeyMap.spec(e)
         // Accounts cycle from anywhere in the window, even while typing in a search.
@@ -433,12 +430,18 @@ final class MacWindow {
         // A calendar panel (quick add, the editor, a question) takes its own keys.
         if calendarOpen, calendar.modalOpen { return false }
         if mailQuickAdd { return false }
-        // Selectable text (the beacon's code, a header) keeps its keys; Esc gives them back to the mail.
+        // A click on selectable text (subject, address, code) leaves a read-only text view
+        // as first responder. Route printable shortcuts, but leave copy, selection,
+        // navigation and deletion to AppKit. Escape still releases the text selection.
         if w.firstResponder is NSTextView {
-            guard spec == "escape" else { return false }
-            w.makeFirstResponder(nil)
-            if place == .list { listFocus += 1 }
-            return true
+            if spec == "escape" {
+                w.makeFirstResponder(nil)
+                if place == .list { listFocus += 1 }
+                return true
+            }
+            guard e.modifierFlags.isDisjoint(with: [.command, .option, .control]),
+                  let c = e.characters?.first, c.isLetter || c.isNumber || c.isPunctuation || c.isSymbol
+            else { return false }
         }
         // A button or other control with the keys (the day panel's, say) keeps them; mail keys need the list or page.
         if w.firstResponder is NSControl, !(w.firstResponder is MailTable) { return false }
