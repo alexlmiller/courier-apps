@@ -90,10 +90,10 @@ extension CalendarScreen {
         if q.asking != nil { chooseGuest(); return false }
         guard var f = EventFields(r) else { return false }
         q.source?.add(to: &f)
-        let target = model.writableCalendar(named: r.calendar)
+        let target = model.quickAddCalendar(named: r.calendar)?.href
         quickAdd = nil
-        if openEditor {
-            editor = Self.editor(new: f, calendar: target ?? defaultCalendar, defaultAlertMinutes: model.calendarSettings.defaultAlertMinutes)
+        if openEditor || target == nil {
+            editor = Self.editor(new: f, calendar: target, defaultAlertMinutes: model.calendarSettings.defaultAlertMinutes)
             return true
         }
         Task { _ = await model.addEvent(f, calendar: target) }
@@ -225,7 +225,8 @@ extension CalendarScreen {
         closeDetails()
         var f = d.fields
         f.guests = f.guests.filter { !d.me.contains($0.email.lowercased()) }
-        editor = Self.editor(new: f, calendar: selectedItem.map(\.calendarHref) ?? defaultCalendar)
+        let source = selectedItem.flatMap { readOnly($0) ? nil : $0.calendarHref }
+        editor = Self.editor(new: f, calendar: source ?? defaultCalendar)
     }
 
     /// `⌫` in details.

@@ -34,6 +34,7 @@ public struct CalendarSettingsView: View {
                 ForEach(Self.weekdays, id: \.self) { day in workDay(day) }
             }
             Section("Events") {
+                defaultCalendarPicker
                 Picker("Default Length", selection: Binding(get: { s.defaultLength }, set: { v in change { $0.defaultLength = v } })) {
                     ForEach(Self.lengthChoices(including: s.defaultLength), id: \.self) { Text(Self.length($0)).tag($0) }
                 }
@@ -75,6 +76,23 @@ public struct CalendarSettingsView: View {
             Button("Remove Calendar", role: .destructive) { model.removeCalendarFeed(f.id) }
         } message: { _ in
             Text("Its events leave the calendar. Adding it again needs its address.")
+        }
+    }
+
+    @ViewBuilder private var defaultCalendarPicker: some View {
+        let writable = model.calendars.filter { !$0.readOnly }
+        if let first = writable.first {
+            Picker("Default Calendar", selection: Binding(get: { s.defaultCalendarHref }, set: { href in
+                change { $0.defaultCalendarHref = href }
+            })) {
+                if let href = s.defaultCalendarHref, model.defaultCalendar == nil {
+                    Text("Unavailable").tag(Optional(href)).disabled(true)
+                }
+                Text("Automatic (\(first.name))").tag(nil as String?)
+                ForEach(writable) { Text($0.name).tag(Optional($0.href)) }
+            }
+        } else {
+            LabeledContent("Default Calendar", value: "No writable calendars")
         }
     }
 

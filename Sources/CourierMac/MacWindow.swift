@@ -1096,8 +1096,8 @@ final class MacWindow {
                 guard let self else { return }
                 // A name that matches more than one person asks first, in quick add.
                 if r.guests.contains(where: \.isAmbiguous) { return open() }
-                guard let f = EventFields(r) else { return open() }
-                Task { [owner = self.owner] in _ = await owner.addEvent(f) }
+                guard let f = EventFields(r), let target = owner.quickAddCalendar(named: r.calendar) else { return open() }
+                Task { [owner = self.owner] in _ = await owner.addEvent(f, calendar: target.href) }
             })
         }
         for (i, e) in l.events.enumerated() {

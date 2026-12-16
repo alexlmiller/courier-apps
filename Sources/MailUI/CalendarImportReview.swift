@@ -25,8 +25,8 @@ struct CalendarImportReview: View {
     private var model: AccountModel? { accounts.first { $0.id == accountID } }
     private var calendars: [CalendarInfo] { model?.calendars.filter { !$0.readOnly } ?? [] }
     private var destination: CalendarInfo? {
-        guard let calendarHref else { return calendars.first }
-        return calendars.first { $0.href == calendarHref }
+        guard let href = calendarHref ?? model?.defaultCalendar else { return nil }
+        return calendars.first { $0.href == href }
     }
 
     private var title: String {
@@ -81,6 +81,7 @@ struct CalendarImportReview: View {
                         }
                         if case .events = item, !calendars.isEmpty {
                             Picker("Calendar", selection: Binding(get: { destination?.href }, set: { calendarHref = $0 })) {
+                                if destination == nil { Text("Choose a calendar").tag(nil as String?) }
                                 ForEach(calendars) { Text($0.name).tag(Optional($0.href)) }
                             }
                         }

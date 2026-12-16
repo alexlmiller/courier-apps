@@ -234,6 +234,40 @@ final class FakeCalDAV: HTTPTransport, Sendable {
         try ctx.mail.read { try $0.occurrences(from: now.addingTimeInterval(-86_400 * days), to: now.addingTimeInterval(86_400 * days)) }
     }
 
+    @Test @MainActor func quickAddUsesTheLatestCalendarSelectionUnlessTheLineNamesAnother() async throws {
+        let ctx = try context()
+        try ctx.mail.write { db in
+            try db.execute(sql: """
+                INSERT INTO calendar (href, name, read_only, position) VALUES
+                    ('/work/', 'Work', 0, 0), ('/home/', 'Home', 0, 1), ('/feed/', 'Holidays', 1, 2)
+                """)
+        }
+        let record = AccountRecord(id: "test", sessionURL: mail.sessionURL, username: "test", name: "Test")
+        let model = AccountModel(record: record, context: ctx)
+        model.reloadAgenda(now: now)
+        for _ in 0..<400 where !model.hasCalendar { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(model.defaultCalendar == "/work/")
+
+        var settings = model.calendarSettings
+        settings.defaultCalendarHref = "/home/"
+        model.saveCalendarSettings(settings)
+        // Preview immediately, before the asynchronous settings save has a chance to run.
+        #expect(model.defaultCalendar == "/home/")
+        #expect(model.quickAddCalendar(named: nil)?.href == "/home/")
+        let line = model.quickAddParser(now: now).parse("Planning Friday 9am /Wo")
+        #expect(model.quickAddCalendar(named: line.calendar)?.href == "/work/")
+        #expect(model.quickAddCalendar(named: "Holidays") == nil)
+        #expect(model.quickAddCalendar(named: "Missing") == nil)
+        #expect(model.defaultCalendar == "/home/")
+
+        for unavailable in ["/feed/", "/removed/"] {
+            model.calendarSettings.defaultCalendarHref = unavailable
+            #expect(model.defaultCalendar == nil)
+            #expect(model.quickAddCalendar(named: nil) == nil)
+            #expect(model.quickAddCalendar(named: line.calendar)?.href == "/work/")
+        }
+    }
+
     // MARK: iCalendar
 
     @Test func parsesFoldedLinesZonesAllDayDurationsAndGuests() throws {
@@ -815,6 +849,8 @@ final class FakeCalDAV: HTTPTransport, Sendable {
     @Test func unreadableWhenMarksTheFieldAndKeepsTheTimes() {
         let s = Date(timeIntervalSince1970: 1_796_000_000)
         var e = EditorState(item: nil, fields: EventFields(summary: "x", start: s, end: s.addingTimeInterval(3600)), calendar: nil)
+        #expect(!e.canSave)
+        e.calendar = "/home/"
         e.when = "sometime soonish"
         e.readWhen(QuickAdd(now: s.addingTimeInterval(-3600)))
         #expect(e.whenProblem && !e.canSave)
@@ -829,14 +865,14 @@ final class FakeCalDAV: HTTPTransport, Sendable {
     @Test func saveLeavesUntypedTimesAlone() {
         let s = Date(timeIntervalSince1970: 1_796_000_000)
         let parser = QuickAdd(now: s.addingTimeInterval(-3600))
-        var long = EditorState(item: nil, fields: EventFields(summary: "Offsite", start: s, end: s.addingTimeInterval(14 * 3600)), calendar: nil)
+        var long = EditorState(item: nil, fields: EventFields(summary: "Offsite", start: s, end: s.addingTimeInterval(14 * 3600)), calendar: "/home/")
         long.fields.summary = "Offsite day"
         long.readWhenForSave(parser)
         #expect(!long.whenProblem && long.canSave)
         #expect(long.fields.start == s && long.fields.end == s.addingTimeInterval(14 * 3600))
 
         let tokyo = TimeZone(identifier: "Asia/Tokyo")!
-        var away = EditorState(item: nil, fields: EventFields(summary: "Call", start: s, end: s.addingTimeInterval(1800), timeZone: tokyo), calendar: nil)
+        var away = EditorState(item: nil, fields: EventFields(summary: "Call", start: s, end: s.addingTimeInterval(1800), timeZone: tokyo), calendar: "/home/")
         away.fields.summary = "Call with Ken"
         away.readWhenForSave(parser)
         #expect(away.fields.start == s && away.fields.timeZone == tokyo && away.canSave)
