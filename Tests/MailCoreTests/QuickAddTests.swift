@@ -46,6 +46,24 @@ private func at(_ cal: Calendar, _ y: Int, _ m: Int, _ d: Int, _ h: Int = 0, _ m
         #expect(QuickAdd.phrase(start: at(cal, 2026, 12, 8, 13, 15), end: at(cal, 2026, 12, 8, 14, 30), calendar: cal) == "dec 8 1:15pm 75m")
     }
 
+    @Test func aDrawnSlotKeepsItsExactDatesUntilEdited() {
+        let p = parser()
+        for (start, minutes) in [(at(cal, 2026, 12, 5, 10), 75), (at(cal, 2027, 1, 5, 23, 45), 15),
+                                 (at(cal, 2026, 12, 8, 8), 810)] {
+            let end = start.addingTimeInterval(TimeInterval(minutes * 60))
+            let slot = start..<end
+            let words = QuickAdd.phrase(start: start, end: end, calendar: cal)
+            for title in ["", "Lunch", "Call"] {
+                let r = p.parse(words + " " + title, drawnRange: slot)
+                #expect(r.start == start && r.end == end && r.problem == nil)
+                #expect(r.title == title && !r.isAllDay)
+            }
+            let changed = p.parse("tomorrow 2pm 45m Planning", drawnRange: slot)
+            #expect(changed.start == at(cal, 2026, 12, 8, 14))
+            #expect(changed.end == at(cal, 2026, 12, 8, 14, 45))
+        }
+    }
+
     // MARK: The spec's examples
 
     @Test func coffeeWithPriya() {

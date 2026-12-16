@@ -6,8 +6,11 @@ import MailCore
 
 /// The quick add line: what was typed, what it reads as, and the guest being chosen.
 public struct QuickAddState {
+    /// Opening another draft while the panel is still visible should focus its field again.
+    public let id = UUID()
     public var text: String
     public var result: QuickAdd.Result?
+    public var drawnRange: Range<Date>?
     /// Guests picked for an ambiguous name, by the name as typed.
     public var chosen: [String: QuickAdd.Contact] = [:]
     /// The row of "Which Priya?" under the arrow keys; the last row keeps the name in the title.
@@ -28,8 +31,8 @@ public struct QuickAddState {
     }
 
     /// Reads the line again with `parser`, keeping the guests already chosen.
-    public mutating func read(_ parser: QuickAdd) {
-        var r = parser.parse(text)
+    public mutating func read(_ parser: QuickAdd, keepingAsTitle kept: [Range<String.Index>] = []) {
+        var r = parser.parse(text, keepingAsTitle: kept, drawnRange: drawnRange)
         for i in r.guests.indices { if let c = chosen[r.guests[i].typed.lowercased()] { r.guests[i].chosen = c } }
         result = text.trimmingCharacters(in: .whitespaces).isEmpty ? nil : r
         if asking == nil { choice = 0 }

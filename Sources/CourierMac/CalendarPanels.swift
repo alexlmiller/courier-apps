@@ -72,14 +72,79 @@ struct LightButton: View {
 
 // MARK: - Quick add
 
+/// Take focus once per opening, after the field is in its own window. Never move another window's caret.
+private struct QuickAddField: NSViewRepresentable {
+    let screen: CalendarScreen
+    let text: String
+
+    final class Field: NSTextField {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window,
+                      window.makeFirstResponder(self) else { return }
+                currentEditor()?.moveToEndOfDocument(nil)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(screen) }
+
+    func makeNSView(context: Context) -> Field {
+        let field = Field(string: text)
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: 17)
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.setAccessibilityLabel("Quick Add")
+        field.delegate = context.coordinator
+        return field
+    }
+
+    func updateNSView(_ field: Field, context: Context) {
+        if field.stringValue != text { field.stringValue = text }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Field, context: Context) -> CGSize {
+        CGSize(width: proposal.width ?? 120, height: nsView.intrinsicContentSize.height)
+    }
+
+    @MainActor final class Coordinator: NSObject, NSTextFieldDelegate {
+        let screen: CalendarScreen
+        init(_ screen: CalendarScreen) { self.screen = screen }
+
+        func controlTextDidChange(_ note: Notification) {
+            guard let field = note.object as? Field else { return }
+            screen.quickAdd?.text = field.stringValue
+            screen.readQuickAdd()
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            switch selector {
+            case #selector(NSResponder.insertNewline(_:)): screen.commitQuickAdd(openEditor: false)
+            case #selector(NSResponder.cancelOperation(_:)): screen.quickAdd = nil
+            case #selector(NSResponder.insertTab(_:)) where screen.quickAdd?.asking != nil: screen.chooseGuest()
+            case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)):
+                guard var q = screen.quickAdd, let guest = q.asking else { return false }
+                let step = selector == #selector(NSResponder.moveUp(_:)) ? -1 : 1
+                q.choice = min(max(q.choice + step, 0), guest.candidates.count)
+                screen.quickAdd = q
+            default: return false
+            }
+            return true
+        }
+    }
+}
+
 /// `C` (MacQuickAdd artboard): one line, the words it understood tinted, what it will add under it, and "Which Priya?"
 /// when a name matches more than one person.
 struct QuickAddPanel: View {
     @Bindable var screen: CalendarScreen
     /// Over the mail, for an event from an email: adds it and opens a reply.
     var addAndReply: (() -> Void)?
-    @FocusState private var focused: Bool
-
     static func tint(_ k: QuickAdd.Kind) -> Color { CalendarText.tint(k) }
 
     var body: some View {
@@ -91,9 +156,7 @@ struct QuickAddPanel: View {
                     ZStack(alignment: .leading) {
                         // The words read, tinted under the typed text.
                         if let r = q.result, r.text == q.text { Text(Self.tinted(r)).font(.system(size: 17)).foregroundStyle(.clear) }
-                        TextField("", text: Binding(get: { screen.quickAdd?.text ?? "" }, set: { screen.quickAdd?.text = $0; screen.readQuickAdd() }))
-                            .textFieldStyle(.plain).font(.system(size: 17))
-                            .focused($focused)
+                        QuickAddField(screen: screen, text: q.text).id(q.id)
                     }
                     Text(CalendarSidebar.accountName(screen.model)).font(.system(size: 12)).foregroundStyle(Theme.secondary)
                 }
@@ -116,28 +179,7 @@ struct QuickAddPanel: View {
                 }
             }
         }
-        .onAppear { focused = true }
-        // A field taking focus selects its text: a line written for it (a dragged range, a thread's time) keeps its
-        // words, and what is typed goes after them.
-        .onChange(of: focused) { _, on in
-            guard on else { return }
-            DispatchQueue.main.async {
-                let editor = NSApp.keyWindow?.firstResponder as? NSTextView ?? NSApp.windows.lazy.compactMap { $0.firstResponder as? NSTextView }.first
-                editor?.moveToEndOfDocument(nil)
-            }
-        }
-        .onKeyPress(.return) { screen.commitQuickAdd(openEditor: false); return .handled }
         .onKeyPress(.escape) { screen.quickAdd = nil; return .handled }
-        .onKeyPress(.downArrow) { move(1) }
-        .onKeyPress(.upArrow) { move(-1) }
-        .onKeyPress(.tab) { screen.chooseGuest(); return .handled }
-    }
-
-    private func move(_ step: Int) -> KeyPress.Result {
-        guard var q = screen.quickAdd, let g = q.asking else { return .ignored }
-        q.choice = min(max(q.choice + step, 0), g.candidates.count)
-        screen.quickAdd = q
-        return .handled
     }
 
     static func tinted(_ r: QuickAdd.Result) -> AttributedString { CalendarText.tinted(r) }

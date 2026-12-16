@@ -193,9 +193,17 @@ public struct QuickAdd {
         return out
     }
 
-    public func parse(_ text: String, keepingAsTitle kept: [Range<String.Index>] = []) -> Result {
+    public func parse(_ text: String, keepingAsTitle kept: [Range<String.Index>] = [], drawnRange: Range<Date>? = nil) -> Result {
         let w = Self.words(text, kept: kept)
-        let firstFree = w.firstIndex { !$0.kept }
+        // A grid selection is an exact interval. Its editable shorthand omits the year and can be in the past.
+        // As soon as the time words change, read them like any other line.
+        let prefix = drawnRange.flatMap { range -> Range<String.Index>? in
+            let phrase = Self.phrase(start: range.lowerBound, end: range.upperBound, calendar: calendar)
+            guard let r = text.range(of: phrase, options: .anchored),
+                  r.upperBound == text.endIndex || text[r.upperBound].isWhitespace else { return nil }
+            return r
+        }
+        let firstFree = w.firstIndex { !$0.kept && $0.range.lowerBound >= (prefix?.upperBound ?? text.startIndex) }
         var day: TimeText.Day?, daysAhead: [TimeText.Span]?, startsIn: TimeInterval?
         var start: TimeText.Clock?, end: TimeText.Clock?, spans: [TimeText.Span] = [], zone: TimeZone?
         var place: String?, guests: [Guest] = [], rep: Repeat?, until: TimeText.Day?, count: Int?
@@ -522,7 +530,10 @@ public struct QuickAdd {
             }
         }
 
-        if let startsIn {
+        if let drawnRange, prefix != nil, zone == nil {
+            result.start = drawnRange.lowerBound
+            result.end = drawnRange.upperBound
+        } else if let startsIn {
             let s = now.addingTimeInterval(startsIn)
             result.start = s
             result.end = s.addingTimeInterval(TimeText.seconds(spans).flatMap { $0 > 0 ? $0 : nil } ?? lengthWord ?? settings.defaultLength)
