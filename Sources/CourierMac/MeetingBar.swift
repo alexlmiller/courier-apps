@@ -249,10 +249,14 @@ struct MeetingBarPanel: View {
         let text = line.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return }
         let r = model.quickAddParser().parse(text)
-        if CalendarLookup.makesEvent(r), !r.guests.contains(where: \.isAmbiguous), let f = EventFields(r) {
+        if CalendarLookup.makesEvent(r), !r.guests.contains(where: \.isAmbiguous), let f = EventFields(r),
+           let target = model.quickAddCalendar(named: r.calendar) {
             line = ""
-            added = "Added " + (r.title) + ", " + f.start.formatted(.dateTime.weekday(.abbreviated).hour().minute())
-            Task { _ = await model.addEvent(f) }
+            Task {
+                if await model.addEvent(f, calendar: target.href) != nil {
+                    added = "Added " + r.title + ", " + f.start.formatted(.dateTime.weekday(.abbreviated).hour().minute())
+                }
+            }
         } else {
             line = ""
             show { w in

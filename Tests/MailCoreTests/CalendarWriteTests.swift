@@ -35,6 +35,33 @@ import Testing
         return EventFields(summary: summary, start: s, end: s.addingTimeInterval(hours * 3600), timeZone: TimeZone(identifier: "UTC"))
     }
 
+    @Test func newEventsUseTheChosenCollectionAndExplicitDestinationsWin() async throws {
+        let ctx = try await context()
+        let home = "/dav/calendars/me/home-alternate/"
+        try ctx.mail.write { try $0.execute(sql: "INSERT INTO calendar (href, name, read_only, position) VALUES (?, 'Home', 0, 1)", arguments: [home]) }
+        try await ctx.setCalendarSettings(CalendarSettings(defaultCalendarHref: home), sync: false)
+        try ctx.mail.write { try $0.execute(sql: "UPDATE calendar SET name = 'Renamed' WHERE href = ?", arguments: [home]) }
+        let first = try await ctx.createEvent(fields("Dinner", "20261204T180000"))
+        let second = try await ctx.createEvent(fields("Call", "20261205T100000"), calendar: Self.cal)
+        let changes = try pending(ctx)
+        #expect(changes.first { $0.href == first }?.calendar == home)
+        #expect(changes.first { $0.href == second }?.calendar == Self.cal)
+        #expect(ctx.calendarSettings().defaultCalendarHref == home)
+    }
+
+    @Test func aLostDefaultDoesNotSilentlyRedirectAnEvent() async throws {
+        let ctx = try await context()
+        let event = fields("Dinner", "20261204T180000")
+        try await ctx.setCalendarSettings(CalendarSettings(defaultCalendarHref: "/away/"), sync: false)
+        await #expect(throws: CalendarWriteError.noCalendar) { try await ctx.createEvent(event) }
+        try ctx.mail.write { try $0.execute(sql: "INSERT INTO calendar (href, name, read_only, position) VALUES ('/away/', 'Away', 1, 1)") }
+        await #expect(throws: CalendarWriteError.noCalendar) { try await ctx.createEvent(event) }
+        await #expect(throws: CalendarWriteError.readOnly) { try await ctx.createEvent(event, calendar: "/away/") }
+        #expect(try pending(ctx).isEmpty)
+        try await ctx.createEvent(event, calendar: Self.cal)
+        #expect(try pending(ctx).first?.calendar == Self.cal)
+    }
+
     @Test func importMakesIndependentCopiesInTheChosenCalendarWithOneUndo() async throws {
         let ctx = try await context()
         let work = "/dav/calendars/me/work/"

@@ -454,7 +454,7 @@ extension AccountContext {
         Set(((try? mail.read { try String.fetchAll($0, sql: "SELECT email FROM identity") }) ?? []).map { $0.lowercased() })
     }
 
-    /// The first writable calendar, or the one asked for.
+    /// Explicit destinations (including edits and moves) always take precedence over the account default.
     func writableCalendar(_ href: String?) throws -> String {
         guard !isMailOnly else { throw CalendarWriteError.noCalendar }
         let all = try mail.read { try $0.calendars() }
@@ -463,7 +463,7 @@ extension AccountContext {
             guard !c.readOnly else { throw CalendarWriteError.readOnly }
             return c.href
         }
-        guard let c = all.first(where: { !$0.readOnly }) else { throw CalendarWriteError.noCalendar }
+        guard let c = calendarSettings().defaultCalendar(in: all) else { throw CalendarWriteError.noCalendar }
         return c.href
     }
 
@@ -492,7 +492,7 @@ extension AccountContext {
         return (snap, doc, ICal.customZones(ICal.lines(ics)))
     }
 
-    /// A new event on `calendar` (nil: the first writable one). Returns its href.
+    /// A new event on `calendar` or the account default. Returns its href.
     @discardableResult
     public func createEvent(_ f: EventFields, calendar: String? = nil, notify: Bool = true, now: Date = Date()) throws -> String {
         let change = try newChange(f, calendar: writableCalendar(calendar), notify: notify, now: now)

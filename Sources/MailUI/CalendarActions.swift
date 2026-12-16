@@ -152,7 +152,7 @@ extension AccountModel {
     @discardableResult
     public func addEvent(_ f: EventFields, calendar: String? = nil, notify: Bool = true) async -> String? {
         do {
-            let href = try await context.createEvent(f, calendar: calendar, notify: notify)
+            let href = try await context.createEvent(f, calendar: calendar ?? defaultCalendar, notify: notify)
             showCalendarToast("Added “\(f.summary)”")
             return href
         } catch {

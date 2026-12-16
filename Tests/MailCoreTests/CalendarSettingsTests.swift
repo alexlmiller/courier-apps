@@ -8,6 +8,7 @@ import Testing
     @Test func aPartialCopyKeepsTheDefaultsForWhatItLacks() throws {
         let s = try JSONDecoder().decode(CalendarSettings.self, from: Data(#"{"defaultLength":45,"workingHours":{"2":{"start":8,"end":16},"9":{"start":1,"end":2}},"future":true}"#.utf8))
         #expect(s.defaultLength == 45)
+        #expect(s.defaultCalendarHref == nil)
         #expect(s.defaultAlertMinutes == 2)
         #expect(s.workingHours == [2: .init(start: 8, end: 16)])
         #expect(s.lengths == CalendarSettings.standard.lengths)
@@ -78,6 +79,7 @@ import Testing
                                    client: JMAPClient(sessionURL: server.sessionURL, token: "t", transport: server))
         var s = CalendarSettings.standard
         s.defaultLength = 60
+        s.defaultCalendarHref = "/dav/calendars/me/home/"
         s.secondZone = "Europe/London"
         try await a.setCalendarSettings(s, sync: false)
         // A device that has a copy and finds none on the server seeds it.
@@ -93,6 +95,12 @@ import Testing
         await a.syncCalendarSettingsFromServer()
         #expect(a.calendarSettings().videoLink == "https://meet.example.test/alex")
         #expect(a.calendarSettings().defaultAlertMinutes == 5)
+        #expect(a.calendarSettings().defaultCalendarHref == "/dav/calendars/me/home/")
+        s.defaultCalendarHref = nil
+        try await b.setCalendarSettings(s, sync: false)
+        await b.pushCalendarSettings(s)
+        await a.syncCalendarSettingsFromServer()
+        #expect(a.calendarSettings() == s)
         let serverAlert = server.with { $0.settings.values.first { $0.key == CalendarSettings.serverAlertMinutesKey }?.value }
         #expect(serverAlert == .number(5))
     }

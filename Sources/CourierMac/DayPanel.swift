@@ -93,7 +93,7 @@ struct DayPanel: View {
                     .contentShape(Rectangle())
                     // A drag on empty time: quick add over the mail for that range, the title typed after it.
                     .gesture(DragGesture(minimumDistance: 6).onChanged { g in
-                        guard screen.defaultCalendar != nil else { return }
+                        guard screen.model.calendars.contains(where: { !$0.readOnly }) else { return }
                         let a = Self.quarter(g.startLocation.y), b = Self.quarter(g.location.y)
                         drawing = (min(a, b), max(a, b) + 1)
                     }.onEnded { _ in

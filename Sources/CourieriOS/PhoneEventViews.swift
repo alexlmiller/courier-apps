@@ -292,7 +292,7 @@ struct PhoneQuickAdd: View {
 
     private func card(_ r: QuickAdd.Result) -> some View {
         let model = cal.model
-        let target = model.calendars.first { $0.href == (model.writableCalendar(named: r.calendar) ?? model.defaultCalendar) }
+        let target = model.quickAddCalendar(named: r.calendar)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(r.title.isEmpty ? "New event" : r.title).scaledFont(17, weight: .semibold).foregroundStyle(Theme.ink)
@@ -319,6 +319,8 @@ struct PhoneQuickAdd: View {
                     if let a = r.alert { Text("· alert \(Int(a / 60)) min before").scaledFont(13).foregroundStyle(Theme.secondary) }
                     if r.recurrence != nil { Text("· repeats").scaledFont(13).foregroundStyle(Theme.secondary) }
                 }
+            } else {
+                cardRow("calendar") { Text("Choose a calendar").foregroundStyle(Theme.secondary) }
             }
             if r.problem == nil, let s = r.start, let e = r.end, !r.isAllDay {
                 let busy = cal.model.busy(s, e)
@@ -476,6 +478,7 @@ struct PhoneEventEditor: View {
                             TextField("Where", text: optional(\.location))
                             TextField("Video link", text: optional(\.url)).textInputAutocapitalization(.never).keyboardType(.URL)
                             Picker("Calendar", selection: bind(e, \.calendar)) {
+                                if e.calendar == nil { Text("Choose a calendar").tag(nil as String?) }
                                 ForEach(cal.model.calendars.filter { !$0.readOnly }) { c in Text(c.name).tag(Optional(c.href)) }
                             }
                         }

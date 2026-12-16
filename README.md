@@ -17,6 +17,10 @@ On Mac, choose **Settings → Default Apps** to open email links, calendar files
 calendar subscriptions in Courier. On iPhone, approved builds can be selected under
 **Settings → Apps → Default Apps → Email**. [iOS has no default calendar app setting](https://support.apple.com/guide/iphone/change-the-default-apps-iphc57feab64/ios).
 
+Choose **Settings → Calendar → Default Calendar** to set where new events and
+imports go. The choice syncs between Mac and iPhone for that account. You can
+pick a different calendar for any event or import.
+
 Drop an `.ics` file onto the calendar, or choose **Import Calendar File** from File
 on Mac or Calendars on iPhone. In iPhone Files, use **Share → Courier**. Review the
 events and choose a calendar before importing personal copies without guests or

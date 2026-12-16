@@ -261,9 +261,10 @@ final class PhoneCalendar {
     /// Add event: the line as an event, and the day shown moves to it.
     func addQuickAdd() {
         guard let q = quickAdd, let r = q.result, let f = q.event else { return }
-        let target = model.writableCalendar(named: r.calendar), notify = !quietQuickAdd
+        guard let target = model.quickAddCalendar(named: r.calendar) else { return quickAddDetails() }
+        let notify = !quietQuickAdd
         quickAdd = nil
-        Task { _ = await model.addEvent(f, calendar: target, notify: notify) }
+        Task { _ = await model.addEvent(f, calendar: target.href, notify: notify) }
         go(f.start)
     }
 
@@ -273,7 +274,7 @@ final class PhoneCalendar {
         let f = q.event ?? EventFields(summary: q.result?.title ?? q.text, start: nextHalfHour(),
                                        end: nextHalfHour().addingTimeInterval(TimeInterval(model.calendarSettings.defaultLength * 60)),
                                        alerts: model.calendarSettings.defaultAlertIntervals)
-        let target = model.writableCalendar(named: q.result?.calendar) ?? model.defaultCalendar
+        let target = model.quickAddCalendar(named: q.result?.calendar)?.href
         quickAdd = nil
         var e = EditorState(item: nil, fields: f, calendar: target, defaultAlertMinutes: model.calendarSettings.defaultAlertMinutes)
         e.notify = !quietQuickAdd

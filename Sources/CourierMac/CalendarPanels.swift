@@ -174,8 +174,7 @@ struct QuickAddPanel: View {
 
     private func preview(_ r: QuickAdd.Result, source: EmailSource? = nil) -> some View {
         let model = screen.model
-        let cal = r.calendar.flatMap { n in model.calendars.first { !$0.readOnly && $0.name.lowercased().hasPrefix(n.lowercased()) } }
-            ?? model.calendars.first { !$0.readOnly }
+        let cal = model.quickAddCalendar(named: r.calendar)
         return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 8) {
             row("Title") { Text(r.title.isEmpty ? "New event" : r.title).fontWeight(.semibold) }
             row("When") { when(r) }
@@ -214,6 +213,8 @@ struct QuickAddPanel: View {
                         if r.recurrence != nil { Text("· repeats").foregroundStyle(Theme.secondary) }
                     }
                 }
+            } else {
+                row("Calendar") { Text("Choose a calendar").foregroundStyle(Theme.secondary) }
             }
         }
         .font(.system(size: 13))
@@ -628,6 +629,7 @@ struct EventEditorCard: View {
             field("Calendar") {
                 HStack(spacing: 10) {
                     Picker("", selection: bind(\.calendar)) {
+                        if e.calendar == nil { Text("Choose a calendar").tag(nil as String?) }
                         ForEach(writable) { c in Text(c.name).tag(Optional(c.href)) }
                     }
                     .labelsHidden().fixedSize()

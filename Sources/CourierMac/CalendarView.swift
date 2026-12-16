@@ -637,7 +637,7 @@ struct DayColumns: View {
     }
 
     private func newEvent(day: Int, from: Int, to: Int) {
-        guard screen.defaultCalendar != nil else { return }
+        guard screen.model.calendars.contains(where: { !$0.readOnly }) else { return }
         let start = days[day].addingTimeInterval(TimeInterval(from * 900)), end = days[day].addingTimeInterval(TimeInterval(min(to, 96) * 900))
         screen.newEvent(start: screen.calendar.date(bySettingHour: from / 4, minute: (from % 4) * 15, second: 0, of: days[day]) ?? start,
                         end: screen.calendar.date(byAdding: .minute, value: (min(to, 96) - from) * 15, to: screen.calendar.date(bySettingHour: from / 4, minute: (from % 4) * 15, second: 0, of: days[day]) ?? start) ?? end)

@@ -123,7 +123,7 @@ public struct EditorState {
             || alertMinutes != initialAlertMinutes
     }
     /// Save goes ahead: nothing typed is left unread.
-    public var canSave: Bool { !whenProblem && unmatchedGuests.isEmpty }
+    public var canSave: Bool { calendar != nil && !whenProblem && unmatchedGuests.isEmpty }
 
     /// All day on: the day or days the event covers. Off: 9 AM for an hour, as a new event starts.
     public mutating func setAllDay(_ on: Bool, _ cal: Calendar = .current) {
@@ -322,12 +322,12 @@ extension AccountModel {
         }
     }
 
-    /// The first calendar this account can write to.
-    public var defaultCalendar: String? { calendars.first { !$0.readOnly }?.href }
+    public var defaultCalendar: String? { calendarSettings.defaultCalendar(in: calendars)?.href }
 
-    /// A calendar named by quick add ("cal:work"), by the start of its name.
-    public func writableCalendar(named name: String?) -> String? {
-        name.flatMap { n in calendars.first { !$0.readOnly && $0.name.lowercased().hasPrefix(n.lowercased()) }?.href }
+    /// Quick add's preview and save use the same destination. An explicit /work overrides the default.
+    public func quickAddCalendar(named name: String?) -> CalendarInfo? {
+        guard let name else { return calendarSettings.defaultCalendar(in: calendars) }
+        return calendars.first { !$0.readOnly && $0.name.lowercased().hasPrefix(name.lowercased()) }
     }
 
     /// Guests typed into the editor's Add field, by address or by a name only one person the account has written to

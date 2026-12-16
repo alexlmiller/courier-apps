@@ -1,7 +1,7 @@
 import Foundation
 
 /// The calendar's own choices, kept on the server as the plain Setting `courier.calendar.settings` so the Mac and the
-/// iPhone match (server-requirements.md "Calendar settings"). The server stores it and never reads it. Views read the
+/// iPhone match. The server stores it and never reads it. Views read the
 /// local copy; a save writes it here first and then to the server.
 public struct CalendarSettings: Codable, Sendable, Equatable {
     public static let settingKey = "courier.calendar.settings"
@@ -13,6 +13,8 @@ public struct CalendarSettings: Codable, Sendable, Equatable {
     /// Working hours by weekday (1 is Sunday, as `Calendar` counts), as hours from midnight: 9.0 to 17.5. A day
     /// missing from the map is not a working day.
     public var workingHours: [Int: WorkDay]
+    /// Collection in this account for new events and imports. Nil keeps the server's writable order.
+    public var defaultCalendarHref: String?
     /// Minutes, for an event with no length typed and for `C`'s next free slot.
     public var defaultLength: Int
     /// Minutes before start for a new timed event's alert (and the server fallback); nil for no default alert.
@@ -37,8 +39,9 @@ public struct CalendarSettings: Codable, Sendable, Equatable {
     public init(workingHours: [Int: WorkDay] = Dictionary(uniqueKeysWithValues: (2...6).map { ($0, WorkDay(start: 9, end: 17.5)) }),
                 defaultLength: Int = 30, defaultAlertMinutes: Int? = CalendarSettings.defaultAlertMinutesStandard,
                 lengths: [String: Int] = ["lunch": 60, "dinner": 90, "coffee": 30],
-                videoLink: String? = nil, secondZone: String? = nil) {
+                videoLink: String? = nil, secondZone: String? = nil, defaultCalendarHref: String? = nil) {
         self.workingHours = workingHours
+        self.defaultCalendarHref = defaultCalendarHref
         self.defaultLength = defaultLength
         self.defaultAlertMinutes = defaultAlertMinutes
         self.lengths = lengths
@@ -50,6 +53,7 @@ public struct CalendarSettings: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = Self.standard
+        defaultCalendarHref = try? c.decode(String.self, forKey: .defaultCalendarHref)
         let hours = try c.decodeIfPresent([String: WorkDay].self, forKey: .workingHours)
         workingHours = hours.map { Dictionary(uniqueKeysWithValues: $0.compactMap { k, v in Int(k).flatMap { (1...7).contains($0) ? ($0, v) : nil } }) }
             ?? d.workingHours
@@ -66,6 +70,7 @@ public struct CalendarSettings: Codable, Sendable, Equatable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(defaultCalendarHref, forKey: .defaultCalendarHref)
         try c.encode(Dictionary(uniqueKeysWithValues: workingHours.map { (String($0.key), $0.value) }), forKey: .workingHours)
         try c.encode(defaultLength, forKey: .defaultLength)
         if let defaultAlertMinutes {
@@ -78,7 +83,12 @@ public struct CalendarSettings: Codable, Sendable, Equatable {
         try c.encodeIfPresent(secondZone, forKey: .secondZone)
     }
 
-    private enum CodingKeys: String, CodingKey { case workingHours, defaultLength, defaultAlertMinutes, lengths, videoLink, secondZone }
+    private enum CodingKeys: String, CodingKey { case workingHours, defaultCalendarHref, defaultLength, defaultAlertMinutes, lengths, videoLink, secondZone }
+
+    /// A missing or newly read-only choice must never redirect a private event to another calendar.
+    public func defaultCalendar(in calendars: [CalendarInfo]) -> CalendarInfo? {
+        calendars.first { !$0.readOnly && (defaultCalendarHref == nil || $0.href == defaultCalendarHref) }
+    }
 
     /// Seconds before start for a new timed event's alert; nil when default alerts are off.
     public var defaultAlertInterval: TimeInterval? { defaultAlertMinutes.map { TimeInterval($0 * 60) } }
