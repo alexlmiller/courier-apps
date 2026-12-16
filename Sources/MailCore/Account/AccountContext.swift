@@ -611,7 +611,7 @@ public actor AccountContext {
         syncTask = nil
     }
 
-    private func scheduleRetry(atLeast floor: Duration = .zero) {
+    func scheduleRetry(atLeast floor: Duration = .zero) {
         // Suspended: nothing runs until the resume, which syncs anyway. Closed: nothing runs again.
         guard !suspended, !closed else { return }
         let delay = max(retryDelay, floor)
