@@ -379,7 +379,17 @@ struct ComposerCard: View {
 
     /// The cursor starts where the draft needs something: the recipients, the subject, then the text.
     private func focusFirstEmpty() {
-        if session.toChips.isEmpty && session.toText.isEmpty { toFocus += 1 } else if !session.isReply && session.subject.isEmpty { field = .subject } else { editorFocus += 1 }
+        if session.toChips.isEmpty && session.toText.isEmpty {
+            toFocus += 1
+        } else if !session.isReply && session.subject.isEmpty {
+            // The floating card is still being attached during onAppear.
+            DispatchQueue.main.async {
+                guard app.composerSession === session else { return }
+                field = .subject
+            }
+        } else {
+            editorFocus += 1
+        }
     }
 
     /// `⌘↩` and `⌘⇧↩` are the Message menu's: they send from wherever the cursor is in the window.
