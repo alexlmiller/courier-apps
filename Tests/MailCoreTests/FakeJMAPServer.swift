@@ -8,6 +8,7 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
     let downloadGate = Gate()
     /// A request calling `holdMethod` waits here until it opens, before the server reads it.
     let methodGate = Gate()
+    let feedRetryGate = Gate()
     struct Email {
         var id: String
         var threadId: String
@@ -106,6 +107,9 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
         var calendarEventAlerts: Bool?
         /// The calendar extension's `feeds` (needs `calendarEventAlerts` set), and its `CalendarFeed` objects by id.
         var calendarFeeds = false
+        var feedCreationId = true
+        var holdFeedRetry = false
+        var feedAlreadyGone = false
         var feeds: [String: [String: JSONValue]] = [:]
         /// Every `CalendarFeed/set`'s arguments, in order.
         var feedSets: [[String: JSONValue]] = []
@@ -416,6 +420,9 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
             with { $0.holdMethod = nil }
             await methodGate.wait()
         }
+        if names.contains("CalendarFeed/get"), with({ $0.holdFeedRetry && !$0.feedSets.isEmpty }) {
+            await feedRetryGate.wait()
+        }
         if calls.count > with({ $0.maxCallsInRequest }) {
             let bad = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: nil)!
             return (Data(#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxCallsInRequest","status":400}"#.utf8), bad)
@@ -675,7 +682,7 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
         if let events = with({ $0.calendarEventAlerts }) {
             capabilities[Capability.calendar] = [:]
             extensions[Capability.calendar] = ["guestHoldSeconds": 10, "eventAlerts": .bool(events), "feeds": .bool(with { $0.calendarFeeds }),
-                                                "maxFeeds": 20, "minFeedIntervalMinutes": 15, "dedupKey": false]
+                                                "feedCreationId": .bool(with { $0.feedCreationId }), "maxFeeds": 20, "minFeedIntervalMinutes": 15, "dedupKey": false]
         }
         if !elsewhere { accountCapabilities.merge(extensions) { $1 } }
         return [
@@ -1019,16 +1026,23 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
             case ("CalendarFeed", "set"):
                 // calendar.md, Type: CalendarFeed: https only, a name, at most 20.
                 s.feedSets.append(args)
+                if let expected = args["ifInState"]?.string, expected != "f\(s.feeds.count)" {
+                    return [("error", ["type": "stateMismatch"])]
+                }
                 var created: [String: JSONValue] = [:], notCreated: [String: JSONValue] = [:], updated: [String: JSONValue] = [:]
                 var notUpdated: [String: JSONValue] = [:], destroyed: [String] = [], notDestroyed: [String: JSONValue] = [:]
                 for (cid, v) in args["create"]?.object ?? [:] {
                     guard s.calendarFeeds else { notCreated[cid] = ["type": "forbidden"]; continue }
                     guard let url = v["url"]?.string.flatMap(URL.init(string:)), url.scheme == "https", let host = url.host, host.hasSuffix(".example.com"),
                           v["name"]?.string?.isEmpty == false else { notCreated[cid] = ["type": "invalidProperties"]; continue }
+                    if let key = v["creationId"]?.string,
+                       s.feedAlreadyGone || s.feeds.values.contains(where: { $0["creationId"]?.string == key }) {
+                        notCreated[cid] = ["type": "alreadyExists"]; continue
+                    }
                     guard s.feeds.count < 20 else { notCreated[cid] = ["type": "overQuota"]; continue }
                     s.nextId += 1
                     let id = "feed\(s.nextId)"
-                    s.feeds[id] = ["urlHost": .string(host), "name": v["name"]!, "color": v["color"] ?? .null,
+                    s.feeds[id] = ["creationId": v["creationId"] ?? .null, "urlHost": .string(host), "name": v["name"]!, "color": v["color"] ?? .null,
                                    "calendarHref": .string("/dav/calendars/acct/feed-\(id)/"), "intervalMinutes": v["intervalMinutes"] ?? 15,
                                    "alerts": v["alerts"] ?? false, "lastSuccessAt": .null, "lastError": .null, "failingSince": .null]
                     created[cid] = ["id": .string(id)]
