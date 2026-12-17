@@ -129,9 +129,10 @@ struct SettingsSheet: View {
     /// deleted, or belongs to another account, still shows as chosen, as unavailable here: the swipe does nothing.
     private func swipe(_ title: String, _ selection: Binding<String>) -> some View {
         let quick = app.current?.quickActions.filter(\.isRunnable) ?? []
-        let tags = RowAction.swipeChoices.map(\.rawValue) + [SwipeSettings.move] + quick.map { RowAction.quick($0.id).rawValue } + [SwipeSettings.none]
+        let choices = RowAction.swipeChoices.filter { $0 != .remind || app.current?.canSnooze == true }
+        let tags = choices.map(\.rawValue) + [SwipeSettings.move] + quick.map { RowAction.quick($0.id).rawValue } + [SwipeSettings.none]
         return Picker(title, selection: selection) {
-            ForEach(RowAction.swipeChoices, id: \.rawValue) { a in
+            ForEach(choices, id: \.rawValue) { a in
                 Text(Self.name(a)).tag(a.rawValue)
             }
             Text("Move to Split").tag(SwipeSettings.move)
@@ -140,7 +141,7 @@ struct SettingsSheet: View {
             }
             Text("None").tag(SwipeSettings.none)
             if !tags.contains(selection.wrappedValue) {
-                Text("Unavailable Quick Action").tag(selection.wrappedValue)
+                Text(selection.wrappedValue == RowAction.remind.rawValue ? "Remind Me (Unavailable)" : "Unavailable Quick Action").tag(selection.wrappedValue)
             }
         }
     }

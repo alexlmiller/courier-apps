@@ -37,28 +37,34 @@ extension AccountContext {
     }
 
     /// Snooze (`H`): the threads leave the Inbox now and the server returns them at `until`, or when a reply arrives.
-    /// The Inbox change is shown at once; the server makes the same move when the command reaches it.
-    @discardableResult
-    /// The threads among `threadIds` with mail in the Inbox: the ones snooze takes.
-    public nonisolated func snoozable(threadIds: [String]) -> [String] {
-        (try? mail.read { db -> [String] in
-            guard let inbox = try db.mailboxId(role: "inbox") else { return [] }
-            return try threadIds.filter { !(try db.emailIds(inThread: $0, mailbox: inbox)).isEmpty }
-        }) ?? []
+    /// Take one snapshot so a reply arriving while the picker is open isn't silently snoozed.
+    public nonisolated func snoozeTargets(_ threadIds: [String]) -> [String: Set<String>] {
+        (try? mail.read { db -> [String: Set<String>] in
+            guard let inbox = try db.mailboxId(role: "inbox") else { return [:] }
+            return try db.snoozeTargets(threadIds, inbox: inbox)
+        }) ?? [:]
     }
 
-    public func snooze(threadIds: [String], until: Date) throws -> UndoRecord? {
+    public nonisolated func snoozable(threadIds: [String]) -> [String] {
+        let targets = snoozeTargets(threadIds)
+        return threadIds.filter { targets[$0] != nil }
+    }
+
+    /// The Inbox change is shown at once. The server makes the same move when the command reaches it.
+    @discardableResult
+    public func snooze(threadIds: [String], until: Date, matching expected: [String: Set<String>]? = nil) throws -> UndoRecord? {
         guard !isSample else { return nil }
         var applied: Patches = [:]
         var rows: [Int64] = []
         var snoozed: [String] = []
         let threads = try mail.write { db -> Set<String> in
             guard let inbox = try db.mailboxId(role: "inbox") else { throw TriageError.noMailbox("inbox") }
+            let targets = try db.snoozeTargets(threadIds, inbox: inbox)
+            if let expected, targets != expected { return [] }
             var threads = Set<String>()
             for t in threadIds {
-                // Snooze is for Inbox mail: a thread with nothing there is left alone.
-                let ids = try db.emailIds(inThread: t, mailbox: inbox)
-                guard !ids.isEmpty else { continue }
+                guard let messages = targets[t] else { continue }
+                let ids = Array(messages)
                 snoozed.append(t)
                 for id in ids {
                     let patch: [String: JSONValue] = ["mailboxIds/\(inbox)": .null]
@@ -113,8 +119,8 @@ extension AccountContext {
         if changed { emit(.opensChanged) }
     }
 
-    /// Sends the pending follow-ups, one request for all. A command the server answers, either way, leaves the outbox;
-    /// one it can't take (no capability, a method error) is dropped. If a reminder already exists for a thread
+    /// Sends pending follow-ups in order. Each answered batch leaves the outbox before the next request.
+    /// A command the server can't take (no capability, a method error) is dropped. If a reminder already exists for a thread
     /// (`alreadyExists`), updates its `until` time in place.
     func flushFollowUps() async throws {
         let rows = try mail.read { db in
@@ -129,6 +135,14 @@ extension AccountContext {
         defer { if let i = outboxFlushingThrough.firstIndex(of: lastRow) { outboxFlushingThrough.remove(at: i) } }
         let session = try await client.sessionIfNeeded()
         let acct: JSONValue = .string(try await client.accountId())
+        // One snooze per thread, so the same bound holds for updates and Undo's destroys.
+        for batch in rows.chunked(max(1, session.maxObjectsInSet)) {
+            try await flushFollowUpBatch(batch, session: session, acct: acct)
+        }
+    }
+
+    private func flushFollowUpBatch(_ rows: [(id: Int64, kind: String, command: FollowUpCommand)],
+                                    session: JMAPSession, acct: JSONValue) async throws {
         var b = RequestBuilder()
         var untrack: [String: JSONValue] = [:]
         if session.mailAccountHas(Capability.tracking) {
@@ -257,6 +271,15 @@ extension MetaKey {
 }
 
 extension Database {
+    fileprivate func snoozeTargets(_ threadIds: [String], inbox: String) throws -> [String: Set<String>] {
+        var targets: [String: Set<String>] = [:]
+        for id in threadIds {
+            let messages = try emailIds(inThread: id, mailbox: inbox)
+            if !messages.isEmpty { targets[id] = Set(messages) }
+        }
+        return targets
+    }
+
     /// The server takes "remind me if no reply".
     public func remindsIfNoReply() throws -> Bool { try meta(MetaKey.remindsIfNoReply) != nil }
 

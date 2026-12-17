@@ -4,12 +4,12 @@ import SwiftUI
 /// What a swipe, a held row, the selection bar or a quick-action command does to conversations (design.md
 /// "iPhone"). Stored by `rawValue` for the swipe settings.
 public enum RowAction: Hashable, Sendable {
-    case done, trash, read, star, spam, notSpam, inbox
+    case done, trash, read, star, remind, spam, notSpam, inbox
     /// A quick action of the account, by id.
     case quick(String)
 
     /// The built-in actions a swipe can be set to, in the order the settings list them.
-    public static let swipeChoices: [RowAction] = [.done, .trash, .read, .star, .spam]
+    public static let swipeChoices: [RowAction] = [.done, .trash, .read, .star, .remind, .spam]
 
     public init?(rawValue: String) {
         switch rawValue {
@@ -17,6 +17,7 @@ public enum RowAction: Hashable, Sendable {
         case "trash": self = .trash
         case "read": self = .read
         case "star": self = .star
+        case "remind": self = .remind
         case "spam": self = .spam
         case "notspam": self = .notSpam
         case "inbox": self = .inbox
@@ -32,6 +33,7 @@ public enum RowAction: Hashable, Sendable {
         case .trash: "trash"
         case .read: "read"
         case .star: "star"
+        case .remind: "remind"
         case .spam: "spam"
         case .notSpam: "notspam"
         case .inbox: "inbox"
@@ -47,6 +49,7 @@ public enum RowAction: Hashable, Sendable {
         case .trash: "Delete"
         case .read: long ? (marks ? "Mark as Read" : "Mark as Unread") : (marks ? "Read" : "Unread")
         case .star: marks ? "Star" : "Unstar"
+        case .remind: "Remind Me"
         case .spam: long ? "Mark as Spam" : "Spam"
         case .notSpam: "Not Spam"
         case .inbox: "Move to Inbox"
@@ -60,6 +63,7 @@ public enum RowAction: Hashable, Sendable {
         case .trash: "trash"
         case .read: marks ? "envelope.open" : "envelope.badge"
         case .star: marks ? "star" : "star.slash"
+        case .remind: "clock"
         case .spam: "xmark.bin"
         case .notSpam: "checkmark.shield"
         case .inbox: "tray.and.arrow.down"
@@ -74,6 +78,7 @@ public enum RowAction: Hashable, Sendable {
         case .trash: Theme.danger
         case .read: Theme.accent
         case .star: Theme.star
+        case .remind: Theme.accent
         case .spam: Theme.secondary
         case .notSpam: Theme.accent
         case .inbox: Theme.accent
@@ -126,6 +131,27 @@ public enum SwipeSettings {
 public enum SwipeItem: Hashable, Sendable {
     case action(RowAction)
     case move
+}
+
+extension AccountModel {
+    /// Never promote the second action (possibly Delete) to a full swipe when the first is unavailable.
+    public func swipeActions(_ configured: [SwipeItem], for id: String) -> (items: [SwipeItem], fullSwipe: Bool) {
+        var items: [SwipeItem] = []
+        var fullSwipe = false
+        for (index, item) in configured.enumerated() {
+            switch item {
+            case .move:
+                guard laneMoves(for: id) != nil || offers(.spam) else { continue }
+                items.append(.move)
+            case .action(let set):
+                let action = swiped(set)
+                guard offers(action, for: id), !items.contains(.action(action)) else { continue }
+                items.append(.action(action))
+            }
+            if index == 0 { fullSwipe = true }
+        }
+        return (items, fullSwipe)
+    }
 }
 
 extension AppState {

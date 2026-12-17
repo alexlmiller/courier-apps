@@ -30,7 +30,7 @@ struct SelectionHeader: View {
     }
 }
 
-/// Selection mode's bottom bar (design.md "iPhone"): Done or Move to Inbox, Delete, Read, Star, and More with Spam and
+/// Selection mode's bottom bar (design.md "iPhone"): Done or Move to Inbox, Delete, Read, Star, Remind Me, and More with Spam and
 /// the quick actions, each run once on every picked row with one Undo.
 struct SelectionBar: View {
     @Environment(AppState.self) private var app
@@ -41,12 +41,18 @@ struct SelectionBar: View {
     var body: some View {
         // In list order, so Undo brings them back as they were.
         let ids = model.rows.map(\.id).filter(picked.contains)
-        HStack(spacing: 0) {
+        let actions = HStack(spacing: 0) {
             if model.offers(.done) { button(.done, ids) } else if model.offers(.inbox) { button(.inbox, ids) }
             else if model.offers(.notSpam) { button(.notSpam, ids) }
             if model.offers(.trash) { button(.trash, ids) }
             button(.read, ids)
             button(.star, ids)
+            if model.canSnooze && (model.offersDone || !model.snoozable(ids).isEmpty) {
+                Button { model.requestReminder(ids) { finish() } } label: {
+                    label("Remind", RowAction.remind.icon())
+                }
+                .accessibilityLabel(RowAction.remind.title())
+            }
             if model.learnsTriage {
                 let moves = model.bulkLaneMoves()
                 if !moves.isEmpty {
@@ -90,7 +96,12 @@ struct SelectionBar: View {
         .disabled(ids.isEmpty)
         .padding(.horizontal, 6)
         .modifier(FloatingPill())
-        .padding(.horizontal, 16)
+
+        // Seven actions fit the narrow Duo column if the side margins give way first.
+        ViewThatFits(in: .horizontal) {
+            actions.padding(.horizontal, 16)
+            actions
+        }
         .padding(.bottom, 8)
     }
 
@@ -109,7 +120,7 @@ struct SelectionBar: View {
             Text(title).scaledFont(11, weight: .medium).lineLimit(1).minimumScaleFactor(0.8)
         }
         .foregroundStyle(Theme.ink)
-        .frame(maxWidth: .infinity).frame(minHeight: 56)
+        .frame(minWidth: 44, maxWidth: .infinity, minHeight: 56)
         .contentShape(Rectangle())
     }
 }

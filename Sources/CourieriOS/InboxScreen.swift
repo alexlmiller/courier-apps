@@ -311,6 +311,13 @@ struct InboxScreen: View {
             CommandPalette(commands: Commands.all(app, model), search: { model.selectedMailbox = .search($0) }) { app.paletteOpen = false }
                 .presentationDetents([.medium, .large])
         }
+        .sheet(item: $model.pendingReminder) { request in
+            ReminderPicker(count: request.threadIds.count, selectedCount: request.selectedCount) { date in
+                guard app.current === model else { return }
+                model.scheduleReminder(request, until: date)
+            }
+            .tint(Theme.ink)
+        }
         // Recent opens and a contact, from the command menu or a name in a thread.
         .sheet(item: $model.sidePanel) { panel in
             Group {
@@ -1044,7 +1051,7 @@ struct BarGround: ViewModifier {
 }
 
 /// The open thread (PhoneThread): the shared conversation view, `2 of 6` with up and down in the bar, and Done,
-/// Star, Delete and More (quick actions first) floating at the bottom with Reply beside them. Swiping left and right moves to the next and
+/// Star, Remind Me, Delete and More floating at the bottom with Reply beside them. Swiping left and right moves to the next and
 /// previous thread. Beside the list, a swipe left instead slides the thread over the list to fill the screen; there,
 /// swipes move between threads again, and a swipe right from the leading edge or Show List brings the list back.
 struct ThreadScreen: View {
@@ -1166,23 +1173,29 @@ struct ThreadScreen: View {
     /// in the list. Beside the list on the open Duo held upright the column is about 334 points, so the buttons
     /// tighten there before the word goes; the arrow alone is only a last resort.
     private var bar: some View {
-        ViewThatFits(in: .horizontal) {
-            barRow(slot: 50, replyPadding: 24, word: true)
-            barRow(slot: 44, replyPadding: 16, word: true)
-            barRow(slot: 44, replyPadding: 0, word: false)
+        let reminder = model.offersOpen(.remind) ? model.selection : nil
+        return ViewThatFits(in: .horizontal) {
+            barRow(slot: 50, replyPadding: 24, reminder: reminder)
+            barRow(slot: 44, replyPadding: 16, reminder: reminder)
+            barRow(slot: 44, replyPadding: 12, reminder: reminder, compact: true)
+            barRow(slot: 44, replyPadding: 0, reminder: reminder, compact: true)
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 8)
     }
 
-    private func barRow(slot: CGFloat, replyPadding: CGFloat, word: Bool) -> some View {
+    private func barRow(slot: CGFloat, replyPadding: CGFloat, reminder: String?, compact: Bool = false) -> some View {
         HStack(spacing: 0) {
             HStack(spacing: 0) {
                 if model.offersOpen(.done) {
                     Button { model.archiveSelection() } label: { icon("checkmark", slot) }.accessibilityLabel(model.doneLabel)
                 }
                 Button { model.toggleStar() } label: { icon(starred ? "star.fill" : "star", slot) }.accessibilityLabel(starred ? "Unstar" : "Star")
-                if model.offersOpen(.trash) {
+                if let reminder {
+                    Button { model.run(.remind, on: [reminder]) } label: { icon(RowAction.remind.icon(), slot) }
+                        .accessibilityLabel(RowAction.remind.title())
+                }
+                if model.offersOpen(.trash), !compact {
                     Button { model.trashSelection() } label: { icon("trash", slot) }.accessibilityLabel("Delete")
                 }
                 Menu {
@@ -1206,6 +1219,9 @@ struct ThreadScreen: View {
                     Button { model.toggleUnread() } label: {
                         unread ? Label("Mark as Read", systemImage: "envelope.open") : Label("Mark as Unread", systemImage: "envelope.badge")
                     }
+                    if let reminder {
+                        Button(RowAction.remind.title(), systemImage: RowAction.remind.icon()) { model.run(.remind, on: [reminder]) }
+                    }
                     if model.canLoadImages {
                         // The messages blocked as the menu was drawn: one arriving since isn't authorized unseen.
                         Button { [ids = model.imageBlockedIds] in model.loadImages(ids) } label: { Label("Load Images", systemImage: "photo") }
@@ -1221,6 +1237,9 @@ struct ThreadScreen: View {
                     }
                     if model.offersOpen(.notSpam) {
                         Button { model.notSpamSelection() } label: { Label("Not Spam", systemImage: RowAction.notSpam.icon()) }
+                    }
+                    if compact, model.offersOpen(.trash) {
+                        Button(role: .destructive) { model.trashSelection() } label: { Label("Delete", systemImage: "trash") }
                     }
                     // Last and apart: a drag through a long menu at large text mustn't end on it.
                     if model.offersOpen(.spam) {
@@ -1239,7 +1258,9 @@ struct ThreadScreen: View {
                 // A reply already started here is named, since the button opens it again.
                 let icon = replyStarted ? "pencil.line" : "arrowshape.turn.up.left"
                 Group {
-                    if word {
+                    if compact && replyPadding > 0 {
+                        Text(replyStarted ? "Draft" : "Reply").padding(.horizontal, replyPadding)
+                    } else if replyPadding > 0 {
                         Label(replyStarted ? "Draft" : "Reply", systemImage: icon).padding(.horizontal, replyPadding)
                     } else {
                         Image(systemName: icon).frame(width: 52)

@@ -117,6 +117,12 @@ public enum Commands {
             Command("go.trash", "Go to Trash", icon: "trash") { model.selectedMailbox = .role("trash") },
             Command("go.spam", "Go to Spam", icon: "xmark.bin", enabled: model.hasJunk) { model.selectedMailbox = .role("junk") },
         ]
+        #if os(iOS)
+        if let id = model.selection, model.offers(.remind, for: id) {
+            list.append(Command("remind", RowAction.remind.title(), icon: RowAction.remind.icon(),
+                                keywords: ["snooze", "later", "defer"]) { model.run(.remind, on: [id]) })
+        }
+        #endif
         for t in ReminderTime.allCases {
             list.append(Command("remind.\(t.rawValue)", "Remind Me \(t.title) If No Reply", icon: "bell", enabled: model.canRemindIfNoReply,
                                 keywords: ["follow up", "nudge", "snooze", "no reply"]) { model.remindIfNoReply(t) })

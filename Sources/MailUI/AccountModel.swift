@@ -715,6 +715,7 @@ public final class AccountModel: Identifiable {
     /// What the open thread's own bar offers. A thread an alert opened outside the list goes by where its messages
     /// are, not by the list behind it; one in the list goes by the list, as its row's actions do.
     public func offersOpen(_ action: RowAction) -> Bool {
+        if action == .remind { return selection.map { offers(.remind, for: $0) } ?? false }
         guard permits(action) else { return false }
         guard let id = selection, id == pinned, !rows.contains(where: { $0.id == id }), messages.first?.threadId == id else {
             return offers(action)
@@ -860,7 +861,44 @@ public final class AccountModel: Identifiable {
     }
 
     /// The server can snooze (its `snooze` capability, also what reminders use).
-    public var canSnooze: Bool { (try? context.mail.read { try $0.remindsIfNoReply() }) ?? false }
+    public var canSnooze: Bool {
+        access.writable && !context.isSample && (try? context.mail.read { try $0.remindsIfNoReply() }) == true
+    }
+
+    /// Keep the original account and threads while the time picker is open, even if sync changes the list.
+    public struct ReminderRequest: Identifiable {
+        public let id = UUID()
+        public let threadIds: [String]
+        public let selectedCount: Int
+        fileprivate let targets: [String: Set<String>]
+        fileprivate let scheduled: @MainActor () -> Void
+    }
+    public var pendingReminder: ReminderRequest?
+
+    public func requestReminder(_ ids: [String], scheduled: @escaping @MainActor () -> Void = {}) {
+        guard canSnooze, !ids.isEmpty else { return }
+        let targets = context.snoozeTargets(ids)
+        guard !targets.isEmpty else { return }
+        pendingReminder = ReminderRequest(threadIds: ids.filter { targets[$0] != nil }, selectedCount: ids.count,
+                                          targets: targets, scheduled: scheduled)
+    }
+
+    public func scheduleReminder(_ request: ReminderRequest, until: Date) {
+        guard pendingReminder?.id == request.id, until > Date() else { return }
+        pendingReminder = nil
+        let changed = "Inbox changed. Choose the conversations again."
+        guard canSnooze, context.snoozeTargets(request.threadIds) == request.targets else {
+            show(notice: changed)
+            return
+        }
+        let context = context
+        leaving(request.threadIds) { [weak self] in
+            let record = try await context.snooze(threadIds: request.threadIds, until: until, matching: request.targets)
+            if record == nil { self?.show(notice: changed) }
+            return record
+        }
+        request.scheduled()
+    }
 
     /// The threads among `ids` that snooze can take: those with mail in the Inbox.
     public func snoozable(_ ids: [String]) -> [String] {
@@ -939,6 +977,7 @@ public final class AccountModel: Identifiable {
 
     /// Stops the model's own work (events, timers, loads) before its account is removed.
     public func stop() {
+        pendingReminder = nil
         collaborationTask?.cancel()
         for t in [eventTask, beaconTask, threadTask, lanesTask, searchTask, toastTask, noticeTask] { t?.cancel() }
         rollupRead?.cancel()
@@ -1066,6 +1105,11 @@ public final class AccountModel: Identifiable {
     public var doneLabel: String { record.isShared ? "Dismiss for me" : "Done" }
     public var sendDoneLabel: String { record.isShared ? "Send and dismiss for me" : "Send and Done" }
 
+    /// A menu or swipe can belong to a search hit or a thread opened from an alert.
+    public func offers(_ action: RowAction, for threadId: String) -> Bool {
+        offers(action) && (action != .remind || !snoozable([threadId]).isEmpty)
+    }
+
     public func offers(_ action: RowAction) -> Bool {
         guard permits(action) else { return false }
         return switch action {
@@ -1075,6 +1119,7 @@ public final class AccountModel: Identifiable {
         case .spam: hasJunk && selectedMailbox != .role("junk")
         case .notSpam: selectedMailbox == .role("junk")
         case .read, .star: true
+        case .remind: canSnooze
         case .quick(let id): quickActions.contains { $0.id == id && $0.isRunnable }
         }
     }
@@ -1111,6 +1156,7 @@ public final class AccountModel: Identifiable {
         case .star:
             let on = marks(.star, ids)
             perform { self.done(try await context.setFlagged(threadIds: ids, on)) }
+        case .remind: requestReminder(ids)
         case .quick: break
         }
     }
