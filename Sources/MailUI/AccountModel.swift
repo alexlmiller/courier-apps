@@ -64,6 +64,19 @@ public final class AccountModel: Identifiable {
     /// Server draft email ids that are already discarded locally or out for sending, so the UI won't reopen them.
     public private(set) var unavailableServerDraftIds: Set<String> = []
     public private(set) var sends: [SendIntent] = []
+    /// Keep a draft out of the editor during upload, before the store has a submission for it.
+    private var submitting: Set<String> = []
+    /// Only the latest Send press owns the toast, even if an older server response arrives later.
+    private var latestSend: String?
+    public private(set) var undoSend: PendingUndoSend?
+    public var sendingFromComposer: Bool { latestSend.map(submitting.contains) == true && undoSend == nil }
+    var sendProblem: String?
+    var sendIssues: [SendIntent] {
+        sends.filter { $0.state != .sending && $0.state != .submitted && !submitting.contains($0.draftId) }
+    }
+    func isSending(_ id: String) -> Bool {
+        submitting.contains(id) || sends.contains { $0.draftId == id && $0.state != .failed }
+    }
     /// The subject of every draft in `work.sqlite`, including those out for sending, by draft id.
     public private(set) var draftSubjects: [String: String] = [:]
     /// Sends held for review after a restore (`SendState.held`) that the user has not resolved yet.
@@ -101,9 +114,6 @@ public final class AccountModel: Identifiable {
         get { expandedRollupLanes.contains("dev") }
         set { if newValue { expandedRollupLanes.insert("dev") } else { expandedRollupLanes.remove("dev") } }
     }
-    /// Active 10-second `HOLDFOR` undo-send window, shown in `UndoToast` on Mac & iPhone.
-    public private(set) var undoSend: PendingUndoSend?
-    private var undoSendTask: Task<Void, Never>?
     /// Delay in seconds requested on interactive sends when the server supports `FUTURERELEASE` (`HOLDFOR`).
     public var undoSendSeconds = 10
     /// The last triage action, shown as a toast with Undo for 8 s; `Z` takes back the newest of `undoStack`.
@@ -610,7 +620,7 @@ public final class AccountModel: Identifiable {
         sends = (try? context.work.intents()) ?? []
         // Only a failed send's draft opens to edit. One that may have been sent waits for the user's choice: Keep as
         // Draft gives it back as a new draft, so an edit never touches the Email that may be in Sent.
-        let out = Set(sends.filter { $0.state != .failed }.map(\.draftId))
+        let out = submitting.union(sends.filter { $0.state != .failed }.map(\.draftId))
         drafts = all.filter { !out.contains($0.id) }
         remarkDrafts()
         draftSubjects = Dictionary(all.map { ($0.id, $0.subject) }, uniquingKeysWith: { a, _ in a })
@@ -1661,8 +1671,7 @@ public final class AccountModel: Identifiable {
             || ((try? context.mail.read { try $0.messages(inThread: message.threadId).contains { !$0.isDraft } }) ?? false)
         let isThreadReply = message.inReplyTo != nil || !message.references.isEmpty || threadHasNonDraft
         if let existing = storedDrafts.first(where: { !$0.isDiscarded && $0.serverEmailId == message.id }) {
-            let out = Set(sends.filter { $0.state != .failed }.map(\.draftId))
-            guard !out.contains(existing.id) else { return nil }
+            guard !isSending(existing.id) else { return nil }
             if isThreadReply { replyThreads[existing.id] = message.threadId }
             return existing
         }
@@ -2001,20 +2010,23 @@ public final class AccountModel: Identifiable {
     /// its email, never a match by Message-ID, which another thread can share. A draft with neither only sends.
     public func repliedThread(_ d: Draft) -> String? {
         if let t = replyThreads[d.id] { return t }
-        if let source = d.replyOf {
-            if let t = messages.first(where: { $0.id == source })?.threadId { return t }
-            // After a relaunch nothing is remembered: the store says which thread holds the email it answers.
-            if let t = replyOfThreads[source] { return t }
-            let t = (try? context.mail.read { try String.fetchOne($0, sql: "SELECT thread_id FROM email WHERE id = ?", arguments: [source]) }) ?? nil
-            if let t { replyOfThreads[source] = t }
-            return t
-        }
+        if let source = d.replyOf { return threadContaining(source) }
         // An adopted server draft that replies to a thread remembers its thread via its server email id across relaunches.
         guard let serverId = d.serverEmailId, d.inReplyTo != nil || !d.references.isEmpty else { return nil }
-        if let t = messages.first(where: { $0.id == serverId })?.threadId { return t }
-        if let t = replyOfThreads[serverId] { return t }
-        let t = (try? context.mail.read { try String.fetchOne($0, sql: "SELECT thread_id FROM email WHERE id = ?", arguments: [serverId]) }) ?? nil
-        if let t { replyOfThreads[serverId] = t }
+        return threadContaining(serverId)
+    }
+
+    /// A forward can finish its source conversation, but Reply must never resume a forward as a reply.
+    func sourceThread(_ d: Draft) -> String? {
+        if let source = d.forwardOf { return threadContaining(source) }
+        return repliedThread(d)
+    }
+
+    private func threadContaining(_ id: String) -> String? {
+        if let t = messages.first(where: { $0.id == id })?.threadId { return t }
+        if let t = replyOfThreads[id] { return t }
+        let t = (try? context.mail.read { try String.fetchOne($0, sql: "SELECT thread_id FROM email WHERE id = ?", arguments: [id]) }) ?? nil
+        if let t { replyOfThreads[id] = t }
         return t
     }
 
@@ -2023,7 +2035,7 @@ public final class AccountModel: Identifiable {
 
     public func save(_ d: Draft) {
         // Here at once, before the store's write comes back: a composer reopened meanwhile starts from this text.
-        if !sends.contains(where: { $0.draftId == d.id && $0.state != .failed }) {
+        if !isSending(d.id) {
             if let i = drafts.firstIndex(where: { $0.id == d.id }) { drafts[i] = d } else { drafts.insert(d, at: 0); remarkDrafts() }
         }
         draftSubjects[d.id] = d.subject
@@ -2127,8 +2139,6 @@ public final class AccountModel: Identifiable {
     public func undoPendingSend(reopen: @escaping (Draft) -> Void) {
         guard let pending = undoSend else { return }
         undoSend = nil
-        undoSendTask?.cancel()
-        undoSendTask = nil
         let ctx = context
         Task {
             do {
@@ -2147,13 +2157,28 @@ public final class AccountModel: Identifiable {
     }
 
     /// How the send ended, nil when it never started (no recipients, say: `lastError` says why).
-    private func submit(_ d: Draft, label: String?) async -> SendIntent? {
+    private func submit(_ d: Draft, label: String?, onSaved: (() -> Void)? = nil) async -> SendIntent? {
         await lastOperation?.value
+        guard !isSending(d.id) else { lastError = Self.describe(SendError.alreadySending); return nil }
+        if label == nil { submitting.insert(d.id) }
+        var handedOff = false
+        defer {
+            submitting.remove(d.id)
+            reloadWork()
+        }
         do {
-            try await context.saveDraftLocally(d)
+            guard try await context.saveDraftLocally(d) else { throw SendError.noDraft }
+            if label == nil {
+                latestSend = d.id
+                undoSend = nil
+            }
+            if let onSaved {
+                reloadWork()
+                handedOff = true
+                onSaved()
+            }
             let delay = (label == nil && undoSendSeconds > 0) ? undoSendSeconds : nil
             let intent = try await context.send(draftId: d.id, holdFor: delay)
-            reloadWork()
             switch intent.state {
             case .queued:
                 // Nothing has gone out: it waits here and goes once the server is in reach.
@@ -2161,44 +2186,48 @@ public final class AccountModel: Identifiable {
                 show(notice: label.map { "\($0): will send when you're online" } ?? "Will send when you're online")
             case .submitted:
                 replyThreads[d.id] = nil
-                if let delay, let subId = intent.submissionId,
-                   await context.maxDelayedSend() >= delay {
+                if let delay, let subId = intent.submissionId, await context.maxDelayedSend() >= delay {
+                    guard latestSend == d.id else { break }
                     let pending = PendingUndoSend(id: intent.id, submissionId: subId, emailId: intent.emailId, draft: d)
                     undoSend = pending
-                    undoSendTask?.cancel()
-                    undoSendTask = Task {
+                    Task { [weak self, id = intent.id] in
                         try? await Task.sleep(for: .seconds(delay))
-                        if !Task.isCancelled, self.undoSend?.id == pending.id {
-                            self.undoSend = nil
-                        }
+                        if self?.undoSend?.id == id { self?.undoSend = nil }
                     }
                 } else {
                     // With the outbound extension the server reports the outcome later (`SendIssuesView`).
-                    let pending = sends.contains { $0.id == intent.id }
+                    let pending = (try? context.work.intents().contains { $0.id == intent.id }) == true
                     show(notice: label.map { "\($0): \(pending ? "sending…" : "sent")" } ?? (pending ? "Sending…" : "Sent"))
                 }
             case .failed:
-                lastError = (label.map { "\($0): " } ?? "") + "Not sent: \(intent.error ?? "the server refused it")"
+                let reason = (label.map { "\($0): " } ?? "") + "Not sent: \(intent.error ?? "the server refused it")"
+                if handedOff { show(notice: reason) } else { lastError = reason }
             case .unknown, .sending, .held:
                 replyThreads[d.id] = nil
             }
             return intent
         } catch {
-            lastError = Self.describe(error)
+            if handedOff { sendProblem = "Check Drafts and Sent. \(Self.describe(error))" }
+            else { lastError = Self.describe(error) }
             return nil
         }
     }
 
-    /// `⌘⇧↩`: sends, then marks the thread the reply answers done. A new message only sends. A send that may or may
+    /// Sends, then marks the source thread done. A new message only sends. A send that may or may
     /// not have gone leaves the thread where it is.
     public func sendAndDone(_ d: Draft) async -> Bool {
-        let thread = repliedThread(d)
+        await sendComposed(d, done: true, onSaved: nil)
+    }
+
+    func sendComposed(_ d: Draft, done: Bool, onSaved: (() -> Void)?) async -> Bool {
+        let thread = done && access.canDismiss ? sourceThread(d) : nil
         // The inbox messages read before the send: a reply that arrives while it goes out stays in the inbox, unseen.
         let inbox = thread.flatMap { try? context.inboxEmailIds(threadIds: [$0]) } ?? []
-        guard let intent = await submit(d, label: nil), intent.state != .failed else { return false }
-        if let thread, intent.state == .submitted || intent.state == .queued {
+        guard let intent = await submit(d, label: nil, onSaved: onSaved), intent.state != .failed else { return false }
+        if let thread, !inbox.isEmpty, intent.state == .submitted || intent.state == .queued {
             let context = context
-            if thread == selection {
+            // A dismissed editor already returned to the list. Don't navigate again on a late response.
+            if onSaved == nil, thread == selection {
                 leave { try await context.archive(threadIds: [$0], only: inbox, afterSending: [thread: intent]) }
             } else {
                 perform { self.done(try await context.archive(threadIds: [thread], only: inbox, afterSending: [thread: intent])) }
@@ -2250,6 +2279,7 @@ public final class AccountModel: Identifiable {
         switch error {
         case SendError.alreadySending: return "This message is already being sent."
         case SendError.noRecipients: return "Add a recipient."
+        case SendError.noDraft: return "This draft is no longer available. Copy your edits to a new message."
         case SendError.permissionDenied: return "This account no longer allows this action."
         case SendError.noIdentity: return "This account has no sending identity."
         case SendError.fromRemoved: return "The From address is no longer on this account. Pick another."

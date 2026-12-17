@@ -560,7 +560,8 @@ public final class AppState {
     /// A draft made while the user switched to another account, such as a reply whose message was being fetched,
     /// does not open. Nothing was typed in it, so nothing is kept.
     public func edit(_ draft: Draft, in model: AccountModel) {
-        guard model.access.canDraft, models.contains(where: { $0 === model }), current === model else { return }
+        guard model.access.canDraft, models.contains(where: { $0 === model }), current === model,
+              !model.isSending(draft.id) else { return }
         composerRequests += 1
         if composer?.id == draft.id { composerFocus += 1; return }
         composer = OpenDraft(accountId: model.id, draft: draft)
@@ -595,13 +596,36 @@ public final class AppState {
         }
     }
 
-    /// Sends what the composer holds and closes it once the server accepted it, or once it waits to go. `done` then
-    /// marks the thread done.
-    public func send(_ session: ComposerSession, done: Bool) {
-        guard !session.sending else { return }
+    /// Leave the editor and its source conversation as soon as the local save succeeds. A new message
+    /// composed over an unrelated thread leaves that thread alone.
+    public func send(_ session: ComposerSession, done: Bool? = nil) {
+        let model = session.model
+        guard !session.sending, composer?.accountId == model.id, composer?.id == session.draft.id else { return }
+        let opens = composerOpens
         Task {
-            guard await session.send(done: done), composer?.id == session.draft.id else { return }
-            composer = nil
+            guard composerOpens == opens else { return }
+            _ = await session.send(done: done) {
+                guard self.composerOpens == opens else { return }
+                self.composer = nil
+                if self.composerSession === session { self.composerSession = nil }
+                let draft = session.draft
+                guard let selected = model.selection else { return }
+                if model.sourceThread(draft) == selected || model.messages.contains(where: {
+                    $0.threadId == selected && $0.id == draft.serverEmailId
+                }) {
+                    model.selection = nil
+                }
+            }
+        }
+    }
+
+    /// A cancellation that finishes after another composer opens leaves the recovered message in Drafts.
+    public func undoSend(_ pending: AccountModel.PendingUndoSend, in model: AccountModel) {
+        guard model.undoSend?.id == pending.id else { return }
+        let opens = composerOpens, requests = composerRequests
+        model.undoPendingSend { draft in
+            guard self.composer == nil, self.composerOpens == opens, self.composerRequests == requests else { return }
+            self.edit(draft, in: model)
         }
     }
 

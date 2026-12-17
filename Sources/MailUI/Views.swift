@@ -959,8 +959,12 @@ public struct UndoToast: View {
 
     public var body: some View {
         Group {
-            if model.undoSend != nil {
-                bar("Sending…", action: "Undo") { model.undoPendingSend { draft in app.edit(draft, in: model) } }
+            if let pending = model.undoSend {
+                bar("Sending…", action: "Undo") { app.undoSend(pending, in: model) }
+            } else if model.sendingFromComposer {
+                bar("Sending…")
+            } else if let problem = model.sendProblem {
+                bar(problem, dismiss: { model.sendProblem = nil })
             } else if let t = model.calendarToast {
                 bar(t, action: "Undo") { Task { await model.undoCalendar() } }
             } else if model.discardedDraft != nil {

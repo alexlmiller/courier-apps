@@ -38,7 +38,7 @@ public final class ComposerSession {
         set { draft.track = newValue; changed() }
     }
     public private(set) var sending = false
-    /// Set by Discard and by a send the server accepted. Closing then saves nothing.
+    /// Set by Discard or once sending takes ownership of the draft. Closing then saves nothing.
     public private(set) var finished = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var pushTask: Task<Void, Never>?
@@ -53,6 +53,12 @@ public final class ComposerSession {
     public init(model: AccountModel, draft: Draft, chips: Bool, foldQuote: Bool) {
         self.model = model
         self.draft = draft
+        if let source = model.sourceThread(draft),
+           (try? model.context.inboxEmailIds(threadIds: [source]).isEmpty) == false {
+            inboxThread = source
+        } else {
+            inboxThread = nil
+        }
         toChips = chips ? draft.to : []
         toText = chips ? "" : Self.format(draft.to)
         ccChips = chips ? draft.cc : []
@@ -91,8 +97,13 @@ public final class ComposerSession {
         return model.messages.last { $0.messageId == id }
     }
 
-    /// The thread Send and done marks done.
-    public var thread: String? { model.repliedThread(draft) }
+    /// Only offer Done for an inbox conversation identified by the draft, never by the current selection.
+    private let inboxThread: String?
+    public var thread: String? {
+        guard model.access.canDismiss, model.mailboxes.contains(where: { $0.role == "archive" }) else { return nil }
+        return inboxThread
+    }
+    public var primarySendLabel: String { thread == nil ? "Send" : model.sendDoneLabel }
 
     /// The identity the draft goes out from. Nil when the one picked was removed from the account: another is never
     /// shown in its place, since saving and sending stop until the user picks one (`identityRemoved`).
@@ -318,10 +329,11 @@ public final class ComposerSession {
         if keep { model.offerUndoDiscard(draft) }
     }
 
-    /// Sends once; `done` then marks the thread it answers done. True when the composer closes (see `AccountModel.send`).
-    public func send(done: Bool = false) async -> Bool {
+    /// The card or sheet can close once the final edits are safe locally, before the first network request.
+    public func send(done: Bool? = nil, onSaved: (() -> Void)? = nil) async -> Bool {
         guard model.access.canSend else { model.lastError = "Sending is unavailable. You can keep editing the draft."; return false }
         guard editable else { return false }
+        guard !uploadingAttachment else { model.lastError = "Wait for the attachments to finish uploading."; return false }
         // Two addresses run together would go only to the last: the user separates them first.
         // A chip saved from such text (closed and reopened) holds it whole, and is refused the same way.
         let chips = (toChips + ccChips + bccChips).map(\.email)
@@ -329,14 +341,22 @@ public final class ComposerSession {
             model.lastError = Self.separate(joined)
             return false
         }
+        collect()
+        guard draft.hasRecipients else { model.lastError = AccountModel.describe(SendError.noRecipients); return false }
+        guard identity != nil else {
+            model.lastError = AccountModel.describe(identityRemoved ? SendError.fromRemoved : SendError.noIdentity)
+            return false
+        }
         saveTask?.cancel()
         pushTask?.cancel()
-        collect()
         sending = true
         model.lastError = nil
-        let ok = done ? await model.sendAndDone(draft) : await model.send(draft)
+        let handoff: (() -> Void)? = onSaved.map { close in
+            { self.finish(); close() }
+        }
+        let ok = await model.sendComposed(draft, done: done ?? (thread != nil), onSaved: handoff)
         sending = false
-        if ok { finish() }
+        if ok && !finished { finish() }
         return ok
     }
 
@@ -376,8 +396,7 @@ public final class ComposerSession {
     nonisolated static func parse(_ text: String) -> [EmailAddress] { AddressList.parseKeepingAmbiguous(text) }
 }
 
-/// Sends that wait or need the user: waiting for the server, out with it, failed, outcome unknown, or held after a
-/// restore (design.md "Sending"). A waiting one opens to edit, which takes it out of the queue.
+/// Only sends that need attention belong above the inbox. Routine progress stays in the Undo toast.
 public struct SendIssuesView: View {
     @Environment(AppState.self) private var app
     let model: AccountModel
@@ -385,7 +404,7 @@ public struct SendIssuesView: View {
     public init(model: AccountModel) { self.model = model }
 
     public var body: some View {
-        let open = model.sends
+        let open = model.sendIssues
         if !open.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(open) { row($0) }
@@ -412,7 +431,7 @@ public struct SendIssuesView: View {
                     actions(i).buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small).tint(Theme.ink)
                 }
             }
-            if hasActions(i), !waiting {
+            if !waiting {
                 HStack(spacing: 8) { actions(i) }
                     .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small).tint(Theme.ink)
                     .padding(.leading, 28)
@@ -444,8 +463,6 @@ public struct SendIssuesView: View {
             }
         }
     }
-
-    private func hasActions(_ i: SendIntent) -> Bool { i.state != .sending && i.state != .submitted }
 
     @ViewBuilder private func actions(_ i: SendIntent) -> some View {
         switch i.state {
