@@ -83,6 +83,178 @@ import Testing
         #expect(server.with { $0.feeds.values.first?["alerts"] } == true)
     }
 
+    @Test func lostCreateReplySurvivesRestart() async throws {
+        let ctx = try context()
+        await sync(ctx)
+        server.with { $0.dropAfter = ["CalendarFeed/set"] }
+        try await ctx.addCalendarFeed(url: "https://cal.example.com/a.ics", name: "Team", color: nil, alerts: false)
+        await ctx.waitForSync()
+        let pending = try #require(ctx.calendarFeeds().first)
+        #expect(pending.pending == true)
+        #expect(server.with { $0.feeds.values.first?["creationId"]?.string } == pending.id)
+        try await ctx.close()
+        server.with { $0.dropAfter = [] }
+        let reopened = try context()
+        await sync(reopened)
+        #expect(server.with { $0.feeds.count == 1 && $0.feedSets.count == 1 })
+        #expect(reopened.calendarFeeds().first?.id == server.with { $0.feeds.keys.first })
+        #expect(try reopened.mail.read { try $0.feedCommands().isEmpty })
+    }
+
+    @Test(arguments: [false, true]) func changeDuringCreate(remove: Bool) async throws {
+        let ctx = try context()
+        await sync(ctx)
+        server.with { $0.holdMethod = "CalendarFeed/set" }
+        try await ctx.addCalendarFeed(url: "https://cal.example.com/a.ics", name: "Team", color: nil, alerts: false)
+        await server.methodGate.arrived()
+        let id = try #require(ctx.calendarFeeds().first?.id)
+        if remove { try await ctx.removeCalendarFeed(id) }
+        else { try await ctx.updateCalendarFeed(id, intervalMinutes: 60, alerts: true) }
+        server.methodGate.open()
+        await ctx.waitForSync()
+        if remove {
+            #expect(server.with { $0.feeds.isEmpty })
+            #expect(ctx.calendarFeeds().isEmpty)
+        } else {
+            #expect(server.with { $0.feeds.values.first?["alerts"] } == true)
+            #expect(ctx.calendarFeeds().first?.intervalMinutes == 60)
+        }
+        #expect(try ctx.mail.read { try $0.feedCommands().isEmpty })
+    }
+
+    @Test func legacyLostReplyIsNeverRepeatedAfterStateChanges() async throws {
+        server.with { $0.feedCreationId = false; $0.dropAfter = ["CalendarFeed/set"] }
+        let ctx = try context()
+        await sync(ctx)
+        try await ctx.addCalendarFeed(url: "https://cal.example.com/a.ics", name: "Team", color: nil, alerts: false)
+        await ctx.waitForSync()
+        server.with { $0.dropAfter = [] }
+        await sync(ctx)
+        #expect(server.with { $0.feeds.count == 1 && $0.feedSets.count == 1 })
+        #expect(ctx.calendarFeeds().contains { $0.refused == "unknown" })
+    }
+
+    @Test(arguments: [true, false]) func dialogKeepsTemporaryIDAcrossSync(keyed: Bool) async throws {
+        server.with { $0.feedCreationId = keyed }
+        let ctx = try context()
+        await sync(ctx)
+        server.with { $0.holdMethod = "CalendarFeed/set" }
+        try await ctx.addCalendarFeed(url: "https://cal.example.com/a.ics", name: "Team", color: nil, alerts: false)
+        await server.methodGate.arrived()
+        let id = try #require(ctx.calendarFeeds().first?.id)
+        server.methodGate.open()
+        await ctx.waitForSync()
+        try await ctx.updateCalendarFeed(id, alerts: true)
+        await ctx.waitForSync()
+        #expect(server.with { $0.feeds.values.first?["alerts"] } == true)
+        try await ctx.removeCalendarFeed(id)
+        await ctx.waitForSync()
+        #expect(server.with { $0.feeds.isEmpty })
+        #expect(try ctx.mail.read { try $0.feedCommands().isEmpty })
+    }
+
+    @Test func lostReplyThenRemoveDestroysTheMatchedFeed() async throws {
+        let ctx = try context()
+        await sync(ctx)
+        server.with { $0.dropAfter = ["CalendarFeed/set"] }
+        try await ctx.addCalendarFeed(url: "https://cal.example.com/a.ics", name: "Team", color: nil, alerts: false)
+        await ctx.waitForSync()
+        let id = try #require(ctx.calendarFeeds().first?.id)
+        server.with { $0.dropAfter = [] }
+        try await ctx.removeCalendarFeed(id)
+        await ctx.waitForSync()
+        #expect(server.with { $0.feeds.isEmpty && $0.feedSets.count == 2 })
+        #expect(try ctx.mail.read { try $0.feedCommands().isEmpty })
+    }
+
+    @Test func lateLegacyCommitBetweenReadAndRetryDoesNotCreateTwice() async throws {
+        server.with { $0.feedCreationId = false; $0.failBefore = ["CalendarFeed/set"] }
+        let ctx = try context()
+        await sync(ctx)
+        try await ctx.addCalendarFeed(url: "https://cal.example.com/a.ics", name: "Team", color: nil, alerts: false)
+        await ctx.waitForSync()
+        server.with { $0.failBefore = []; $0.holdMethod = "CalendarFeed/set" }
+        await ctx.requestSync()
+        await server.methodGate.arrived()
+        server.with { $0.feeds["late"] = ["name": "Team", "urlHost": "cal.example.com"] }
+        server.methodGate.open()
+        await ctx.waitForSync()
+        #expect(server.with { $0.feeds.count == 1 && $0.feedSets.count == 1 })
+        #expect(ctx.calendarFeeds().contains { $0.refused == "unknown" })
+    }
+
+    @Test func cancelledTimeoutStillCleansUpALateCommit() async throws {
+        let ctx = try context()
+        await sync(ctx)
+        server.with { $0.failBefore = ["CalendarFeed/set"] }
+        try await ctx.addCalendarFeed(url: "https://cal.example.com/a.ics", name: "Team", color: nil, alerts: false)
+        await ctx.waitForSync()
+        let id = try #require(ctx.calendarFeeds().first?.id)
+        server.with { $0.failBefore = [] }
+        try await ctx.removeCalendarFeed(id)
+        await ctx.waitForSync()
+        #expect(server.with { $0.feedSets.isEmpty })
+        server.with { $0.feeds["late"] = ["name": "Team", "creationId": .string(id)] }
+        await ctx.calendarChanged()
+        await sync(ctx)
+        #expect(server.with { $0.feeds.isEmpty && $0.feedSets.count == 1 })
+        #expect(ctx.calendarFeeds().isEmpty)
+    }
+
+    @Test(arguments: ["forbidden", "accountReadOnly"]) func permanentRefusalRestoresServerValuesAndStopsRetrying(error: String) async throws {
+        let ctx = try context()
+        await sync(ctx)
+        try await ctx.addCalendarFeed(url: "https://cal.example.com/a.ics", name: "Team", color: nil, alerts: false)
+        await ctx.waitForSync()
+        let id = try #require(ctx.calendarFeeds().first?.id)
+        server.with { $0.methodErrors["CalendarFeed/set"] = error }
+        try await ctx.removeCalendarFeed(id)
+        await ctx.waitForSync()
+        #expect(ctx.calendarFeeds().first?.id == id)
+        #expect(try ctx.mail.read { try $0.feedCommands().isEmpty })
+    }
+
+    @Test func newerEditWinsAcrossCreateConflict() async throws {
+        let ctx = try context()
+        await sync(ctx)
+        server.with { $0.holdMethod = "CalendarFeed/set"; $0.holdFeedRetry = true }
+        try await ctx.addCalendarFeed(url: "https://cal.example.com/a.ics", name: "Team", color: nil, alerts: false)
+        await server.methodGate.arrived()
+        let id = try #require(ctx.calendarFeeds().first?.id)
+        try await ctx.updateCalendarFeed(id, intervalMinutes: 60, alerts: true)
+        server.with { $0.feeds["other"] = ["name": "Other"] }
+        server.methodGate.open()
+        await server.feedRetryGate.arrived()
+        try await ctx.updateCalendarFeed(id, intervalMinutes: 120)
+        server.feedRetryGate.open()
+        await ctx.waitForSync()
+        let feed = try #require(ctx.calendarFeeds().first { $0.name == "Team" })
+        #expect(feed.intervalMinutes == 120 && feed.alerts == true)
+        #expect(server.with { $0.feeds[feed.id]?["intervalMinutes"] } == 120)
+        #expect(try ctx.mail.read { try $0.feedCommands().isEmpty })
+    }
+
+    @Test func missingDuplicateIsUnconfirmed() async throws {
+        let ctx = try context()
+        await sync(ctx)
+        server.with { $0.feedAlreadyGone = true }
+        try await ctx.addCalendarFeed(url: "https://cal.example.com/a.ics", name: "Team", color: nil, alerts: false)
+        await ctx.waitForSync()
+        #expect(ctx.calendarFeeds().first?.refused == "unknown")
+        #expect(try ctx.mail.read { try $0.feedCommands().isEmpty })
+    }
+
+    @Test func repeatedConflictSchedulesRetryWithoutSpinning() async throws {
+        let ctx = try context()
+        await sync(ctx)
+        server.with { $0.methodErrors["CalendarFeed/set"] = "stateMismatch" }
+        try await ctx.addCalendarFeed(url: "https://cal.example.com/a.ics", name: "Team", color: nil, alerts: false)
+        await ctx.waitForSync()
+        #expect(await ctx.retryTask != nil)
+        #expect(try ctx.mail.read { try $0.feedCommands().count } == 1)
+        try await ctx.close()
+    }
+
     @Test func aRefusedAddStaysWithItsReasonUntilRemoved() async throws {
         let ctx = try context()
         await sync(ctx)

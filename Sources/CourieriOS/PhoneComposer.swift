@@ -168,7 +168,7 @@ struct PhoneComposer: View {
             .accessibilityLabel("Attach files")
             // Keep plain Send in reach when the primary action also finishes the conversation.
             HStack(spacing: 0) {
-                Button { app.send(session) } label: {
+                Button { send() } label: {
                     ViewThatFits(in: .horizontal) {
                         Text(session.sending ? "Sending…" : session.primarySendLabel).fixedSize()
                         if session.thread != nil {
@@ -185,7 +185,7 @@ struct PhoneComposer: View {
                 if session.thread != nil {
                     Rectangle().fill(Theme.ground.opacity(0.3)).frame(width: 1, height: 22)
                     Menu {
-                        Button { app.send(session, done: false) } label: { Label("Send", systemImage: "paperplane") }
+                        Button { send(done: false) } label: { Label("Send", systemImage: "paperplane") }
                     } label: {
                         Image(systemName: "chevron.down").scaledFont(13, weight: .bold).foregroundStyle(Theme.ground)
                             .frame(width: 44, height: 44).contentShape(Rectangle())
@@ -385,6 +385,16 @@ struct PhoneComposer: View {
 
     // MARK: Behavior
 
+    private func send(done: Bool? = nil) {
+        // Disabling a focused UITextView during a SwiftUI update can reenter the focus graph.
+        // Commit marked text and give up focus in the button action, before collecting the draft.
+        if let view = editor.view, view.isFirstResponder {
+            view.unmarkText()
+            guard view.resignFirstResponder() else { return }
+        }
+        app.send(session, done: done)
+    }
+
     /// The cursor starts where the draft needs something: the recipients, the subject of a new message, then the
     /// text.
     private func focusFirstEmpty() {
@@ -438,7 +448,7 @@ struct PhoneTextView: UIViewRepresentable {
     func updateUIView(_ v: PhoneRichTextView, context: Context) {
         context.coordinator.parent = self
         wire(v, context.coordinator)
-        v.isEditable = editable
+        if v.isEditable != editable { v.isEditable = editable }
         // Only a change made elsewhere, such as the quote unfolded, is written back; typing never is.
         if text != context.coordinator.shown, v.markedTextRange == nil, v.text != text {
             v.load(text, format: format, links: links)
@@ -446,7 +456,8 @@ struct PhoneTextView: UIViewRepresentable {
         }
         if context.coordinator.focus != focus {
             context.coordinator.focus = focus
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak coordinator = context.coordinator] in
+                guard v.window != nil, v.isEditable, coordinator?.parent.editable == true else { return }
                 v.becomeFirstResponder()
                 v.selectedRange = NSRange(location: ComposerSession.cursor(in: v.text), length: 0)
             }
