@@ -360,6 +360,44 @@ extension AccountContext {
         }
     }
 
+    /// Show the original messages in Done as soon as the final edit is saved. No mailbox request
+    /// leaves the device until the reply has been submitted or safely queued.
+    public func previewDone(draftId: String, thread: String, inbox: Set<String>) throws {
+        guard !closed else { throw CancellationError() }
+        try mail.write { db in
+            guard let source = try db.mailboxId(role: "inbox"), let archive = try db.mailboxId(role: "archive") else { return }
+            let insert = try db.cachedStatement(sql: """
+                INSERT INTO pending_done (email_id, draft_id, thread_id, inbox_id, archive_id) VALUES (?, ?, ?, ?, ?)
+                """)
+            for id in inbox {
+                try insert.execute(arguments: [id, draftId, thread, source, archive])
+            }
+            try db.rebuildThreads([thread])
+        }
+        emit(.threadsChanged([thread]))
+    }
+
+    /// Switch to the durable archive, or recompute from current mail on failure. A manual Move to
+    /// Inbox during submission has already cleared the preview and wins over a late response.
+    public func finishDone(draftId: String, thread: String, intent: SendIntent?) throws -> UndoRecord? {
+        guard !closed else { throw CancellationError() }
+        let ids = try mail.read { db in
+            try String.fetchAll(db, sql: "SELECT email_id FROM pending_done WHERE draft_id = ? AND thread_id = ?",
+                                arguments: [draftId, thread])
+        }
+        guard !ids.isEmpty else { return nil }
+        let result = Result { () throws -> UndoRecord? in
+            guard let intent, intent.state == .submitted || intent.state == .queued else { return nil }
+            return try archive(threadIds: [thread], only: Set(ids), afterSending: [thread: intent])
+        }
+        try mail.write { db in
+            try db.execute(sql: "DELETE FROM pending_done WHERE draft_id = ?", arguments: [draftId])
+            try db.rebuildThreads([thread])
+        }
+        emit(.threadsChanged([thread]))
+        return try result.get()
+    }
+
     /// Done: moves every inbox message of the threads to Archive (design.md "Navigation": JMAP needs
     /// every message in at least one mailbox). `only`: the messages to move, read when the action was taken, so
     /// mail that arrived since stays.
@@ -427,8 +465,10 @@ extension AccountContext {
         let threads = try mail.write { db -> Set<String> in
             guard let inbox = try db.mailboxId(role: "inbox"), let archive = try db.mailboxId(role: "archive") else { return [] }
             if let shown, shown != archive { return [] }
-            var patches: Patches = [:]
+            var patches: Patches = [:], restored = Set<String>()
             for t in threadIds {
+                try db.execute(sql: "DELETE FROM pending_done WHERE thread_id = ?", arguments: [t])
+                if db.changesCount > 0 { restored.insert(t) }
                 let ids = try db.emailIds(inThread: t, mailbox: archive)
                 for id in ids {
                     let patch: [String: JSONValue] = ["mailboxIds/\(archive)": nil, "mailboxIds/\(inbox)": true]
@@ -437,13 +477,15 @@ extension AccountContext {
                         if let g = db.moveGuards(patch, changed: applied[id]!) { guards[id] = g }
                 }
             }
-            guard !patches.isEmpty else { return [] }
+            try db.rebuildThreads(restored)
+            guard !patches.isEmpty else { return restored }
             let queued = try db.enqueueCommand(patches, localOnly: isSample)
             command = queued.id
-            return queued.threads
+            return queued.threads.union(restored)
         }
         guard !threads.isEmpty else { return nil }
         emit(.threadsChanged(threads))
+        guard !applied.isEmpty else { return nil }
         requestSync()
         return UndoRecord(label: "Moved to Inbox", threadIds: threadIds, leavesList: true, patches: applied, guards: guards, commandId: command)
     }

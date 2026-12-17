@@ -682,7 +682,7 @@ extension Database {
             SELECT e.id, e.received_at, e.from_email, e.from_name, e.to_json, e.cc_json, e.keywords, e.list_id, e.has_list_unsubscribe,
                    e.precedence, e.auto_submitted, e.is_reply, e.importance, e.importance_reason, e.category, e.subject, e.rollup_id, e.key_code, e.key_code_confidence
             FROM email e WHERE e.thread_id = ?
-            AND EXISTS (SELECT 1 FROM email_mailbox m WHERE m.email_id = e.id AND m.mailbox_id = ?)
+            AND EXISTS (SELECT 1 FROM list_membership m WHERE m.email_id = e.id AND m.mailbox_id = ?)
             """), arguments: [threadId, inbox])
         guard !rows.isEmpty else { return ([], 0) }
         let facts = try rows.map { r in

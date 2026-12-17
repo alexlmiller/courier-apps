@@ -393,6 +393,13 @@ import Testing
         #expect(model.selection == (action == .new ? thread : nil))
         #expect(model.drafts.isEmpty && model.sendIssues.isEmpty)
         #expect(model.sendingFromComposer)
+        let done = action == .reply || action == .forward
+        #expect(model.rows.contains { $0.id == thread } == !done)
+        model.selectedMailbox = .role("archive")
+        #expect(model.rows.contains { $0.id == thread } == done)
+        model.selectedMailbox = .role("inbox")
+        #expect(model.rows.contains { $0.id == thread } == !done)
+        #expect(server.with { s in s.emails.values.contains { $0.threadId == thread && $0.mailboxIds.contains("mb-inbox") } })
         #expect(try model.context.work.draft(draft.id)?.body.hasPrefix("Final edit.") == true)
         session.close() // onDisappear
         app.edit(draft)
@@ -416,6 +423,78 @@ import Testing
         await model.context.stop()
     }
 
+    @Test @MainActor func incomingReplyDuringSendStaysInItsSplit() async throws {
+        let model = try await openedModel()
+        let ctx = model.context
+        let thread = try await openThread(model, subject: "Lease")
+        let original = try #require(model.messages.first?.id)
+        let split = try #require(try ctx.mail.read { db in
+            try db.laneSummaries().first { $0.count > 0 }?.id
+        })
+        model.selectedMailbox = .lane(split)
+        var draft = try #require(model.replyDraft())
+        draft.body = "Yes."
+        server.with { $0.holdMethod = "EmailSubmission/set" }
+        let send = Task {
+            await model.sendComposed(draft, done: true) {
+                #expect(model.rows.isEmpty, "The split must already be clear when the editor closes")
+            }
+        }
+        await server.methodGate.arrived()
+        defer { server.methodGate.open() }
+        #expect(try ctx.mail.read { try $0.laneSummaries().allSatisfy { $0.count == 0 } })
+        let late = server.deliver(subject: "Re: Lease", at: Date(timeIntervalSince1970: 1_780_000_060), thread: thread)
+        await ctx.requestSync()
+        await ctx.waitForSync()
+        model.selectedMailbox = .lane(split)
+        #expect(model.rows.map(\.id) == [thread])
+        #expect(try ctx.mail.read { try $0.threads(in: "mb-archive").map(\.id) } == [thread])
+        #expect(server.with { $0.emails[original]?.mailboxIds } == ["mb-inbox"])
+        server.methodGate.open()
+        #expect(await send.value)
+        await model.settle()
+        await ctx.waitForSync()
+        #expect(server.with { $0.emails[original]?.mailboxIds } == ["mb-archive"])
+        #expect(server.with { $0.emails[late]?.mailboxIds } == ["mb-inbox"])
+        await ctx.stop()
+    }
+
+    @Test @MainActor func movingBackToInboxWhileSendingWins() async throws {
+        let model = try await openedModel()
+        let thread = try await openThread(model, subject: "Lease")
+        let draft = try #require(model.replyDraft())
+        server.with { $0.holdMethod = "EmailSubmission/set" }
+        let send = Task { await model.sendComposed(draft, done: true, onSaved: {}) }
+        await server.methodGate.arrived()
+        defer { server.methodGate.open() }
+        model.selectedMailbox = .role("archive")
+        #expect(model.rows.map(\.id) == [thread])
+        try await model.context.moveToInbox(threadIds: [thread])
+        server.methodGate.open()
+        #expect(await send.value)
+        await model.settle()
+        await model.context.waitForSync()
+        model.selectedMailbox = .role("inbox")
+        #expect(model.rows.map(\.id) == [thread])
+        #expect(server.with { $0.submissions.count } == 1)
+        await model.context.stop()
+    }
+
+    @Test func reopeningAfterAnInterruptedSendDropsOnlyThePreview() async throws {
+        let id = server.deliver(subject: "Lease", at: Date(), thread: "lease")
+        let ctx = try AccountContext(id: "test", directory: dir, client: JMAPClient(sessionURL: server.sessionURL, token: "t", transport: server))
+        await ctx.requestSync()
+        await ctx.waitForSync()
+        try await ctx.previewDone(draftId: "reply", thread: "lease", inbox: [id])
+        #expect(try ctx.mail.read { try $0.threads(in: "mb-inbox").isEmpty })
+        try await ctx.close()
+        let reopened = try AccountContext(id: "test", directory: dir, client: JMAPClient(sessionURL: server.sessionURL, token: "t", transport: server))
+        #expect(try reopened.mail.read { try $0.threads(in: "mb-inbox").map(\.id) } == ["lease"])
+        #expect(try reopened.mail.read { try $0.threads(in: "mb-archive").isEmpty })
+        #expect(try reopened.mail.read { try $0.pendingPatches().isEmpty })
+        try await reopened.close()
+    }
+
     @Test(arguments: [SendState.failed, .unknown, .queued]) @MainActor
     func sendProblemsStayActionable(_ state: SendState) async throws {
         let app = try await openedApp()
@@ -437,12 +516,14 @@ import Testing
         #expect(model.sendIssues.map(\.state) == [state])
         #expect(try model.context.work.draft(draft.id)?.body == session.draft.body)
         #expect(model.undoSend == nil)
+        #expect(model.rows.contains { $0.id == thread } == (state != .queued))
         if state == .queued {
             let queued = try #require(model.sendIssues.first)
             app.edit(waiting: queued, in: model)
             for _ in 0..<400 where app.composer == nil { try await Task.sleep(for: .milliseconds(5)) }
             #expect(app.composer?.draft.body == session.draft.body)
             #expect(server.with { $0.submissions.isEmpty })
+            #expect(try model.context.inboxEmailIds(threadIds: [thread]).isEmpty == false)
         } else {
             #expect(try model.context.mail.read { try $0.threads(in: "mb-inbox").contains { $0.id == thread } })
             #expect(model.drafts.contains { $0.id == draft.id } == (state == .failed))

@@ -2157,17 +2157,33 @@ public final class AccountModel: Identifiable {
     }
 
     /// How the send ended, nil when it never started (no recipients, say: `lastError` says why).
-    private func submit(_ d: Draft, label: String?, onSaved: (() -> Void)? = nil) async -> SendIntent? {
+    private func submit(_ d: Draft, label: String?, onSaved: (() -> Void)? = nil,
+                        markingDone: (thread: String, inbox: Set<String>)? = nil) async -> SendIntent? {
         await lastOperation?.value
         guard !isSending(d.id) else { lastError = Self.describe(SendError.alreadySending); return nil }
         if label == nil { submitting.insert(d.id) }
         var handedOff = false
+        var previewed: String?
+        var outcome: SendIntent?
         defer {
+            if let thread = previewed {
+                // Finish in order with any manual move. A late response must never navigate again.
+                perform { [outcome] in
+                    defer { self.patch([thread]) }
+                    self.done(try await self.context.finishDone(draftId: d.id, thread: thread, intent: outcome))
+                }
+            }
             submitting.remove(d.id)
             reloadWork()
         }
         do {
             guard try await context.saveDraftLocally(d) else { throw SendError.noDraft }
+            if let (thread, inbox) = markingDone {
+                try await context.previewDone(draftId: d.id, thread: thread, inbox: inbox)
+                previewed = thread
+                // The store event may still be queued when the composer closes.
+                patch([thread])
+            }
             if label == nil {
                 latestSend = d.id
                 undoSend = nil
@@ -2179,6 +2195,7 @@ public final class AccountModel: Identifiable {
             }
             let delay = (label == nil && undoSendSeconds > 0) ? undoSendSeconds : nil
             let intent = try await context.send(draftId: d.id, holdFor: delay)
+            outcome = intent
             switch intent.state {
             case .queued:
                 // Nothing has gone out: it waits here and goes once the server is in reach.
@@ -2213,27 +2230,20 @@ public final class AccountModel: Identifiable {
         }
     }
 
-    /// Sends, then marks the source thread done. A new message only sends. A send that may or may
-    /// not have gone leaves the thread where it is.
+    /// Show the source in Done as soon as the reply is saved. A new message only sends.
     public func sendAndDone(_ d: Draft) async -> Bool {
         await sendComposed(d, done: true, onSaved: nil)
     }
 
     func sendComposed(_ d: Draft, done: Bool, onSaved: (() -> Void)?) async -> Bool {
-        let thread = done && access.canDismiss ? sourceThread(d) : nil
-        // The inbox messages read before the send: a reply that arrives while it goes out stays in the inbox, unseen.
-        let inbox = thread.flatMap { try? context.inboxEmailIds(threadIds: [$0]) } ?? []
-        guard let intent = await submit(d, label: nil, onSaved: onSaved), intent.state != .failed else { return false }
-        if let thread, !inbox.isEmpty, intent.state == .submitted || intent.state == .queued {
-            let context = context
-            // A dismissed editor already returned to the list. Don't navigate again on a late response.
-            if onSaved == nil, thread == selection {
-                leave { try await context.archive(threadIds: [$0], only: inbox, afterSending: [thread: intent]) }
-            } else {
-                perform { self.done(try await context.archive(threadIds: [thread], only: inbox, afterSending: [thread: intent])) }
-            }
+        // Capture before the first await. New mail in this conversation stays in the inbox.
+        var target: (thread: String, inbox: Set<String>)?
+        if done, access.canDismiss, let thread = sourceThread(d),
+           let inbox = try? context.inboxEmailIds(threadIds: [thread]), !inbox.isEmpty {
+            target = (thread, inbox)
         }
-        return true
+        guard let intent = await submit(d, label: nil, onSaved: onSaved, markingDone: target) else { return false }
+        return intent.state != .failed
     }
 
     /// Send Again. A new submission goes out, so it runs outside the queue of local operations.
