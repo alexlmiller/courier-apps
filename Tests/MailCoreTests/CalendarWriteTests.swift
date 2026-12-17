@@ -2,6 +2,7 @@ import Foundation
 import GRDB
 import Testing
 @testable import MailCore
+@testable import MailUI
 
 /// design.md "Calendar writes": the queue, its preconditions, and edits to a series.
 @Suite struct CalendarWriteTests {
@@ -520,6 +521,23 @@ import Testing
         let ics = try #require(try ctx.mail.read { try String.fetchOne($0, sql: "SELECT ics FROM event WHERE href = ?", arguments: [href]) })
         #expect(ics.contains("DTSTART;VALUE=DATE:20261208\r\nDTEND;VALUE=DATE:20261210\r\n"))
         #expect(!ics.contains("VTIMEZONE"))
+    }
+
+    @Test func quickAddRangeSurvivesTheEditorAndCalendarWrite() async throws {
+        let ctx = try await context()
+        let parser = QuickAdd(now: now)
+        var draft = QuickAddState(text: "Trip? from feb 11 to feb 14 2027")
+        draft.read(parser)
+        let fields = try #require(draft.event)
+        #expect(fields.summary == "Trip?" && fields.allDay)
+        var editor = EditorState(item: nil, fields: fields, calendar: "/home/")
+        #expect(editor.when.contains("2027"))
+        editor.whenEdited = true
+        editor.readWhenForSave(parser)
+        #expect(editor.canSave && editor.saved == fields)
+        let href = try await ctx.createEvent(editor.saved)
+        let ics = try #require(try ctx.mail.read { try String.fetchOne($0, sql: "SELECT ics FROM event WHERE href = ?", arguments: [href]) })
+        #expect(ics.contains("DTSTART;VALUE=DATE:20270211\r\nDTEND;VALUE=DATE:20270215\r\n"))
     }
 
     // MARK: Undo and details

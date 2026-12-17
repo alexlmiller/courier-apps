@@ -266,11 +266,7 @@ struct QuickAddPanel: View {
 
     @ViewBuilder private func when(_ r: QuickAdd.Result) -> some View {
         if let p = r.problem {
-            switch p {
-            case .past: Text("That time has passed").foregroundStyle(Theme.danger)
-            case .badLength: Text("Between 5 minutes and 12 hours").foregroundStyle(Theme.danger)
-            case .unreadable: Text("No such date").foregroundStyle(Theme.danger)
-            }
+            Text(CalendarText.problem(p)).foregroundStyle(Theme.danger)
         } else if let s = r.start, let e = r.end {
             HStack(spacing: 6) {
                 Text(Self.whenLine(s, e, allDay: r.isAllDay, zone: r.timeZone))

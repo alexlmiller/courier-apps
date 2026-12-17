@@ -120,6 +120,56 @@ private func at(_ cal: Calendar, _ y: Int, _ m: Int, _ d: Int, _ h: Int = 0, _ m
         #expect(read("Holiday today").isAllDay && read("Holiday today").problem == nil, "today all day has not passed")
     }
 
+    @Test func trailingYearAppliesToTheWholeDateRange() throws {
+        let r = read("SF? from feb 11 to feb 14 2027")
+        #expect(r.title == "SF?")
+        #expect(r.isAllDay && r.timeZone == nil && r.problem == nil)
+        #expect(r.start == at(cal, 2027, 2, 11))
+        #expect(r.end == at(cal, 2027, 2, 15))
+        #expect(words(r, .day) == ["from feb 11 to feb 14 2027"])
+        let token = try #require(r.tokens.first)
+        #expect(parser().restoring(token, in: r).title == r.text)
+    }
+
+    @Test func allDayRangeForms() {
+        for dates in ["February 11th through 14th, 2027", "Feb 11–14 2027", "11 Feb 2027 to 14 Feb",
+                      "2/11 to 2/14/2027", "2/11 to 2/14 2027", "Feb 11 2027 4d"] {
+            let r = read("Offsite " + dates + " /work alert 1d")
+            #expect(r.title == "Offsite" && r.calendar == "work" && r.alert == 86400, "\(dates)")
+            #expect(r.isAllDay && r.problem == nil && r.start == at(cal, 2027, 2, 11) && r.end == at(cal, 2027, 2, 15), "\(dates)")
+        }
+        let meeting = read("Review Feb 11 2027 from 3 to 4")
+        #expect(meeting.start == at(cal, 2027, 2, 11, 15) && meeting.end == at(cal, 2027, 2, 11, 16))
+        #expect(meeting.title == "Review" && !meeting.isAllDay)
+        let morning = read("Review Dec 8 – 9 am")
+        #expect(morning.title == "Review" && morning.start == at(cal, 2026, 12, 8, 9) && !morning.isAllDay)
+    }
+
+    @Test func rangeUsesCalendarDays() {
+        for dates in ["Dec 30 to Jan 2 2027", "Dec 30 2026 through Jan 2", "Dec 30 to Jan 2"] {
+            let r = read("Break " + dates)
+            #expect(r.start == at(cal, 2026, 12, 30) && r.end == at(cal, 2027, 1, 3))
+        }
+        let dst = read("Trip March 13–15 2027")
+        #expect(dst.start == at(cal, 2027, 3, 13) && dst.end == at(cal, 2027, 3, 16))
+        let leap = read("Trip Feb 29 to Mar 1 2028")
+        #expect(leap.start == at(cal, 2028, 2, 29) && leap.end == at(cal, 2028, 3, 2))
+        let one = read("Trip Feb 11 to Feb 11 2027")
+        #expect(one.start == at(cal, 2027, 2, 11) && one.end == at(cal, 2027, 2, 12))
+    }
+
+    @Test func invalidRangeDoesNotCreateAPartialEvent() {
+        #expect(read("Trip Feb 11 to Feb 14 2026").problem == .past(nextYear: nil))
+        for dates in ["Feb 11 to Feb 29 2027", "Dec 14–32", "from Dec 14 to Dec 32"] {
+            let r = read("Trip " + dates)
+            #expect(r.problem == .unreadable && EventFields(r) == nil, "\(dates)")
+        }
+        for dates in ["Feb 14 to Feb 11 2027", "Dec 31 2027 to Jan 2 2027", "Feb 11–14 2027 3pm", "Feb 11–14 2027 2d"] {
+            let r = read("Trip " + dates)
+            #expect(r.problem == .badDateRange && EventFields(r) == nil, "\(dates)")
+        }
+    }
+
     // MARK: Grammar rows
 
     @Test func days() {

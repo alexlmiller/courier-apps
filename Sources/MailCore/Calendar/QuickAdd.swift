@@ -57,6 +57,8 @@ public struct QuickAdd {
         case past(nextYear: Date?)
         /// End before start, or a timed event outside 5 minutes to 12 hours.
         case badLength
+        /// An all-day range with reversed dates or a conflicting time or length.
+        case badDateRange
         /// A date that does not exist ("feb 30").
         case unreadable
     }
@@ -139,7 +141,7 @@ public struct QuickAdd {
     }
 
     private enum Effect {
-        case day(TimeText.Day)
+        case day(TimeText.Day, through: TimeText.Day? = nil)
         case daysAhead([TimeText.Span])
         case startsIn(TimeInterval)
         case clock(TimeText.Clock, TimeText.Clock?)
@@ -204,7 +206,7 @@ public struct QuickAdd {
             return r
         }
         let firstFree = w.firstIndex { !$0.kept && $0.range.lowerBound >= (prefix?.upperBound ?? text.startIndex) }
-        var day: TimeText.Day?, daysAhead: [TimeText.Span]?, startsIn: TimeInterval?
+        var day: TimeText.Day?, lastDay: TimeText.Day?, daysAhead: [TimeText.Span]?, startsIn: TimeInterval?
         var start: TimeText.Clock?, end: TimeText.Clock?, spans: [TimeText.Span] = [], zone: TimeZone?
         var place: String?, guests: [Guest] = [], rep: Repeat?, until: TimeText.Day?, count: Int?
         var video: String?, calendarName: String?, alert: TimeInterval?
@@ -230,27 +232,69 @@ public struct QuickAdd {
             return TimeText.name(name, in: TimeText.weekdays).map { Self.weekdayCodes[$0] }
         }
 
-        // A day: "today", "next tue", "fri", "dec 14", "14 dec 2027", "12/12"; with "on"/"this" before it.
+        // Keep invalid numeric days in the match so resolve rejects the whole date instead of losing it.
+        func dateNumber(_ t: String) -> Int? {
+            if t.count <= 2, t.allSatisfy(\.isNumber) { return Int(t) }
+            return TimeText.dayNumber(t)
+        }
+
+        // Both ends of a range use the single-date grammar. Only the second may omit its month.
+        func date(_ i: Int, defaultMonth: Int? = nil) -> (TimeText.Day, Int)? {
+            guard let t = key(i) else { return nil }
+            if let d = TimeText.slashDate(t) {
+                if case let .date(m, day, nil) = d, let year = TimeText.year(key(i + 1)) {
+                    return (.date(month: m, day: day, year: year), 2)
+                }
+                return (d, 1)
+            }
+            let month: Int, number: Int, n: Int
+            if let m = TimeText.name(t, in: TimeText.months), let d = key(i + 1).flatMap(dateNumber) {
+                (month, number, n) = (m + 1, d, 2)
+            } else if let d = dateNumber(t), let m = key(i + 1).flatMap({ TimeText.name($0, in: TimeText.months) }) {
+                (month, number, n) = (m + 1, d, 2)
+            } else if let defaultMonth, let d = dateNumber(t) {
+                // "Dec 8 – 9 am" is a date and a time.
+                if let half = key(i + 1), ["am", "pm", "a", "p"].contains(half) { return nil }
+                (month, number, n) = (defaultMonth, d, 1)
+            } else { return nil }
+            let year = TimeText.year(key(i + n))
+            return (.date(month: month, day: number, year: year), n + (year == nil ? 0 : 1))
+        }
+
+        // Match the whole range before committing to a year for the first day.
         func matchDay(_ i: Int) -> Match? {
-            var j = i
-            if let t = key(j), t == "on" || t == "this" { j += 1 }
+            guard let word = key(i) else { return nil }
+            let j = ["from", "on", "this"].contains(word) ? i + 1 : i
             guard let t = key(j) else { return nil }
-            let dateOK: Bool = { if case .weekday = day { return daysAhead == nil } ; return !hasDay() }()
+            // An explicit date can qualify a weekday ("Friday, Dec 11").
+            let dateOK = if case .weekday = day { daysAhead == nil } else { !hasDay() }
+            if dateOK, let m = TimeText.name(t, in: TimeText.months), let days = key(j + 1), days.contains("-") {
+                let parts = days.split(separator: "-", omittingEmptySubsequences: false)
+                if parts.count == 2, let a = dateNumber(String(parts[0])), let b = dateNumber(String(parts[1])) {
+                    let y = TimeText.year(key(j + 2))
+                    return Match(kind: .day, count: j - i + (y == nil ? 2 : 3),
+                                 effect: .day(.date(month: m + 1, day: a, year: y), through: .date(month: m + 1, day: b, year: y)))
+                }
+            }
+            if dateOK, let (first, n) = date(j), case let .date(m, d, y) = first {
+                if let sep = key(j + n), ["to", "through", "thru", "-"].contains(sep),
+                   let (last, k) = date(j + n + 1, defaultMonth: m), case let .date(m2, d2, y2) = last {
+                    // "Dec 30 to Jan 2 2027" starts in 2026. Never change a year the user typed.
+                    let rollover = m2 < m ? 1 : 0
+                    let firstYear = y ?? y2.map { $0 - rollover }
+                    let lastYear = y2 ?? ((y ?? calendar.component(.year, from: now)) + rollover)
+                    return Match(kind: .day, count: j - i + n + 1 + k,
+                                 effect: .day(.date(month: m, day: d, year: firstYear), through: .date(month: m2, day: d2, year: lastYear)))
+                }
+                if word != "from" { return Match(kind: .day, count: j - i + n, effect: .day(first)) }
+            }
+            guard word != "from", !hasDay() else { return nil }
             var found: (TimeText.Day, Int)?
             if let d = TimeText.days[t] { found = (d, 1) }
             else if t == "next", let n = key(j + 1) {
                 if n == "week" { found = (.nextWeek, 2) } else if let wd = TimeText.name(n, in: TimeText.weekdays) { found = (.weekday(wd + 1, next: true), 2) }
             } else if let wd = TimeText.name(t, in: TimeText.weekdays) { found = (.weekday(wd + 1, next: false), 1) }
-            else if let m = TimeText.name(t, in: TimeText.months), let d = key(j + 1).flatMap(TimeText.dayNumber) {
-                let y = TimeText.year(key(j + 2)); found = (.date(month: m + 1, day: d, year: y), y == nil ? 2 : 3)
-            } else if let d = TimeText.dayNumber(t), let m = key(j + 1).flatMap({ TimeText.name($0, in: TimeText.months) }) {
-                let y = TimeText.year(key(j + 2)); found = (.date(month: m + 1, day: d, year: y), y == nil ? 2 : 3)
-            } else if let d = TimeText.slashDate(t) { found = (d, 1) }
             guard let (d, n) = found else { return nil }
-            switch d {
-            case .date: guard dateOK else { return nil }
-            default: guard !hasDay() else { return nil }
-            }
             return Match(kind: .day, count: j - i + n, effect: .day(d))
         }
 
@@ -474,7 +518,10 @@ public struct QuickAdd {
             }
             let r = w[i].range.lowerBound..<w[i + m.count - 1].range.upperBound
             switch m.effect {
-            case let .day(d): day = d; tokens.append(Token(kind: .day, range: r))
+            case let .day(d, through):
+                day = d
+                lastDay = through
+                tokens.append(Token(kind: .day, range: r))
             case let .daysAhead(s): daysAhead = s; tokens.append(Token(kind: .day, range: r))
             case let .startsIn(s): startsIn = s; tokens.append(Token(kind: .time, range: r))
             case let .clock(s, e): start = s; end = e; tokens.append(Token(kind: .time, range: r))
@@ -533,6 +580,15 @@ public struct QuickAdd {
         if let drawnRange, prefix != nil, zone == nil {
             result.start = drawnRange.lowerBound
             result.end = drawnRange.upperBound
+        } else if let day, let lastDay {
+            result.isAllDay = true
+            guard let first = TimeText.resolve(day, today: today, cal),
+                  let last = TimeText.resolve(lastDay, today: today, cal),
+                  let end = cal.date(byAdding: .day, value: 1, to: last) else { result.problem = .unreadable; return result }
+            guard first <= last, start == nil, startsIn == nil, spans.isEmpty else { result.problem = .badDateRange; return result }
+            guard first >= today else { result.problem = .past(nextYear: nil); return result }
+            result.start = first
+            result.end = end
         } else if let startsIn {
             let s = now.addingTimeInterval(startsIn)
             result.start = s
