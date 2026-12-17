@@ -45,7 +45,10 @@ public enum MailDocument {
     public static let maxHTML = 2_000_000
 
     static let layout = "body{font:15px/1.45 -apple-system,system-ui;margin:0;word-wrap:break-word;overflow-wrap:anywhere;overflow-x:auto;overflow-y:hidden} " +
-        "img{max-width:100%;height:auto} table{max-width:100%} pre{white-space:pre-wrap;font:inherit;margin:0} a{color:#1f6fe5} " +
+        "img{max-width:100%;height:auto} table{max-width:100%} " +
+        // Reserve whole words when columns compete for space. Keep long links and single-column layouts wrappable.
+        ":where(td:not(:only-child),th:not(:only-child)){overflow-wrap:break-word} " +
+        "pre{white-space:pre-wrap;font:inherit;margin:0} a{color:#1f6fe5;overflow-wrap:anywhere} " +
         // Form fields a message carries are inert: nothing in mail is typed into, and keys stay the app's.
         "input,textarea,select,button,[contenteditable]{pointer-events:none!important;-webkit-user-modify:read-only!important}"
     /// After the CSP: DNS prefetching off before the message's own markup, which WebKit then can't turn on, since a

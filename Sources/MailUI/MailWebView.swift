@@ -31,6 +31,7 @@ public struct MailWebView: PlatformViewRepresentable {
     @Binding var ready: Bool
     /// How much larger the page is drawn for the iPhone's text size setting (`MailDocument.zoomed`).
     var textZoom: CGFloat = 1
+    let onWhite: Bool
 
     /// Compiled rule lists by mode. A view whose list is missing shows its message as text until it compiles.
     static var rules: [RemoteContent.Mode: WKContentRuleList] = [:]
@@ -44,13 +45,14 @@ public struct MailWebView: PlatformViewRepresentable {
     public static var onMailto: ((URL) -> Void)?
 
     public init(document: String, mode: RemoteContent.Mode, heightKey: String, height: Binding<CGFloat>, ready: Binding<Bool> = .constant(true),
-                textZoom: CGFloat = 1) {
+                textZoom: CGFloat = 1, onWhite: Bool = false) {
         self.document = document
         self.mode = mode
         self.heightKey = heightKey
         _height = height
         _ready = ready
         self.textZoom = textZoom
+        self.onWhite = onWhite
     }
 
     /// The height remembered for a message at this width: the one measured, or, measured at another width, that
@@ -125,6 +127,7 @@ public struct MailWebView: PlatformViewRepresentable {
         // The warm views only started WebKit's processes: once a real one exists they are not needed.
         Self.warm.removeAll()
         let view = SizingWebView(frame: .zero, configuration: Self.configuration(mode))
+        Self.setAppearance(of: view, onWhite: onWhite)
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
         // Link previews (Force Touch, long press) would load the link's page outside the message's policy.
@@ -148,7 +151,20 @@ public struct MailWebView: PlatformViewRepresentable {
         return view
     }
 
+    /// A sender's dark media queries follow the native view, even on a light-only HTML page.
+    /// Restore inheritance when Show Original is switched off on the same view.
+    static func setAppearance(of view: WKWebView, onWhite: Bool) {
+        #if os(iOS)
+        view.overrideUserInterfaceStyle = onWhite ? .light : .unspecified
+        #else
+        view.appearance = onWhite ? NSAppearance(named: .aqua) : nil
+        #endif
+    }
+
     private func update(_ view: WKWebView, _ context: Context) {
+        if context.coordinator.parent.onWhite != onWhite {
+            Self.setAppearance(of: view, onWhite: onWhite)
+        }
         context.coordinator.parent = self
         context.coordinator.select(highlight, in: view)
         // A new text size lays the page out again from its own scale.

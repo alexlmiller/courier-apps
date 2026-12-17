@@ -104,6 +104,49 @@ struct HTMLReaderTests {
         #expect(MailDocument.zoomed(MailDocument.text("Hi"), by: 1.3).hasPrefix(RemoteContent.cspTag(.none)))
     }
 
+    #if os(iOS)
+    @MainActor @Test func narrowReceiptInWebKit() async throws {
+        let html = """
+            <style>@media(prefers-color-scheme:dark){.card{background-color:#161616!important}}</style>
+            <table class="card" bgcolor="#ffffff" role="presentation" width="100%" cellspacing="0" cellpadding="0">
+              <tr><td style="padding:18px;color:#111">
+                <table cellpadding="0" cellspacing="0" width="100%" style="font:bold 28px/1.2 -apple-system">
+                  <tr><td width="100%" id="label">Total</td><td align="right" id="amount">$42.75</td></tr>
+                </table>
+                <table><tr><td>ID</td><td><a href="#ref">\(String(repeating: "x", count: 80))</a></td></tr></table>
+              </td></tr>
+            </table>
+            """
+        let document = MailDocument.html(html, mode: .none, original: true)
+        let view = WKWebView(frame: .zero, configuration: MailWebView.configuration(.none))
+        MailWebView.setAppearance(of: view, onWhite: true)
+        #expect(view.overrideUserInterfaceStyle == .light)
+        let check = """
+            (() => {
+                const amount = document.createRange();
+                amount.selectNodeContents(document.querySelector('#amount'));
+                const label = document.querySelector('#label').getBoundingClientRect();
+                return amount.getClientRects().length === 1 && amount.getBoundingClientRect().left >= label.right - 1
+                    && document.body.scrollWidth <= innerWidth + 1
+                    && getComputedStyle(document.querySelector('.card')).backgroundColor === 'rgb(255, 255, 255)';
+            })()
+            """
+        for (width, zoom) in [(232.0, 1.0), (302, 1.0), (302, 1.3), (520, 1.0)] {
+            view.frame = CGRect(x: 0, y: 0, width: width, height: 600)
+            view.loadHTMLString(MailDocument.zoomed(document, by: zoom), baseURL: nil)
+            for _ in 0..<400 where view.isLoading { try await Task.sleep(for: .milliseconds(15)) }
+            let fits: Bool? = try await withCheckedThrowingContinuation { continuation in
+                view.evaluateJavaScript(check, in: nil, in: MailWebView.Coordinator.world) { result in
+                    continuation.resume(with: result.map { $0 as? Bool })
+                }
+            }
+            #expect(fits == true, "Receipt at \(width) pt and \(zoom)× text")
+        }
+        MailWebView.setAppearance(of: view, onWhite: false)
+        #expect(view.overrideUserInterfaceStyle == .unspecified)
+    }
+    #endif
+
     @MainActor @Test func provisionalWidthDoesNotShrinkTheMessageBeforeLayout() {
         for width: CGFloat in [330, 354] {
             let provisional = MailWebView.fit(contentWidth: 980, contentHeight: 0, viewWidth: width, pageWidth: width, zoom: 1)

@@ -683,6 +683,10 @@ struct MessageView<Files: View>: View {
             view.padding(12)
                 .background(Theme.mailCard, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
                 .overlay(RoundedRectangle(cornerRadius: Metrics.cardRadius).strokeBorder(Theme.raisedEdge))
+                #if os(iOS)
+                // Put the card border in the gutter and align the HTML with the message header.
+                .padding(.horizontal, -12)
+                #endif
         } else {
             view
         }
@@ -921,7 +925,8 @@ struct BodyView: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            MailWebView(document: document, mode: mode, heightKey: key, height: $height, ready: $ready, textZoom: textSize / BodyFont.size)
+            MailWebView(document: document, mode: mode, heightKey: key, height: $height, ready: $ready,
+                        textZoom: textSize / BodyFont.size, onWhite: onWhite)
                 .frame(height: max(height, 1))
                 .opacity(ready ? 1 : 0)
             if !ready {
