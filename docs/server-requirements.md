@@ -56,6 +56,8 @@ Check the selected account’s `apns` capability before registering `PushDevice`
 | `direct` | `direct: true`. Configure your signing team’s APNs credentials and allow the app topic in `server.apnsBundleIds`. |
 | `relay` | `relay: true`. Configure the publisher relay on the server. Only the official production app topic can use it. |
 
+When `calendar.feedCreationId` is available, new subscriptions carry a stable `creationId`. Older servers use `ifInState` alone. If a reply is lost and the collection changed, check the subscription list before adding again.
+
 A sealed notification carries `recipient`, `ephemeral` and `sealed`. The device decrypts the envelope before looking up the message or event. Keep the generic alert when the device cannot resolve the recipient. Calendar sync uses CalDAV discovery and the account’s device credential. Check `calendar.eventAlerts` before setting `PushDevice.eventAlerts` and `calendar.feeds` before managing subscribed calendars.
 
 See Courier Server’s `docs/extensions/apns.md`, `src/push/envelope.ts` and `docs/extensions/calendar.md`. Additional account capabilities include `snooze`, `tracking` and `unsubscribe`. Their wire contracts are in the matching files under `docs/extensions/`.
