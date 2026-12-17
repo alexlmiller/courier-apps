@@ -351,13 +351,163 @@ import Testing
         await model.context.stop()
     }
 
-    @MainActor private func openedModel() async throws -> AccountModel {
+    @MainActor private func openedApp() async throws -> AppState {
         let ctx = try AccountContext(id: "test", directory: dir, client: JMAPClient(sessionURL: server.sessionURL, token: "t", transport: server))
         await ctx.requestSync()
         await ctx.waitForSync()
-        let model = AccountModel(record: record, context: ctx)
-        model.start()
-        return model
+        return AppState(preset: (record, ctx))
+    }
+
+    @MainActor private func openedModel() async throws -> AccountModel {
+        try #require(await openedApp().current)
+    }
+
+    enum Composition: CaseIterable { case new, reply, forward, plainReply, plainForward }
+
+    /// Hold the server before it can accept anything. Both the Mac card and iPhone sheet should already
+    /// be gone, and the subject should never reappear as a second progress banner.
+    @Test(arguments: Composition.allCases, [false, true]) @MainActor
+    func sendClearsTheEditorBeforeTheServerAnswers(_ action: Composition, chips: Bool) async throws {
+        server.with { $0.outbound = true; $0.maxDelayedSend = 30 }
+        let app = try await openedApp()
+        let model = try #require(app.current)
+        let thread = try await openThread(model, subject: "Lease")
+        switch action {
+        case .new: app.compose(reply: false)
+        case .reply, .plainReply: app.compose(reply: true)
+        case .forward, .plainForward: app.forward()
+        }
+        let draft = try #require(app.composer?.draft)
+        let session = ComposerSession(model: model, draft: draft, chips: chips, foldQuote: chips)
+        app.composerSession = session
+        if !draft.hasRecipients { session.toText = "dana@example.test" }
+        session.text = "Final edit." + session.text
+        session.changed()
+        server.with { $0.holdMethod = "EmailSubmission/set" }
+        #expect(session.primarySendLabel == (action == .new ? "Send" : "Send and Done"))
+        let plain = action == .plainReply || action == .plainForward
+        if plain { app.send(session, done: false) } else { app.send(session) }
+        app.send(session)
+        await server.methodGate.arrived()
+        #expect(app.composer == nil && app.composerSession == nil)
+        #expect(model.selection == (action == .new ? thread : nil))
+        #expect(model.drafts.isEmpty && model.sendIssues.isEmpty)
+        #expect(model.sendingFromComposer)
+        #expect(try model.context.work.draft(draft.id)?.body.hasPrefix("Final edit.") == true)
+        session.close() // onDisappear
+        app.edit(draft)
+        #expect(app.composer == nil)
+        server.methodGate.open()
+        for _ in 0..<400 where session.sending { try await Task.sleep(for: .milliseconds(5)) }
+        await model.settle()
+        #expect(session.finished && !session.sending)
+        #expect(model.sendIssues.isEmpty)
+        #expect(server.with { $0.submissions.count } == 1)
+        let inInbox = try model.context.mail.read { try $0.threads(in: "mb-inbox").contains { $0.id == thread } }
+        #expect(inInbox == (action == .new || plain))
+        let pending = try #require(model.undoSend)
+        #expect(pending.draft.body == session.draft.body)
+        #expect(server.with { $0.submissionCreates.last?["envelope"]?["mailFrom"]?["parameters"]?["HOLDFOR"]?.string } == "10")
+        app.undoSend(pending, in: model)
+        for _ in 0..<400 where app.composer == nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(app.composer?.draft.body == session.draft.body)
+        #expect(server.with { $0.canceled.contains(pending.submissionId) })
+        #expect(try model.context.mail.read { try $0.threads(in: "mb-inbox").contains { $0.id == thread } })
+        await model.context.stop()
+    }
+
+    @Test(arguments: [SendState.failed, .unknown, .queued]) @MainActor
+    func sendProblemsStayActionable(_ state: SendState) async throws {
+        let app = try await openedApp()
+        let model = try #require(app.current)
+        let thread = try await openThread(model, subject: "Lease")
+        app.compose(reply: true)
+        let draft = try #require(app.composer?.draft)
+        let session = ComposerSession(model: model, draft: draft, chips: true, foldQuote: true)
+        session.text = "An important edit."
+        server.with {
+            if state == .failed { $0.methodErrors["EmailSubmission/set"] = "invalidArguments" }
+            if state == .unknown { $0.dropAfter = ["EmailSubmission/set"] }
+            if state == .queued { $0.offline = true }
+        }
+        app.send(session)
+        for _ in 0..<400 where model.sendIssues.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        await model.settle()
+        #expect(app.composer == nil && session.finished)
+        #expect(model.sendIssues.map(\.state) == [state])
+        #expect(try model.context.work.draft(draft.id)?.body == session.draft.body)
+        #expect(model.undoSend == nil)
+        if state == .queued {
+            let queued = try #require(model.sendIssues.first)
+            app.edit(waiting: queued, in: model)
+            for _ in 0..<400 where app.composer == nil { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(app.composer?.draft.body == session.draft.body)
+            #expect(server.with { $0.submissions.isEmpty })
+        } else {
+            #expect(try model.context.mail.read { try $0.threads(in: "mb-inbox").contains { $0.id == thread } })
+            #expect(model.drafts.contains { $0.id == draft.id } == (state == .failed))
+            #expect(server.with { $0.requests.filter { $0.contains("EmailSubmission/set") }.count } == 1)
+        }
+        await model.context.stop()
+    }
+
+    @Test @MainActor func undoTargetsTheLatestPressAndLeavesNewerWorkAlone() async throws {
+        server.with { $0.outbound = true; $0.maxDelayedSend = 30 }
+        let app = try await openedApp()
+        let model = try #require(app.current)
+        let to = [EmailAddress(email: "dana@example.test")]
+        let first = model.newDraft(to: to, subject: "First")
+        let second = model.newDraft(to: to, subject: "Second")
+        server.with { $0.holdMethod = "EmailSubmission/set" }
+        let slow = Task { await model.send(first) }
+        await server.methodGate.arrived()
+        #expect(await model.send(second))
+        server.methodGate.open()
+        #expect(await slow.value)
+        let latest = try #require(model.undoSend)
+        #expect(latest.draft.id == second.id)
+        app.undoSend(latest, in: model)
+        app.undoSend(latest, in: model) // a second tap on the outgoing toast
+        app.compose(reply: false)
+        let next = try #require(app.composer?.id)
+        for _ in 0..<400 where model.drafts.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(app.composer?.id == next)
+        #expect(model.drafts.map(\.id) == [second.id])
+        #expect(model.undoSend == nil)
+        #expect(server.with { $0.canceled.count == 1 && $0.canceled.contains(latest.submissionId) })
+        await model.context.stop()
+    }
+
+    @Test @MainActor func aRejectedLocalSaveNeverClosesTheComposer() async throws {
+        let app = try await openedApp()
+        let model = try #require(app.current)
+        let draft = model.newDraft(to: [EmailAddress(email: "dana@example.test")])
+        app.edit(draft)
+        let session = ComposerSession(model: model, draft: draft, chips: true, foldQuote: true)
+        try await model.context.saveDraftLocally(draft)
+        try await model.context.discardDraftLocally(draft.id)
+        session.text = "Last edit"
+        app.send(session, done: false)
+        for _ in 0..<200 where model.lastError == nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(model.lastError != nil)
+        #expect(session.text == "Last edit" && !session.finished)
+        #expect(app.composer?.id == draft.id)
+        #expect(server.with { $0.submissions.isEmpty })
+        await model.context.stop()
+    }
+
+    @Test @MainActor func missingRecipientKeepsEditing() async throws {
+        let app = try await openedApp()
+        let model = try #require(app.current)
+        app.compose(reply: false)
+        let draft = try #require(app.composer?.draft)
+        let session = ComposerSession(model: model, draft: draft, chips: false, foldQuote: false)
+        app.send(session, done: false)
+        for _ in 0..<100 where model.lastError == nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(model.lastError == "Add a recipient.")
+        #expect(app.composer?.id == draft.id && !session.finished)
+        #expect(server.with { $0.submissions.isEmpty })
+        await model.context.stop()
     }
 
     /// Delivers a message if none has that subject, selects its thread and waits until the thread has loaded.

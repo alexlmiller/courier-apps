@@ -56,12 +56,16 @@ struct CourierApp: App {
                 Button("Reply All  ↩") { MacWindow.forMenu?.reply(all: true) }
                 Button("Forward") { MacWindow.forMenu?.forward() }.keyboardShortcut("f", modifiers: [.command, .shift])
                 Divider()
-                Button("Send") { if MacWindow.active?.window?.isKeyWindow == true, let s = app.composerSession { app.send(s, done: false) } }
+                Button(app.composerSession?.primarySendLabel ?? "Send") {
+                    if MacWindow.active?.window?.isKeyWindow == true, let s = app.composerSession { app.send(s) }
+                }
                     .keyboardShortcut(.return)
                     .disabled(app.composerSession.map { $0.sending } ?? true)
-                Button(app.composerSession?.model.sendDoneLabel ?? "Send and Done") { if MacWindow.active?.window?.isKeyWindow == true, let s = app.composerSession { app.send(s, done: true) } }
-                    .keyboardShortcut(.return, modifiers: [.command, .shift])
-                    .disabled(app.composerSession.map { $0.sending || $0.thread == nil } ?? true)
+                if let s = app.composerSession, s.thread != nil {
+                    Button("Send") { if MacWindow.active?.window?.isKeyWindow == true { app.send(s, done: false) } }
+                        .keyboardShortcut(.return, modifiers: [.command, .shift])
+                        .disabled(s.sending)
+                }
                 Button(app.current?.doneLabel ?? "Done") { MacWindow.forMenu?.act(.done) }.keyboardShortcut("e")
                 Button("Mark as Read or Unread") { MacWindow.forMenu?.act(.read) }.keyboardShortcut("u", modifiers: [.command, .shift])
                 MessageMenuItems()

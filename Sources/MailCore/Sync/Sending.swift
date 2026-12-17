@@ -29,12 +29,15 @@ extension AccountContext {
     // MARK: Drafts
 
     /// Saves a draft on this device. Called on every pause in typing; a crash or kill loses nothing.
-    /// A draft that was sent or discarded is not brought back by a late save.
+    /// False when a late save would bring back a draft that was sent or discarded.
     /// Refused once the account is closing (`stopWork`): a composer closing as its account is removed saves nothing.
-    public func saveDraftLocally(_ draft: Draft) throws {
+    @discardableResult
+    public func saveDraftLocally(_ draft: Draft) throws -> Bool {
         guard !isShared || mailboxAccess().canDraft else { throw SendError.permissionDenied }
         guard !closed else { throw CancellationError() }
-        if try work.saveText(draft) { emit(.draftsChanged) }
+        guard try work.saveText(draft) else { return false }
+        emit(.draftsChanged)
+        return true
     }
 
     /// Discards a draft. It is marked discarded at once, so it is never uploaded again, and leaves this

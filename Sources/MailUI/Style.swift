@@ -398,7 +398,7 @@ public struct PrimaryButtonStyle: ButtonStyle {
     }
 }
 
-/// A quiet outlined button: Send and done.
+/// A quiet outlined button for secondary actions.
 public struct OutlineButtonStyle: ButtonStyle {
     public init() {}
     public func makeBody(configuration: Configuration) -> some View {

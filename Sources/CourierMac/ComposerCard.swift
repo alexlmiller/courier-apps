@@ -6,8 +6,8 @@ import UniformTypeIdentifiers
 
 /// The Mac composer (MacThread artboard): a 500 pt card floating at the bottom right of the window, over the
 /// thread it answers. Recipients are chips, a reply's quote stays folded under the text, and the editor is an
-/// AppKit text view that grows with what is typed (design.md "Composing"). `⌘↩` sends, `⌘⇧↩` sends and marks
-/// the thread done, `Esc` closes and keeps the draft.
+/// AppKit text view that grows with what is typed. Command-Return finishes the source conversation
+/// where possible. Shift-Command-Return keeps it in the inbox.
 struct ComposerCard: View {
     @Environment(AppState.self) private var app
     @State private var session: ComposerSession
@@ -292,22 +292,26 @@ struct ComposerCard: View {
         })
     }
 
-    /// The black Send with its key, Send and done, then attach and discard as icons.
+    /// The primary send action, plain Send when available separately, then attach and discard.
     private var footer: some View {
         HStack(spacing: 8) {
             if !session.model.access.canSend {
                 Text("Draft only").foregroundStyle(Theme.secondary)
             } else {
-            Button { send(done: false) } label: {
-                HStack(spacing: 8) { Text(session.sending ? "Sending…" : "Send"); ButtonKey("⌘↩", dark: true) }
-            }
-            .buttonStyle(PrimaryButtonStyle())
-            .help("Send  ⌘↩")
-            if session.thread != nil {
-                Button(session.model.sendDoneLabel) { send(done: true) }
-                    .buttonStyle(OutlineButtonStyle())
-                    .help("Send, then mark the conversation done  ⌘⇧↩").accessibilityLabel(spokenLabel("Send, then mark the conversation done  ⌘⇧↩"))
-            }
+                Button { app.send(session) } label: {
+                    HStack(spacing: 8) {
+                        Text(session.sending ? "Sending…" : session.primarySendLabel)
+                        ButtonKey("⌘↩", dark: true)
+                    }
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .help(session.primarySendLabel + "  ⌘↩")
+                if session.thread != nil {
+                    Button("Send") { app.send(session, done: false) }
+                        .buttonStyle(OutlineButtonStyle())
+                        .help("Send and keep in inbox  ⌘⇧↩")
+                        .accessibilityLabel(spokenLabel("Send and keep in inbox  ⌘⇧↩"))
+                }
             }
             Spacer(minLength: 8)
             if session.model.tracksOpens {
@@ -392,8 +396,6 @@ struct ComposerCard: View {
         }
     }
 
-    /// `⌘↩` and `⌘⇧↩` are the Message menu's: they send from wherever the cursor is in the window.
-    private func send(done: Bool) { app.send(session, done: done) }
 }
 
 /// Addresses as chips, then a field for the next one. `,`, `;`, Return or leaving the field turns what was typed

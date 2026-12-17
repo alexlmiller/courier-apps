@@ -166,22 +166,29 @@ struct PhoneComposer: View {
             .buttonStyle(.plain)
             .disabled(session.model.context.isSample || session.sending || session.uploadingAttachment)
             .accessibilityLabel("Attach files")
-            // A reply's Send carries a chevron with Send and Done.
+            // Keep plain Send in reach when the primary action also finishes the conversation.
             HStack(spacing: 0) {
-                Button { app.send(session, done: false) } label: {
-                    Text(session.sending ? "Sending…" : "Send")
+                Button { app.send(session) } label: {
+                    ViewThatFits(in: .horizontal) {
+                        Text(session.sending ? "Sending…" : session.primarySendLabel).fixedSize()
+                        if session.thread != nil {
+                            HStack(spacing: 4) { Text("Send"); Image(systemName: "checkmark") }.fixedSize()
+                        }
+                        Image(systemName: "paperplane.fill")
+                    }
+                        .accessibilityLabel(session.primarySendLabel)
                         .scaledFont(17, weight: .semibold).foregroundStyle(Theme.ground)
-                        .padding(.leading, 22).padding(.trailing, session.thread != nil ? 10 : 22).frame(minHeight: 40)
-                        .frame(minHeight: 44).contentShape(Rectangle())
+                        .padding(.leading, 14).padding(.trailing, session.thread != nil ? 6 : 14)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 if session.thread != nil {
                     Rectangle().fill(Theme.ground.opacity(0.3)).frame(width: 1, height: 22)
                     Menu {
-                        Button { app.send(session, done: true) } label: { Label(session.model.sendDoneLabel, systemImage: "checkmark") }
+                        Button { app.send(session, done: false) } label: { Label("Send", systemImage: "paperplane") }
                     } label: {
                         Image(systemName: "chevron.down").scaledFont(13, weight: .bold).foregroundStyle(Theme.ground)
-                            .padding(.leading, 10).padding(.trailing, 14).frame(minHeight: 44).contentShape(Rectangle())
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
                     .menuIndicator(.hidden)
                     .accessibilityLabel("Send Options")

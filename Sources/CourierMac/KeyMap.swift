@@ -94,7 +94,8 @@ enum KeyMap {
         .init(section: "Triage", title: "Move to Split", keys: "M", match: ["m"], keywords: ["reassign", "lane", "sort"]) { w, _ in w.openSplitPicker() },
         .init(section: "Triage", title: "Undo", keys: "Z / ⌘Z", match: ["z", "cmd+z"]) { w, _ in
             // What the toast shows is what Z takes back, in the toast's order (`UndoToast`).
-            if w.model.undoSend != nil { w.model.undoPendingSend { draft in w.app.edit(draft, in: w.model) } }
+            if let pending = w.model.undoSend { w.app.undoSend(pending, in: w.model) }
+            else if w.model.sendingFromComposer { return }
             else if w.model.calendarToast != nil { Task { await w.model.undoCalendar() } }
             else if w.model.discardedDraft != nil { if let d = w.model.restoreDiscardedDraft() { w.app.edit(d, in: w.model) } }
             else { w.model.undo() }
