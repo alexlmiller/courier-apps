@@ -24,7 +24,15 @@ public final class MailStore: Sendable {
         }
         pool = try DatabasePool(path: path, configuration: config)
         try Self.migrator.migrate(pool)
-        try pool.write { try $0.upgradeDefaultLanes() }
+        try pool.write { db in
+            try db.upgradeDefaultLanes()
+            // A terminated send has no running composer to finish its preview.
+            let interrupted = try String.fetchAll(db, sql: "SELECT DISTINCT thread_id FROM pending_done")
+            if !interrupted.isEmpty {
+                try db.execute(sql: "DELETE FROM pending_done")
+                try db.rebuildThreads(interrupted)
+            }
+        }
         var checkpointConfig = Configuration()
         checkpointConfig.label = "checkpoint"
         checkpointer = try DatabaseQueue(path: path, configuration: checkpointConfig)
@@ -306,6 +314,20 @@ public final class MailStore: Sendable {
             try db.execute(sql: """
                 CREATE TABLE collaboration (thread_id TEXT PRIMARY KEY NOT NULL, json BLOB,
                     dirty INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID
+                """)
+        }
+        m.registerMigration("send.done.preview") { db in
+            // Only list queries see a provisional archive. Sync and Undo still use the real memberships.
+            try db.execute(sql: """
+                CREATE TABLE pending_done (
+                    email_id TEXT NOT NULL, draft_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+                    inbox_id TEXT NOT NULL, archive_id TEXT NOT NULL,
+                    PRIMARY KEY (email_id, draft_id)) WITHOUT ROWID;
+                CREATE VIEW list_membership AS
+                    SELECT m.email_id, COALESCE((
+                        SELECT p.archive_id FROM pending_done p
+                        WHERE p.email_id = m.email_id AND p.inbox_id = m.mailbox_id LIMIT 1
+                    ), m.mailbox_id) AS mailbox_id FROM email_mailbox m;
                 """)
         }
         return m
@@ -701,7 +723,7 @@ extension Database {
             try cachedStatement(sql: """
                     INSERT INTO thread_mailbox (mailbox_id, thread_id, latest_at)
                     SELECT m.mailbox_id, e.thread_id, MAX(e.received_at)
-                    FROM email e JOIN email_mailbox m ON m.email_id = e.id
+                    FROM email e JOIN list_membership m ON m.email_id = e.id
                     WHERE e.thread_id = ? GROUP BY m.mailbox_id
                     """).execute(
                 arguments: [id])

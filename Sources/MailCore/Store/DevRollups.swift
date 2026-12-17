@@ -88,7 +88,7 @@ extension Database {
                    e.seen, e.key_code, e.key_code_confidence
             FROM recent tm
             JOIN email e ON e.thread_id = tm.thread_id
-            JOIN email_mailbox em ON em.email_id = e.id AND em.mailbox_id = ?
+            JOIN list_membership em ON em.email_id = e.id AND em.mailbox_id = ?
             ORDER BY tm.latest_at DESC, tm.thread_id DESC, e.received_at DESC, e.id DESC
             """, arguments: [Lane.listId(laneId), inbox])
 
