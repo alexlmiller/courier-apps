@@ -231,22 +231,52 @@ import Testing
         #expect(try ctx.mail.read { try $0.pendingOutboxCount() } == 0)
     }
 
-    /// Undo while the snooze is on its way to the server: the snooze is ended there, not left behind.
-    @Test func undoWhileTheSnoozeIsBeingSentEndsItOnTheServer() async throws {
-        server.with { $0.snooze = true }
-        let id = server.deliver(subject: "Later", at: t0)
+    @Test(arguments: [false, true])
+    func bulkSnoozeAndUndoRespectTheSetLimit(existing: Bool) async throws {
+        server.with { $0.snooze = true; $0.maxObjectsInSet = 2 }
+        let ids = (0..<5).map { server.deliver(subject: "Later \($0)", at: t0) }
+        let threads = try ids.map { id in try #require(server.with { $0.emails[id]?.threadId }) }
         let ctx = try context()
         await sync(ctx)
-        let thread = try #require(server.with { $0.emails[id]?.threadId })
+        if existing {
+            server.with { state in
+                for t in threads { state.snoozes[t] = (t, JMAPDate.format(t0), true, false, false) }
+            }
+        }
+        let until = t0.addingTimeInterval(86_400 * 400)
+        let record = try #require(try await ctx.snooze(threadIds: threads, until: until))
+        await ctx.waitForSync()
+        let made = server.with { Array($0.snoozes.values) }
+        #expect(Set(made.map(\.threadId)) == Set(threads))
+        #expect(made.allSatisfy { $0.until == JMAPDate.format(until) })
+        // The fake server accepts oversized Snooze/set calls, so check the wire batches too.
+        let sets = { server.with { $0.requests.joined().filter { $0 == "Snooze/set" }.count } }
+        let writes = existing ? 6 : 3
+        #expect(sets() == writes)
+        try await ctx.undo(record)
+        await ctx.waitForSync()
+        #expect(sets() == writes + 3)
+        #expect(server.with { $0.snoozes.isEmpty })
+        #expect(ctx.snoozable(threadIds: threads) == threads)
+        #expect(try ctx.mail.read { try $0.pendingOutboxCount() } == 0)
+    }
+
+    /// Undo while the first batch is on its way must also end every later batch.
+    @Test func undoWhileTheSnoozeIsBeingSentEndsItOnTheServer() async throws {
+        server.with { $0.snooze = true; $0.maxObjectsInSet = 1 }
+        let ids = (0..<2).map { server.deliver(subject: "Later \($0)", at: t0) }
+        let ctx = try context()
+        await sync(ctx)
+        let threads = try ids.map { id in try #require(server.with { $0.emails[id]?.threadId }) }
         server.with { $0.holdMethod = "Snooze/set" }
-        let record = try #require(try await ctx.snooze(threadIds: [thread], until: t0.addingTimeInterval(86_400 * 400)))
+        let record = try #require(try await ctx.snooze(threadIds: threads, until: t0.addingTimeInterval(86_400 * 400)))
         await server.methodGate.arrived()
         try await ctx.undo(record)
         server.methodGate.open()
         await ctx.waitForSync()
         await ctx.waitForSync()
         #expect(server.with { $0.snoozes.isEmpty })
-        #expect(try ctx.mail.read { db in try db.emailIds(inThread: thread, mailbox: "mb-inbox") } == [id])
+        #expect(ctx.snoozable(threadIds: threads) == threads)
     }
 
     /// Snooze is for Inbox mail: a thread with nothing in the Inbox isn't snoozed.

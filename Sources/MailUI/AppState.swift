@@ -13,6 +13,7 @@ public final class AppState {
     @ObservationIgnored var stackPreferences = SharedStackPreferences()
     @ObservationIgnored var pendingStack: String?
     public var currentId: String? {
+        willSet { if newValue != currentId { current?.pendingReminder = nil } }
         didSet { if oldValue != currentId { pendingStack = nil } }
     }
     /// The Mac's row height, kept per device (design.md "Density").

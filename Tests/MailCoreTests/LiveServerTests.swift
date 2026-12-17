@@ -17,7 +17,7 @@ struct LiveServerTests {
 
     @Test func coreLoop() async throws {
         let tag = UUID().uuidString.prefix(8)
-        _ = try await LiveServer.session()
+        let session = try await LiveServer.session()
         var ctx = try context()
         await ctx.requestSync()
         await ctx.waitForSync()
@@ -39,6 +39,25 @@ struct LiveServerTests {
             #expect(batch.choices.contains { $0.category == "other" })
             #expect(batch.items.allSatisfy { !$0.subject.contains(tag) })
             #expect(try await ctx.cachedReview() == batch)
+        }
+
+        if session.mailAccountHas(Capability.snooze) {
+            let ids = mine.map(\.id)
+            let targets = ctx.snoozeTargets(ids)
+            let inboxId = try #require(try ctx.mail.read { try $0.mailboxId(role: "inbox") })
+            #expect(targets.count == ids.count)
+            let reminder = try #require(try await ctx.snooze(threadIds: ids, until: Date.now.addingTimeInterval(3600), matching: targets))
+            await ctx.waitForSync()
+            for id in targets.values.joined() {
+                let mail = try #require(try await LiveServer.email(id))
+                #expect(mail["mailboxIds"]?[inboxId]?.bool != true)
+            }
+            try await ctx.undo(reminder)
+            await ctx.waitForSync()
+            for id in targets.values.joined() {
+                let mail = try #require(try await LiveServer.email(id))
+                #expect(mail["mailboxIds"]?[inboxId]?.bool == true)
+            }
         }
 
         // Read and archive.

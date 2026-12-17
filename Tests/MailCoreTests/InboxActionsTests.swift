@@ -18,6 +18,108 @@ import Testing
         #expect(RowAction(rawValue: SwipeSettings.defaultTrailing) == .trash)
     }
 
+    @Test @MainActor func remindMeRequiresInboxMailAndServerSupport() async throws {
+        server.deliver(subject: "Tomorrow", at: t0)
+        let model = try await openedModel()
+        let id = try await inboxRows(model, count: 1)[0].id
+        let swipe = SwipeSettings.actions("remind", "trash")
+        #expect(swipe == [.action(.remind), .action(.trash)])
+        #expect(RowAction.swipeChoices.contains(.remind))
+        #expect(RowAction.remind.title() == "Remind Me")
+        #expect(!model.offers(.remind, for: id))
+        let unavailable = model.swipeActions(swipe, for: id)
+        #expect(unavailable.items == [.action(.trash)] && !unavailable.fullSwipe)
+        model.run(.remind, on: [id])
+        #expect(model.pendingReminder == nil)
+        await model.context.stop()
+    }
+
+    @Test @MainActor func remindMeCapturesTheOriginalThreadsAndUndoesTheBatch() async throws {
+        server.with { $0.snooze = true }
+        for index in 0..<3 { server.deliver(subject: "Inbox \(index)", at: t0.addingTimeInterval(Double(index))) }
+        let archived = server.deliver(subject: "Already done", at: t0, mailbox: "mb-archive")
+        let done = try #require(server.with { $0.emails[archived]?.threadId })
+        let model = try await openedModel()
+        let ids = try await inboxRows(model, count: 3).map(\.id)
+        let swipe = SwipeSettings.actions("remind", "trash")
+        #expect(model.swipeActions(swipe, for: ids[0]).fullSwipe)
+        #expect(!model.swipeActions(swipe, for: done).fullSwipe)
+        #expect(!model.offers(.remind, for: done))
+        model.selection = ids[0]
+        #expect(model.offersOpen(.remind))
+        model.run(.remind, on: [ids[0]])
+        let cancelled = try #require(model.pendingReminder)
+        model.pendingReminder = nil
+        #expect(model.selection == ids[0] && model.toast == nil)
+        var finished = false
+        let targets = Array(ids.prefix(2))
+        model.requestReminder(targets + [done]) { finished = true }
+        let request = try #require(model.pendingReminder)
+        #expect(request.threadIds == targets && request.selectedCount == 3)
+        let until = Date.now.addingTimeInterval(86400)
+        model.scheduleReminder(cancelled, until: until)
+        model.scheduleReminder(request, until: .distantPast)
+        #expect(model.pendingReminder?.id == request.id && !finished)
+        #expect(model.snoozable(ids) == ids)
+        model.selection = ids[2]
+        model.scheduleReminder(request, until: until)
+        #expect(finished && model.pendingReminder == nil)
+        await model.settle()
+        let toast = try #require(model.toast)
+        #expect(toast.threadIds == targets && model.selection == ids[2])
+        await model.context.waitForSync()
+        let snoozes = server.with { Array($0.snoozes.values) }
+        #expect(Set(snoozes.map(\.threadId)) == Set(targets))
+        #expect(snoozes.allSatisfy { $0.until == JMAPDate.format(until) && $0.returnOnReply && !$0.followUp })
+        model.undo(toast)
+        await model.settle()
+        await model.context.waitForSync()
+        #expect(server.with { $0.snoozes.isEmpty })
+        #expect(model.snoozable(ids) == ids)
+        await model.context.stop()
+    }
+
+    @Test @MainActor func reminderDoesNotHideAReplyThatArrivesWhileChoosingATime() async throws {
+        server.with { $0.snooze = true }
+        server.deliver(subject: "First", at: t0)
+        let model = try await openedModel()
+        let id = try await inboxRows(model, count: 1)[0].id
+        model.requestReminder([id])
+        let request = try #require(model.pendingReminder)
+        let targets = model.context.snoozeTargets([id])
+        server.deliver(subject: "Re: First", at: t0.addingTimeInterval(60), thread: id)
+        await sync(model.context)
+        let until = Date.now.addingTimeInterval(3600)
+        model.scheduleReminder(request, until: until)
+        await model.settle()
+        #expect(model.pendingReminder == nil && model.toast == nil)
+        // The writer also rechecks if the new reply arrived while waiting behind another action.
+        let record = try await model.context.snooze(threadIds: [id], until: until, matching: targets)
+        #expect(record == nil && model.context.snoozeTargets([id])[id]?.count == 2)
+        await model.context.waitForSync()
+        #expect(server.with { $0.snoozes.isEmpty })
+        await model.context.stop()
+    }
+
+    @Test @MainActor func reminderCannotAdvanceTheReaderIfTheThreadAlreadyLeft() async throws {
+        server.with { $0.snooze = true }
+        server.deliver(subject: "First", at: t0)
+        server.deliver(subject: "Next", at: t0.addingTimeInterval(1))
+        let model = try await openedModel()
+        let rows = try await inboxRows(model, count: 2)
+        model.run(.remind, on: [rows[0].id])
+        let request = try #require(model.pendingReminder)
+        model.archive(rows[0].id)
+        await model.settle()
+        model.selection = rows[1].id
+        model.scheduleReminder(request, until: Date.now.addingTimeInterval(3600))
+        await model.settle()
+        await model.context.waitForSync()
+        #expect(model.selection == rows[1].id && model.pendingReminder == nil)
+        #expect(server.with { $0.snoozes.isEmpty })
+        await model.context.stop()
+    }
+
     @Test func readAndStarOnSeveralThreadsAreOneCommand() async throws {
         let ids = (0..<3).map { server.deliver(subject: "s\($0)", at: t0.addingTimeInterval(Double($0))) }
         let ctx = try context()

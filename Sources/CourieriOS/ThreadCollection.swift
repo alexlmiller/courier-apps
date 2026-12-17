@@ -460,12 +460,9 @@ struct ThreadCollection: UIViewRepresentable {
             // What the row shows as the swipe starts: a quick action answers that message, and stops if a newer one
             // came since.
             let expected = model.shownSourceIds([id], reading: false)
-            var seen: [RowAction] = []
-            let actions = (leading ? self.leading : self.trailing).compactMap { item -> UIContextualAction? in
-                guard case .action(let set) = item else { return moveAction(id, at: path) }
-                let action = model.swiped(set)
-                guard model.offers(action), !seen.contains(action) else { return nil }
-                seen.append(action)
+            let choices = model.swipeActions(leading ? self.leading : self.trailing, for: id)
+            let actions = choices.items.map { item -> UIContextualAction in
+                guard case .action(let action) = item else { return moveAction(id, at: path) }
                 let marks = model.marks(action, [id])
                 let a = UIContextualAction(style: .normal, title: action == .done ? model.doneLabel : action.title(marks: marks, quick: model.quickActions)) { [app, model] _, _, finish in
                     app.perform(action, on: [id], in: model, expected: expected)
@@ -477,14 +474,13 @@ struct ThreadCollection: UIViewRepresentable {
             }
             guard !actions.isEmpty else { return nil }
             let config = UISwipeActionsConfiguration(actions: actions)
-            config.performsFirstActionWithFullSwipe = true
+            config.performsFirstActionWithFullSwipe = choices.fullSwipe
             return config
         }
 
         /// Move to Split on a swipe: a sheet of the splits the thread can move to (where the server learns triage) and
         /// Spam. None when there is nothing to move it to.
-        private func moveAction(_ id: String, at path: IndexPath) -> UIContextualAction? {
-            guard model.laneMoves(for: id) != nil || model.offers(.spam) else { return nil }
+        private func moveAction(_ id: String, at path: IndexPath) -> UIContextualAction {
             let a = UIContextualAction(style: .normal, title: "Move") { [weak self] _, _, finish in
                 finish(true)
                 self?.chooseMove(id, at: path)
@@ -560,7 +556,7 @@ struct ThreadCollection: UIViewRepresentable {
                 UIAction(title: "Reply", image: UIImage(systemName: "arrowshape.turn.up.left")) { _ in app.reply(to: id, messageId: shown, in: model) },
                 UIAction(title: "Forward", image: UIImage(systemName: "arrowshape.turn.up.right")) { _ in app.forward(id, messageId: shown, in: model) },
             ]
-            let mark = [RowAction.read, .star, .inbox, .notSpam].filter(model.offers).map(item)
+            let mark = [RowAction.read, .star, .remind, .inbox, .notSpam].filter { model.offers($0, for: id) }.map(item)
             // Spam last, apart, so a drag through the menu doesn't end on it.
             let spam = [RowAction.spam].filter(model.offers).map(item)
             // Move to a split teaches the server per message in a single tap (design.md "Teaching triage").
