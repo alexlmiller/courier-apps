@@ -98,6 +98,7 @@ public enum CalendarText {
         switch p {
         case .past: "That time has passed"
         case .badLength: "Between 5 minutes and 12 hours"
+        case .badDateRange: "Check the date range"
         case .unreadable: "No such date"
         }
     }
@@ -146,7 +147,14 @@ public enum CalendarText {
         let day = s.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
         if allDay {
             let last = e.addingTimeInterval(-1)
-            return Calendar.current.isDate(s, inSameDayAs: last) ? "\(day) · all day" : "\(day) – \(last.formatted(.dateTime.month(.abbreviated).day())) · all day"
+            let cal = Calendar.current
+            let oneDay = cal.isDate(s, inSameDayAs: last)
+            let crossesYear = !cal.isDate(s, equalTo: last, toGranularity: .year)
+            let showYear = crossesYear || !cal.isDate(last, equalTo: Date(), toGranularity: .year)
+            let first = crossesYear || (oneDay && showYear) ? s.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day().year()) : day
+            if oneDay { return "\(first) · all day" }
+            let end = showYear ? last.formatted(.dateTime.month(.abbreviated).day().year()) : last.formatted(.dateTime.month(.abbreviated).day())
+            return "\(first) – \(end) · all day"
         }
         let f = DateIntervalFormatter()
         f.dateStyle = .none

@@ -166,11 +166,20 @@ public struct EditorState {
 
     /// The editor's When, in words its parser reads back: "Dec 10 3pm 45m", "Dec 10" all day.
     public static func whenText(_ f: EventFields, _ cal: Calendar = .current) -> String {
-        let day = f.start.formatted(.dateTime.month(.abbreviated).day())
-        if f.allDay {
-            let days = cal.dateComponents([.day], from: f.start, to: f.end).day ?? 1
-            return days > 1 ? "\(day) \(days)d" : day
+        // The editable grammar uses English month names and an inclusive last day.
+        func date(_ instant: Date, year: Bool) -> String {
+            var style = Date.FormatStyle.dateTime.month(.abbreviated).day().locale(Locale(identifier: "en_US_POSIX"))
+            style.calendar = cal
+            style.timeZone = cal.timeZone
+            return instant.formatted(year ? style.year() : style)
         }
+        let last = f.end.addingTimeInterval(-1)
+        if f.allDay, last > f.start, !cal.isDate(f.start, inSameDayAs: last) {
+            let crossesYear = !cal.isDate(f.start, equalTo: last, toGranularity: .year)
+            return "\(date(f.start, year: crossesYear)) to \(date(last, year: true))"
+        }
+        let day = date(f.start, year: !cal.isDate(f.start, equalTo: Date(), toGranularity: .year))
+        if f.allDay { return day }
         let c = cal.dateComponents([.hour, .minute], from: f.start)
         let time: String
         if CalendarText.uses24Hour {
