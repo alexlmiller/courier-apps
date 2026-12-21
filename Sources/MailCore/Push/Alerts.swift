@@ -354,8 +354,9 @@ public struct PushDirectory: Codable, Sendable, Equatable {
         public var credentialId: String { loginId ?? id }
         public var writable: Bool?
         public var submit: Bool?
-        public func category(for payload: AlertPayload) -> String {
-            AlertCategory.allowed(payload.category, writable: writable ?? (loginId == nil), submit: submit ?? (loginId == nil))
+        public func category(for payload: AlertPayload, access: MailboxAccess? = nil) -> String {
+            AlertCategory.allowed(payload.category, writable: (writable ?? (loginId == nil)) && (access?.writable ?? true),
+                                  submit: (submit ?? (loginId == nil)) && (access?.canSend ?? true))
         }
         /// This device's `PushDevice` id at the account's server, which a push may name.
         public var deviceId: String?

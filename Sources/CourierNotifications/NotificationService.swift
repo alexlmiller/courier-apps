@@ -2,6 +2,7 @@
 import Foundation
 import MailCore
 import PushCrypto
+import OSLog
 import UserNotifications
 
 /// The Notification Service extension (design.md "Push"): fetches the one message an alert push names and rewrites the
@@ -21,37 +22,24 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     private var pending: Pending?
 
     override func didReceive(_ request: UNNotificationRequest, withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
+        #if os(macOS)
+        Logger(subsystem: CourierBuild.baseID, category: "PushEnvelope").debug("Notification service received request")
+        #endif
         guard let content = request.content.mutableCopy() as? UNMutableNotificationContent else { return contentHandler(request.content) }
-        if content.userInfo["recipient"] != nil || content.userInfo["sealed"] != nil || content.userInfo["ephemeral"] != nil {
-            let directory = PushDirectory.load()
-            guard let recipient = content.userInfo["recipient"] as? String, !directory.unreadable,
-                  let entry = directory.accounts.first(where: { PushCrypto.recipient($0.id) == recipient }),
-                  entry.retiredUntil == nil, entry.alerts,
-                  let info = try? PushCrypto.open(content.userInfo, service: CourierBuild.baseID, account: entry.id),
-                  info["accountId"] as? String == entry.serverAccountId,
-                  let device = info["deviceId"] as? String, entry.deviceId == device,
-                  let aps = info["aps"] as? [String: Any], let text = aps["alert"] as? [String: String] else {
-                // An invalid or retired envelope must never supply actions, previews or deep links.
+        if PushEnvelope.isWrapped(content.userInfo) {
+            let envelope = PushEnvelope(content.userInfo)
+            guard let envelope, envelope.open(into: content, directory: .load()) else {
+                // No actions or preview on failure. A running Mac can retry the ciphertext
+                // with its own Keychain access, never any routing fields from the outer push.
                 let generic = UNMutableNotificationContent()
                 generic.title = "Courier"
                 generic.body = "Open Courier to see what’s new."
+                #if os(macOS)
+                generic.userInfo = envelope?.userInfo ?? [:]
+                if request.content.interruptionLevel == .passive { generic.interruptionLevel = .passive }
+                #endif
                 return contentHandler(generic)
             }
-            content.userInfo = info
-            content.title = text["title"] ?? "Courier"
-            content.subtitle = text["subtitle"] ?? ""
-            content.body = text["body"] ?? ""
-            content.badge = aps["badge"] as? NSNumber
-            switch aps["interruption-level"] as? String {
-            case "passive": content.interruptionLevel = .passive
-            case "time-sensitive": content.interruptionLevel = .timeSensitive
-            default: content.interruptionLevel = .active
-            }
-            content.categoryIdentifier = aps["category"] as? String ?? ""
-            content.threadIdentifier = aps["thread-id"] as? String ?? ""
-            if let sound = aps["sound"] as? String {
-                content.sound = sound == "default" ? .default : UNNotificationSound(named: UNNotificationSoundName(rawValue: sound))
-            } else { content.sound = nil }
         }
         if let event = EventAlertPayload(userInfo: content.userInfo) {
             return receiveEvent(event, content: content, deliver: contentHandler)
@@ -65,36 +53,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             }
             return contentHandler(content)
         }
-        let directory = PushDirectory.load()
-        let entries = directory.entries(for: payload)
-        let placed = entries.count == 1 && entries[0].alerts
-        // Buttons and content only on an alert placed in one account with alerts on.
-        content.categoryIdentifier = placed ? entries[0].category(for: payload) : ""
-        guard placed else {
+        guard PushEnvelope.place(payload, in: content, directory: .load()) else {
+            content.categoryIdentifier = ""
             Self.redact(content, kind: payload.kind)
             return contentHandler(content)
         }
-        let entry = entries[0]
-        content.threadIdentifier = payload.group(local: entry.id)
-        var info = content.userInfo
-        info["localAccountId"] = entry.id
-        content.userInfo = info
-        // When the server already populated the notification with sender, subject, preview, and any sure code/link,
-        // deliver immediately without needing a JMAP fetch or an unexpired OAuth access token.
-        if payload.enriched {
-            let account = directory.accounts.filter { $0.retiredUntil == nil }.count > 1 ? entry.name : nil
-            if payload.kind == .invite {
-                let t = AlertText.invitation(title: content.title, subtitle: content.subtitle, body: content.body, payload: payload,
-                                             account: account)
-                // The long-press card shows the event's title on its own line.
-                content.userInfo["eventTitle"] = content.subtitle
-                content.subtitle = t.subtitle
-                content.body = t.body
-            } else if let account {
-                content.subtitle = content.subtitle.isEmpty ? account : "\(account) · \(content.subtitle)"
-            }
-            return contentHandler(Self.decorated(content, payload))
-        }
+        if payload.enriched { return contentHandler(Self.decorated(content, payload)) }
         lock.withLock { pending = Pending(content: content, payload: payload, deliver: contentHandler) }
         let work = Task { [weak self] in
             let filled = await Self.fill(payload)
