@@ -118,8 +118,16 @@ entitlements() {
   print -r -- "<plist version=\"1.0\"><dict><key>application-identifier</key><string>$TEAM.$id</string><key>com.apple.developer.team-identifier</key><string>$TEAM</string><key>get-task-allow</key><true/>$extra</dict></plist>"
 }
 
+if [[ -n "${DEV_BUILD_ROOT:-}" && -d "${DEV_BUILD_ROOT}" ]]; then
+  DD_BASE="${DEV_BUILD_ROOT}/courier-apps"
+else
+  DD_BASE="$PWD/.build"
+fi
+mkdir -p "$DD_BASE"
+[[ "$DD_BASE" == "$PWD/.build" ]] && tmutil addexclusion "$DD_BASE" 2>/dev/null || true
+
 if [[ -n "$PHONE" ]]; then
-  SDK=iphoneos DEST='generic/platform=iOS' DD=.build/ios-device-dd APP=build/courier-ios-device.app PLATFORM=2
+  SDK=iphoneos DEST='generic/platform=iOS' DD="$DD_BASE/ios-device-dd" APP=build/courier-ios-device.app PLATFORM=2
   UDID=$(xcrun devicectl device info details --device "$PHONE" -q -j - 2>/dev/null | plutil -extract result.hardwareProperties.udid raw -o - -)
   if ! find_profile "$UDID"; then
     echo "No development profile for $BUNDLE lists $UDID. Register the device with the team once: build any app" >&2
@@ -129,7 +137,7 @@ if [[ -n "$PHONE" ]]; then
   fi
   (( WILDCARD )) && echo "Only the team wildcard profile lists $UDID: building without push, the app group and the shared Keychain group." >&2
 else
-  SDK=iphonesimulator DEST='generic/platform=iOS Simulator' DD=.build/ios-dd APP=build/courier-ios.app PLATFORM=7
+  SDK=iphonesimulator DEST='generic/platform=iOS Simulator' DD="$DD_BASE/ios-dd" APP=build/courier-ios.app PLATFORM=7
 fi
 
 xcodebuild -scheme CourieriOS -configuration "$CONFIG" -destination "$DEST" -derivedDataPath "$DD" build -quiet
@@ -137,6 +145,7 @@ xcodebuild -scheme CourierNotifications -configuration "$CONFIG" -destination "$
 xcodebuild -scheme CourierNotificationContent -configuration "$CONFIG" -destination "$DEST" -derivedDataPath "$DD" build -quiet
 PRODUCTS="$DD/Build/Products/$CONFIG-$SDK"
 rm -rf "$APP" && mkdir -p "$APP"
+tmutil addexclusion build 2>/dev/null || true
 cp Resources/Info-iOS.plist "$APP/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(git rev-list --count HEAD 2>/dev/null || echo 1)" "$APP/Info.plist"
 cp "$PRODUCTS/CourieriOS" "$APP/CourieriOS"
@@ -169,7 +178,7 @@ python3 scripts/apple_build.py info "$CARD/Info.plist"
 # actool exits 0 even when it builds nothing, so the check is that Assets.car exists. Its paths are absolute: actool
 # hands them to a shared daemon, which resolves a relative one against whichever checkout started it.
 xcrun actool "$PWD/Resources/AppIcon.icon" --compile "$PWD/$APP" --platform "$SDK" --target-device iphone --minimum-deployment-target 26.0 \
-  --app-icon AppIcon --output-partial-info-plist "$PWD/$DD/AppIcon.plist" --errors --warnings \
+  --app-icon AppIcon --output-partial-info-plist "$DD/AppIcon.plist" --errors --warnings \
   --output-format human-readable-text | grep -iE 'error|warning' >&2 || true
 [[ -f "$APP/Assets.car" ]] || { echo "actool built no icon from Resources/AppIcon.icon" >&2; exit 1; }
 /usr/libexec/PlistBuddy -c "Merge $DD/AppIcon.plist" "$APP/Info.plist"
