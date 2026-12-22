@@ -404,7 +404,7 @@ public enum AlertArt {
 
     /// Async decoration for in-app notification posting (`AlertCenter`), donating the interaction without blocking
     /// the main actor before updating the notification content.
-    public static func communicateAsync(
+    public nonisolated(nonsending) static func communicateAsync(
         _ content: UNMutableNotificationContent,
         avatar: AlertAvatar,
         name: String,
@@ -420,7 +420,7 @@ public enum AlertArt {
         return apply(intent, to: content)
     }
 
-    private static func donateWithTimeout(_ interaction: INInteraction) async {
+    private nonisolated(nonsending) static func donateWithTimeout(_ interaction: INInteraction) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let gate = OSAllocatedUnfairLock(initialState: false)
             let finish: @Sendable () -> Void = {
@@ -461,7 +461,7 @@ public enum AlertArt {
     }
 
     /// Decorates a mail or invitation alert asynchronously (for in-app `AlertCenter`).
-    public static func decorateAsync(
+    public nonisolated(nonsending) static func decorateAsync(
         _ content: UNMutableNotificationContent,
         payload: AlertPayload
     ) async -> UNNotificationContent {
@@ -474,7 +474,7 @@ public enum AlertArt {
     }
 
     /// Decorates an event alert asynchronously (for in-app `AlertCenter`).
-    public static func decorateAsync(
+    public nonisolated(nonsending) static func decorateAsync(
         _ content: UNMutableNotificationContent,
         event payload: EventAlertPayload
     ) async -> UNNotificationContent {
