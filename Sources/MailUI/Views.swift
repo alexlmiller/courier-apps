@@ -177,7 +177,11 @@ public struct ThreadDetailView: View {
     /// Bumped when the footer (e.g. an inline reply composer) opens or refocuses and should scroll into view.
     let scrollToFooter: Int
 
-    public init(model: AccountModel, cursor: ThreadCursor? = nil, footer: AnyView? = nil, scrollToFooter: Int = 0) {
+    let appointment: ((EmailSource, String) -> Void)?
+
+    public init(model: AccountModel, cursor: ThreadCursor? = nil, footer: AnyView? = nil, scrollToFooter: Int = 0,
+                appointment: ((EmailSource, String) -> Void)? = nil) {
+        self.appointment = appointment
         self.model = model
         self.cursor = cursor
         self.footer = footer
@@ -216,7 +220,8 @@ public struct ThreadDetailView: View {
             Color.clear
         } else {
             let lastId = model.messages.last?.id
-            let me = Set(model.identities.map { $0.email.lowercased() })
+            let openAppointment = model.canLinkAppointments ? appointment : nil
+            let me = model.myAddresses
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
@@ -253,6 +258,7 @@ public struct ThreadDetailView: View {
                                         editDraft: model.isServerDraftEditable(m) ? { app.edit(serverDraft: m, in: model) } : nil,
                                         deleteDraft: model.isServerDraftEditable(m) ? { model.deleteServerDraft(m) } : nil,
                                         contact: { model.sidePanel = .contact($0) },
+                                        appointment: open ? model.appointment(in: m, open: openAppointment) : nil,
                                         foldsQuote: m.id != model.messages.first?.id) {
                                 toggled[m.id] = !open
                                 cursor?.message = m.id
@@ -614,6 +620,7 @@ struct MessageView<Files: View>: View {
     var deleteDraft: (() -> Void)? = nil
     /// A name was picked: the contact view opens.
     var contact: (EmailAddress) -> Void = { _ in }
+    var appointment: EmailAppointment? = nil
     /// Only collapse history when an earlier message is available in the conversation.
     var foldsQuote = false
     var toggle: () -> Void = {}
@@ -678,7 +685,9 @@ struct MessageView<Files: View>: View {
         let placeholder = reading.isHTML ? message.preview : String(shown.prefix(20_000))
         let key = message.id + (onWhite ? "#original" : "") + (expanded ? "" : "#folded")
         // Keep the same WebView when a section opens. Only its remembered height changes keys.
-        let view = BodyView(document: document, mode: mode, key: key, placeholder: placeholder, onWhite: onWhite).id(message.id)
+        let linkTimes = !onWhite && !(reading.hasFoldedContent && expanded)
+        let view = BodyView(document: document, mode: mode, key: key, placeholder: placeholder, onWhite: onWhite,
+                            appointment: linkTimes ? appointment : nil).id(message.id)
         if onWhite {
             view.padding(12)
                 .background(Theme.mailCard, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
@@ -909,12 +918,15 @@ struct BodyView: View {
     var placeholder = ""
     /// Drawn on a white card (designed mail): the placeholder text stays dark in either appearance.
     var onWhite = false
+    let appointment: EmailAppointment?
     @State private var height: CGFloat
     @State private var ready = false
     /// The body text's size at the text size setting: the page is zoomed by as much.
     @ScaledMetric(relativeTo: TextSize.style(for: BodyFont.size)) private var textSize = BodyFont.size
 
-    init(document: String, mode: RemoteContent.Mode, key: String, placeholder: String = "", onWhite: Bool = false) {
+    init(document: String, mode: RemoteContent.Mode, key: String, placeholder: String = "", onWhite: Bool = false,
+         appointment: EmailAppointment? = nil) {
+        self.appointment = appointment
         self.onWhite = onWhite
         self.document = document
         self.mode = mode
@@ -927,6 +939,7 @@ struct BodyView: View {
         ZStack(alignment: .topLeading) {
             MailWebView(document: document, mode: mode, heightKey: key, height: $height, ready: $ready,
                         textZoom: textSize / BodyFont.size, onWhite: onWhite)
+                .linkAppointments(appointment)
                 .frame(height: max(height, 1))
                 .opacity(ready ? 1 : 0)
             if !ready {

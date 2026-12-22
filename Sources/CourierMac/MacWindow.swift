@@ -313,7 +313,8 @@ final class MacWindow {
 
     /// `⌘↩` on an event from an email: it is added, and a reply opens saying so.
     func addAndReply() {
-        guard calendar.commitQuickAdd(openEditor: false), var d = model.replyDraft() else { return }
+        let target = calendar.quickAdd?.source?.replyEmailId
+        guard calendar.commitQuickAdd(openEditor: false), var d = model.replyDraft(messageId: target) else { return }
         d.body = "See you then.\n" + d.body
         model.save(d)
         app.edit(d, in: model)

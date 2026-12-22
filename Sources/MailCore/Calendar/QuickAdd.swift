@@ -100,14 +100,29 @@ public struct QuickAdd {
     public var now: Date
     public var calendar: Calendar
     public var settings: Settings
+    private let calendarNames: [String]
     /// Contacts whose name or address matches the text, most written-to first.
     public var contacts: (String) -> [Contact]
 
-    public init(now: Date = Date(), calendar: Calendar = .current, settings: Settings = Settings(), contacts: @escaping (String) -> [Contact] = { _ in [] }) {
+    public init(now: Date = Date(), calendar: Calendar = .current, settings: Settings = Settings(), calendarNames: [String] = [],
+                contacts: @escaping (String) -> [Contact] = { _ in [] }) {
         self.now = now
         self.calendar = calendar
         self.settings = settings
+        self.calendarNames = calendarNames
         self.contacts = contacts
+    }
+
+    /// A slash name matches the start of a calendar name, ignoring punctuation between words.
+    private static func calendarKey(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            .split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+    }
+
+    public static func matchingCalendars(_ calendars: [CalendarInfo], named name: String) -> [CalendarInfo] {
+        let prefix = calendarKey(name)
+        guard !prefix.isEmpty else { return [] }
+        return calendars.filter { !$0.readOnly && calendarKey($0.name).hasPrefix(prefix) }
     }
 
     /// The line read again with `token`'s words as title text: clicking a tinted word, or "keep it in the title, invite no one".
@@ -362,7 +377,24 @@ public struct QuickAdd {
         func matchCalendar(_ i: Int) -> Match? {
             guard calendarName == nil, let t = key(i), t.hasPrefix("/"), t.count > 1,
                   t.dropFirst().allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else { return nil }
-            return Match(kind: .calendar, count: 1, effect: .calendar(String(w[i].raw.dropFirst()).trimmingCharacters(in: .punctuationCharacters)))
+            // Extend only while the next word narrows a real name. Leave dates and other title words alone.
+            var name = String(w[i].raw.dropFirst()).trimmingCharacters(in: .punctuationCharacters)
+            var count = 1, j = i + 1
+            var prefix = Self.calendarKey(name)
+            guard !prefix.isEmpty else { return nil }
+            var candidates = calendarNames.map(Self.calendarKey).filter { $0.hasPrefix(prefix) }
+            while !candidates.isEmpty, let next = key(j), !next.hasPrefix("/") {
+                if next == "-" { j += 1; continue }
+                let part = Self.calendarKey(next)
+                guard !part.isEmpty else { break }
+                prefix += " " + part
+                candidates.removeAll { !$0.hasPrefix(prefix) }
+                guard !candidates.isEmpty else { break }
+                name = String(text[w[i].range.lowerBound..<w[j].range.upperBound].dropFirst()).trimmingCharacters(in: .punctuationCharacters)
+                count = j - i + 1
+                j += 1
+            }
+            return Match(kind: .calendar, count: count, effect: .calendar(name))
         }
 
         // "alert 30m", "remind 1d", "remind me 1 hour before".

@@ -64,7 +64,7 @@ struct InboxScreen: View {
     @State private var railShown = false
     /// The screen's size without the keyboard, so opening it (a search, a reply) doesn't flip the Duo to its rail.
     @State private var screenSize = CGSize.zero
-    // The rail and the visible calendar use the same Quick Add, including over pushed event details.
+    // Keep Quick Add above both thread layouts so folding the Duo preserves the draft.
     @State private var phoneCalendar: PhoneCalendar
 
     init(model: AccountModel) {
@@ -178,10 +178,15 @@ struct InboxScreen: View {
         }
     }
 
+    private func openAppointment(_ source: EmailSource, _ title: String) {
+        guard app.current === model, owner === model, model.canLinkAppointments else { return }
+        phoneCalendar.openQuickAdd(from: source, title: title)
+    }
+
     /// The open thread beside the list, or a placeholder.
     @ViewBuilder private var reader: some View {
         if model.selection != nil {
-            NavigationStack { ThreadScreen(model: model, full: $full) {} }
+            NavigationStack { ThreadScreen(model: model, openAppointment: openAppointment, full: $full) {} }
         } else {
             // Quiet, like the empty paper it stands for: the list beside it is what to look at.
             VStack(spacing: 10) {
@@ -236,7 +241,7 @@ struct InboxScreen: View {
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: Route.self) { route in
                 switch route {
-                case .thread: ThreadScreen(model: model) { path.removeLast(path.count - (path.firstIndex { if case .thread = $0 { true } else { false } } ?? path.count)) }
+                case .thread: ThreadScreen(model: model, openAppointment: openAppointment) { path.removeLast(path.count - (path.firstIndex { if case .thread = $0 { true } else { false } } ?? path.count)) }
                 case .stack(let id): StackScreen(model: model, laneId: id, open: openThread, reveal: lastRead, revealToken: revealToken)
                 case .agenda:
                     PhoneCalendarScreen(cal: phoneCalendar, embeddedWide: wide, close: { path.removeAll { $0 == .agenda } }) { id in
@@ -1057,6 +1062,7 @@ struct BarGround: ViewModifier {
 struct ThreadScreen: View {
     @Environment(AppState.self) private var app
     @Bindable var model: AccountModel
+    let openAppointment: (EmailSource, String) -> Void
     /// Beside the list (wide): whether this thread fills the screen. Nil when it is pushed over the list.
     var full: Binding<Bool>? = nil
     let back: () -> Void
@@ -1070,35 +1076,9 @@ struct ThreadScreen: View {
     private var unread: Bool { (model.selectedRow?.unreadCount ?? 0) > 0 }
     private var replyStarted: Bool { model.hasThreadDraft }
 
-    /// Quick add for Add event under a time found in the thread.
-    @State private var eventCal: PhoneCalendar?
-
     var body: some View {
-        ThreadDetailView(model: model, footer: model.hasCalendar && model.shownInvitation == nil
-                         ? AnyView(FoundTimeStrip(model: model) { source, title in
-                             let c = PhoneCalendar(model: model)
-                             c.openQuickAdd(from: source, title: title)
-                             eventCal = c
-                         }) : nil)
-            .sheet(isPresented: Binding(get: { eventCal?.quickAdd != nil }, set: {
-                if !$0 {
-                    eventCal?.quickAdd = nil
-                    if eventCal?.editor == nil { eventCal = nil }
-                }
-            })) {
-                if let eventCal { PhoneQuickAdd(cal: eventCal).presentationDetents([.large]).presentationDragIndicator(.visible) }
-            }
-            .sheet(isPresented: Binding(get: { eventCal?.editor != nil }, set: {
-                if !$0 {
-                    eventCal?.editor = nil
-                    if eventCal?.quickAdd == nil { eventCal = nil }
-                }
-            }), onDismiss: {
-                eventCal?.editorClosed()
-                if eventCal?.quickAdd == nil && eventCal?.editor == nil { eventCal = nil }
-            }) {
-                if let eventCal { PhoneEventEditor(cal: eventCal).toggleStyle(ThemedSwitch()).presentationDragIndicator(.visible) }
-            }
+        ThreadDetailView(model: model, footer: model.canLinkAppointments
+                         ? AnyView(FoundTimeStrip(model: model, add: openAppointment)) : nil, appointment: openAppointment)
             .modifier(MailGround())
             .contentShape(Rectangle())
             .simultaneousGesture(DragGesture(minimumDistance: 40).onEnded { g in

@@ -84,6 +84,22 @@ public final class AlertCenter {
     /// In front, `willPresent` hides the system alert. In the background on Mac,
     /// the full alert replaces the one already showing.
     public func received(userInfo: [AnyHashable: Any]) {
+        #if os(macOS)
+        if PushEnvelope.isWrapped(userInfo) {
+            // AppKit may send the original push even when the service succeeded.
+            // Only replace an actual delivered copy that is still encrypted.
+            guard let envelope = PushEnvelope(userInfo) else { return }
+            scheduleRecoveryScan()
+            Task {
+                if let n = await UNUserNotificationCenter.current().deliveredNotifications().first(where: {
+                    PushEnvelope($0.request.content.userInfo) == envelope
+                }) {
+                    _ = await recover(envelope, replacing: n.request.identifier)
+                }
+            }
+            return
+        }
+        #endif
         if let event = EventAlertPayload(userInfo: userInfo) {
             #if os(macOS)
             let replacing = !NSApplication.shared.isActive
@@ -661,6 +677,75 @@ public final class AlertCenter {
 
     // MARK: Alerts the app writes itself
 
+    #if os(macOS)
+    @ObservationIgnored private var recovering: [PushEnvelope: Task<Bool, Never>] = [:]
+
+    @ObservationIgnored private var recoveryScan: Task<Void, Never>?
+
+    /// The extension can time out after both the sync and AppKit callback finish.
+    /// Coalesce overlapping accounts and check once after the fallback has appeared.
+    private func scheduleRecoveryScan() {
+        guard started, recoveryScan == nil else { return }
+        recoveryScan = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard let self else { return }
+            recoveryScan = nil
+            for n in await UNUserNotificationCenter.current().deliveredNotifications() {
+                guard let envelope = PushEnvelope(n.request.content.userInfo),
+                      app?.models.contains(where: {
+                          level($0.id) != .off && envelope.isRecent(for: $0.id, delivered: n.date)
+                      }) == true else { continue }
+                _ = await recover(envelope, replacing: n.request.identifier)
+            }
+        }
+    }
+
+    @concurrent private static func open(_ envelope: PushEnvelope, directory: URL?) async -> sending UNMutableNotificationContent? {
+        let content = UNMutableNotificationContent()
+        guard envelope.open(into: content, directory: PushDirectory.load(from: directory)) else { return nil }
+        return content
+    }
+
+    /// Restore an encrypted mail preview only while this Mac still owns its registration.
+    /// Use the delivered request's ID to replace a fallback silently in Notification Center.
+    fileprivate func recover(_ envelope: PushEnvelope, replacing: String? = nil) async -> Bool {
+        if let current = recovering[envelope] { return await current.value }
+        let task = Task { await self.restorePreview(envelope, replacing: replacing) }
+        recovering[envelope] = task
+        defer { recovering[envelope] = nil }
+        return await task.value
+    }
+
+    private func restorePreview(_ envelope: PushEnvelope, replacing: String?) async -> Bool {
+        guard let content = await Self.open(envelope, directory: directoryURL) else { return false }
+        if let replacing {
+            // A dismissal or a newer push with this collapse ID wins while the Keychain was busy.
+            guard await UNUserNotificationCenter.current().deliveredNotifications().contains(where: {
+                $0.request.identifier == replacing && PushEnvelope($0.request.content.userInfo) == envelope
+            }) else { return false }
+        }
+        guard let request = recoveredRequest(content, replacing: replacing) else { return false }
+        do {
+            try await UNUserNotificationCenter.current().add(request)
+            return true
+        } catch { return false }
+    }
+
+    func recoveredRequest(_ content: UNMutableNotificationContent, replacing: String?) -> UNNotificationRequest? {
+        guard let payload = AlertPayload(userInfo: content.userInfo), payload.enriched,
+              let local = payload.localAccountId, let device = payload.deviceId,
+              let model = app?.models.first(where: { $0.id == local }),
+              !removed.contains(local), !AppState.isSample(local), level(local) != .off,
+              (try? model.context.storedServerAccountId()) == payload.accountId,
+              (try? model.context.pushRegistration())?.id == device,
+              PushEnvelope.place(payload, in: content, directory: .load(from: directoryURL), access: model.access),
+              !model.context.handledAlertMessages([payload.emailId]).contains(payload.emailId) else { return nil }
+        if replacing != nil { content.sound = nil }
+        let id = replacing ?? AlertPayload.notificationId(local: local, emailId: payload.emailId)
+        return UNNotificationRequest(identifier: id, content: content, trigger: nil)
+    }
+    #endif
+
     /// If the extension left a push with only IDs, the app fills in the message.
     /// It posts the alert with the sender, subject and the code or link. Callbacks for
     /// the same push share one fetch and one alert. `replacing`: the system's generic alert is already showing, so
@@ -770,6 +855,9 @@ public final class AlertCenter {
            (try? model.context.storedServerAccountId()) != nil {
             Task { await writeDirectory() }
         }
+        #if os(macOS)
+        if saved?.alerts == true, saved?.deviceId != nil { scheduleRecoveryScan() }
+        #endif
         // A sync that finishes during a prune gets one more after it.
         guard !pruning.contains(model.id) else { pruneAgain.insert(model.id); return }
         pruning.insert(model.id)
@@ -790,6 +878,17 @@ public final class AlertCenter {
         var alerts: [String: [String]] = [:]
         var gone: [String] = []
         for n in await center.deliveredNotifications() {
+            #if os(macOS)
+            // A delayed extension or an alert delivered while the Mac app was quit
+            // can miss both delegate callbacks. Never replay older notifications.
+            if PushEnvelope.isWrapped(n.request.content.userInfo) {
+                if let envelope = PushEnvelope(n.request.content.userInfo),
+                   envelope.isRecent(for: model.id, delivered: n.date) {
+                    _ = await recover(envelope, replacing: n.request.identifier)
+                }
+                continue
+            }
+            #endif
             // A generic alert counts only when it is surely this account's.
             guard let p = AlertPayload(userInfo: n.request.content.userInfo), !p.isTest, await owner(of: p) === model else { continue }
             alerts[p.emailId, default: []].append(n.request.identifier)
@@ -847,18 +946,24 @@ final class AlertDelegate: NSObject, UNUserNotificationCenterDelegate {
         -> UNNotificationPresentationOptions {
         // A quiet alert (kind other, a burst) goes to the list without a banner or sound, as it would in the background.
         let shown: UNNotificationPresentationOptions = passive ? [.list] : [.banner, .list, .sound]
+        #if os(macOS)
+        if isPush, PushEnvelope.isWrapped(info) {
+            guard let envelope = PushEnvelope(info) else { return shown }
+            return await AlertCenter.shared.recover(envelope) ? [] : shown
+        }
+        #endif
         if isPush, let event = EventAlertPayload(userInfo: info) {
-            guard let m = await AlertCenter.shared.model(for: event), await AlertCenter.shared.eventAlertsShown(m.id) else { return [] }
+            guard let m = await AlertCenter.shared.model(for: event), AlertCenter.shared.eventAlertsShown(m.id) else { return [] }
             return await AlertCenter.shared.enrich(event) ? [] : shown
         }
         guard isPush, let payload = AlertPayload(userInfo: info) else {
-            return [.banner, .list, .sound]
+            return shown
         }
         // An account with alerts off shows nothing, as a push its server sent before the Off arrived would otherwise.
         if !payload.isTest {
             // Nor does one it can't place in an account with alerts on (removed, say, or ambiguous): the app has
             // nothing to fill it in from, and the alert would name no account.
-            guard let m = await AlertCenter.shared.model(for: payload), await AlertCenter.shared.level(m.id) != .off else { return [] }
+            guard let m = await AlertCenter.shared.model(for: payload), AlertCenter.shared.level(m.id) != .off else { return [] }
         }
         return await AlertCenter.shared.enrich(payload, badge: badge) ? [] : shown
     }
@@ -873,6 +978,7 @@ final class AlertDelegate: NSObject, UNUserNotificationCenterDelegate {
         let request = response.notification.request.identifier
         let subject = content.subtitle.isEmpty ? nil : content.subtitle
         Task { @MainActor in
+            guard !PushEnvelope.isWrapped(info) else { return completion() }
             if let event = EventAlertPayload(userInfo: info) {
                 await AlertCenter.shared.handle(action: action, event: event)
             } else if let payload = AlertPayload(userInfo: info) {

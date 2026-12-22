@@ -57,13 +57,7 @@ extension CalendarScreen {
 
     /// `⌘1`, `⌘2`…: the n-th time found in the thread replaces the one in the line.
     func pickFound(_ i: Int) {
-        guard var q = quickAdd, var src = q.source, src.found.indices.contains(i) else { return }
-        let new = src.found[i].phrase
-        if let old = src.picked.map({ src.found[$0].phrase }), let r = q.text.range(of: old) { q.text.replaceSubrange(r, with: new) }
-        else { q.text += " " + new }
-        src.picked = i
-        q.source = src
-        quickAdd = q
+        quickAdd?.pickFound(i)
         readQuickAdd()
     }
 
@@ -99,7 +93,11 @@ extension CalendarScreen {
         if q.asking != nil { chooseGuest(); return false }
         guard var f = EventFields(r) else { return false }
         q.source?.add(to: &f)
-        let target = model.quickAddCalendar(named: r.calendar)?.href
+        let target = model.quickAddCalendar(for: q)?.href
+        if q.hasCalendarRequest && target == nil {
+            _ = quickAdd?.pickCalendarRow(in: model.calendars)
+            return false
+        }
         quickAdd = nil
         if openEditor || target == nil {
             editor = Self.editor(new: f, calendar: target, defaultAlertMinutes: model.calendarSettings.defaultAlertMinutes)

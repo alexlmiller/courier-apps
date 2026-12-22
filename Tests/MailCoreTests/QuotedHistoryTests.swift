@@ -84,6 +84,18 @@ struct QuotedHistoryTests {
         #expect(QuotedHistory.split("My notes\nFrom: Sam\nSent: Tue\nSubject: Dinner\n> When?\nAfter six.") == nil)
     }
 
+    @Test func numericLinesNeedAnAttributionToFold() {
+        let attribution = "On Dec 18, 2026 at 2:15\u{a0}PM, Sample Name wrote:"
+        let address = "> 123 Example Street"
+        let quoted = attribution + "\r\n" + address
+        #expect(QuotedHistory.split("Thanks.\r\n\r\n" + quoted)?.own == "Thanks.")
+        #expect(QuotedHistory.split(quoted + "\n> Sample Name") == nil)
+        #expect(QuotedHistory.split("Capacity\n> 200 seats\n> Old footer")?.own == "Capacity\n> 200 seats")
+        let inline = quoted + "\nPlease use the other address."
+        #expect(QuotedHistory.split(inline + "\n> Sample Name")?.own == inline)
+        #expect(QuotedHistory.split(inline) == nil)
+    }
+
     @Test func nothingFoldsWithoutOwnWords() {
         #expect(QuotedHistory.split("On Tue Sam wrote:\n> Lunch Friday?") == nil)
         #expect(QuotedHistory.split("Plain message with no quote.") == nil)

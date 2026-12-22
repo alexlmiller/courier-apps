@@ -8,13 +8,55 @@ import MailCore
 public struct QuickAddState {
     /// Opening another draft while the panel is still visible should focus its field again.
     public let id = UUID()
-    public var text: String
+    public var text: String {
+        didSet {
+            // Editing the subject must not turn an address in it into a guest. Keep the boundary
+            // with the untouched time and commands that follow the subject.
+            guard let title = source?.literalTitle, !title.isEmpty, oldValue.hasPrefix(title),
+                  literalTitleRange == nil else { return }
+            let suffix = oldValue.dropFirst(title.count)
+            if !suffix.isEmpty, text.hasSuffix(suffix) {
+                source?.literalTitle = String(text.dropLast(suffix.count))
+            }
+        }
+    }
     public var result: QuickAdd.Result?
     public var drawnRange: Range<Date>?
     /// Guests picked for an ambiguous name, by the name as typed.
     public var chosen: [String: QuickAdd.Contact] = [:]
     /// The row of "Which Priya?" under the arrow keys; the last row keeps the name in the title.
     public var choice = 0
+    /// A deliberate choice wins over the default or a prefix until the slash phrase changes.
+    public private(set) var calendarHref: String?
+    public var calendarRow = 0
+    public var hasCalendarRequest: Bool { calendarHref != nil || result?.calendar != nil }
+
+    public mutating func chooseCalendar(_ calendar: CalendarInfo) {
+        guard !calendar.readOnly else { return }
+        calendarHref = calendar.href
+        calendarRow = 0
+    }
+
+    public func calendarChoices(in calendars: [CalendarInfo]) -> [CalendarInfo] {
+        guard calendarHref == nil, let name = result?.calendar else { return [] }
+        let matches = QuickAdd.matchingCalendars(calendars, named: name)
+        return matches.count > 1 ? matches : []
+    }
+
+    public mutating func moveCalendarRow(by step: Int, in calendars: [CalendarInfo]) -> Bool {
+        let count = calendarChoices(in: calendars).count
+        guard count > 0 else { return false }
+        calendarRow = (calendarRow + step + count) % count
+        return true
+    }
+
+    public mutating func pickCalendarRow(in calendars: [CalendarInfo]) -> Bool {
+        let choices = calendarChoices(in: calendars)
+        guard choices.indices.contains(calendarRow) else { return false }
+        chooseCalendar(choices[calendarRow])
+        return true
+    }
+
     /// Made from an email (`B`): the line was written from the thread.
     public var source: EmailSource?
 
@@ -30,9 +72,34 @@ public struct QuickAddState {
         return r
     }
 
+    private var literalTitleRange: Range<String.Index>? {
+        guard let title = source?.literalTitle, !title.isEmpty,
+              let range = text.range(of: title, options: [.anchored, .literal]),
+              range.upperBound == text.endIndex || text[range.upperBound].isWhitespace else { return nil }
+        return range
+    }
+
+    public mutating func pickFound(_ index: Int) {
+        guard let src = source, src.found.indices.contains(index) else { return }
+        let phrase = src.found[index].phrase
+        let start = literalTitleRange?.upperBound ?? text.startIndex
+        if let old = src.picked, src.found.indices.contains(old),
+           let range = text.range(of: src.found[old].phrase, range: start..<text.endIndex) {
+            text.replaceSubrange(range, with: phrase)
+        } else { text += " " + phrase }
+        source?.picked = index
+    }
+
     /// Reads the line again with `parser`, keeping the guests already chosen.
     public mutating func read(_ parser: QuickAdd, keepingAsTitle kept: [Range<String.Index>] = []) {
-        var r = parser.parse(text, keepingAsTitle: kept, drawnRange: drawnRange)
+        // An inline appointment starts with the email subject. It isn't a command, date or guest list.
+        var ranges = kept
+        if let range = literalTitleRange { ranges.append(range) }
+        var r = parser.parse(text, keepingAsTitle: ranges, drawnRange: drawnRange)
+        if result?.calendar != r.calendar {
+            calendarHref = nil
+            calendarRow = 0
+        }
         for i in r.guests.indices { if let c = chosen[r.guests[i].typed.lowercased()] { r.guests[i].chosen = c } }
         result = text.trimmingCharacters(in: .whitespaces).isEmpty ? nil : r
         if asking == nil { choice = 0 }
@@ -50,16 +117,21 @@ public struct QuickAddState {
 public struct EmailSource {
     /// The times in the conversation, newest message first; `⌘1`, `⌘2`… put one in the line.
     public var found: [EmailTimes.Found]
+    /// When set, treat this exact subject prefix as title text.
+    public var literalTitle: String?
     /// Beside each found time: "free", "overlaps Standup", "free 11 AM – 2 PM". Read once when quick add opens.
     public var notes: [(text: String, free: Bool)]
     public var picked: Int?
-    /// Everyone else on the thread, invited without asking "Which Priya?".
+    /// The thread shortcut adds its participants. A time tapped in a message starts without guests.
     public var guests: [QuickAdd.Contact]
-    /// The newest message's Message-ID, linked from the event.
+    /// Local email ID for Add and Reply when a proposal came from a specific message.
+    public internal(set) var replyEmailId: String?
+    /// The source message's Message-ID, linked from the event.
     public var messageId: String?
 
     public init(found: [EmailTimes.Found], notes: [(text: String, free: Bool)] = [], picked: Int? = nil, guests: [QuickAdd.Contact],
-                messageId: String?) {
+                messageId: String?, literalTitle: String? = nil) {
+        self.literalTitle = literalTitle
         self.found = found
         self.notes = notes
         self.picked = picked
@@ -67,7 +139,7 @@ public struct EmailSource {
         self.messageId = messageId
     }
 
-    /// The thread's people as guests, and the link back to its newest message.
+    /// Carry the guests and email link into the event.
     public func add(to f: inout EventFields) {
         let have = Set(f.guests.map { $0.email.lowercased() })
         f.guests += guests.filter { !have.contains($0.email.lowercased()) }.map { EventFields.Guest(email: $0.email, name: $0.name) }
@@ -339,7 +411,13 @@ extension AccountModel {
     /// Quick add's preview and save use the same destination. An explicit /work overrides the default.
     public func quickAddCalendar(named name: String?) -> CalendarInfo? {
         guard let name else { return calendarSettings.defaultCalendar(in: calendars) }
-        return calendars.first { !$0.readOnly && $0.name.lowercased().hasPrefix(name.lowercased()) }
+        let matches = QuickAdd.matchingCalendars(calendars, named: name)
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    public func quickAddCalendar(for draft: QuickAddState) -> CalendarInfo? {
+        guard let href = draft.calendarHref else { return quickAddCalendar(named: draft.result?.calendar) }
+        return calendars.first { !$0.readOnly && $0.href == href }
     }
 
     /// Guests typed into the editor's Add field, by address or by a name only one person the account has written to

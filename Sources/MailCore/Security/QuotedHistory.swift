@@ -32,29 +32,31 @@ public enum QuotedHistory {
                 let next = lines.dropFirst(i + 1).prefix(8)
                 if next.contains(where: isSent), next.contains(where: isSubject) {
                     // A quote followed by prose may be an answer embedded in the older message.
-                    if next.contains(where: isForwardHeader) || lines.prefix(trailing ?? lines.count).contains(where: quoted) { return nil }
+                    if next.contains(where: isForwardHeader) || lines.prefix(trailing ?? lines.count).contains(where: { marker($0) == .quote }) { return nil }
                     return separator ?? i
                 }
             }
             separator = isSeparator(line) ? i : nil
         }
-        // Work back from the final quoted run. Never cross an inline answer to reach an earlier attribution.
-        guard let trailing else { return nil }
-        var end = trailing
-        while end > 0, isBlank(lines[end - 1]) { end -= 1 }
-        return attributionStart(lines[..<end]) ?? trailing
+        return trailing
     }
 
     /// A run of quoted lines (blank lines between them allowed) that ends the message.
     private static func trailingQuote(_ lines: [String]) -> Int? {
         var i = lines.count
-        while i > 0, isBlank(lines[i - 1]) { i -= 1 }
-        var first: Int?
-        while i > 0, quoted(lines[i - 1]) || isBlank(lines[i - 1]) {
+        // Under an attribution, "> 1:45" and "> 123 Example Street" are quoted too. Without one,
+        // keep comparisons like "> 200 seats" visible. Never cross an inline answer.
+        var unambiguous: Int?, sawComparison = false
+        while i > 0 {
+            let line = lines[i - 1]
+            if isBlank(line) { i -= 1; continue }
+            guard let marker = marker(line) else { break }
             i -= 1
-            if quoted(lines[i]) { first = i }
+            if marker == .comparison { sawComparison = true }
+            if !sawComparison { unambiguous = i }
         }
-        return first
+        guard unambiguous != nil || sawComparison else { return nil }
+        return attributionStart(lines[..<i]) ?? unambiguous
     }
 
     private static func isBlank(_ s: some StringProtocol) -> Bool { s.allSatisfy { $0.isWhitespace || $0 == "\u{200B}" } }
@@ -62,11 +64,12 @@ public enum QuotedHistory {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         return t.count >= 10 && t.allSatisfy { $0 == "_" }
     }
-    private static func quoted(_ s: String) -> Bool {
-        let line = s.drop(while: \.isWhitespace)
-        guard line.first == ">" else { return false }
+    private enum Marker { case quote, comparison }
+    private static func marker(_ s: String) -> Marker? {
+        let line = s.drop(while: { $0.isWhitespace || $0 == "\u{200B}" })
+        guard line.first == ">" else { return nil }
         let next = line.dropFirst().drop(while: \.isWhitespace).first
-        return next != "=" && next?.isNumber != true
+        return next == "=" || next?.isNumber == true ? .comparison : .quote
     }
 
     /// "---------- Forwarded message ---------" (Gmail), "Begin forwarded message:" (Apple Mail),
@@ -92,7 +95,7 @@ public enum QuotedHistory {
         var text = ""
         for i in lines.suffix(4).indices.reversed() {
             let line = lines[i]
-            guard line.utf8.count + text.utf8.count < 1024, !isBlank(line), !quoted(line) else { break }
+            guard line.utf8.count + text.utf8.count < 1024, !isBlank(line), marker(line) == nil else { break }
             let part = line.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
             text = text.isEmpty ? part : part + " " + text
             guard text.hasSuffix(":") || text.hasSuffix("：") else { break }

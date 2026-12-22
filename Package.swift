@@ -18,7 +18,7 @@ let package = Package(
         .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.12.1"),
     ],
     targets: [
-        .target(name: "PushCrypto"),
+        .target(name: "PushCrypto", dependencies: ["MailCore"]),
         .target(name: "MailCore", dependencies: [.product(name: "GRDB", package: "GRDB.swift")]),
         .target(name: "MailUI", dependencies: ["MailCore", "PushCrypto"]),
         .executableTarget(name: "CourierMac", dependencies: ["MailCore", "MailUI"]),
