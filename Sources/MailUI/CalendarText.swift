@@ -256,3 +256,46 @@ public enum CalendarText {
         return names.count == 1 ? "Who is \(list)? Type the address." : "Who are \(list)? Type their addresses."
     }
 }
+
+/// The same calendar control for a typed line and a draft opened from email.
+public struct QuickAddCalendarMenu: View {
+    private let calendars: [CalendarInfo]
+    private let selected: CalendarInfo?
+    private let choose: (CalendarInfo) -> Void
+
+    public init(calendars: [CalendarInfo], selected: CalendarInfo?, choose: @escaping (CalendarInfo) -> Void) {
+        self.calendars = calendars.filter { !$0.readOnly }
+        self.selected = selected
+        self.choose = choose
+    }
+
+    public var body: some View {
+        Menu {
+            ForEach(calendars) { calendar in
+                Button { choose(calendar) } label: {
+                    if selected?.href == calendar.href { Label(calendar.name, systemImage: "checkmark") }
+                    else { Text(calendar.name) }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                if let selected {
+                    Circle().fill(CalendarText.color(selected.color)).frame(width: 9, height: 9)
+                    Text(selected.name)
+                } else {
+                    Text(calendars.isEmpty ? "No writable calendars" : "Choose a calendar")
+                }
+                Image(systemName: "chevron.down").font(.caption)
+            }
+            .lineLimit(1)
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
+        #endif
+        .disabled(calendars.isEmpty)
+        .accessibilityLabel("Calendar")
+        .accessibilityValue(selected?.name ?? "Choose a calendar")
+    }
+}

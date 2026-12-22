@@ -126,11 +126,14 @@ private struct QuickAddField: NSViewRepresentable {
             switch selector {
             case #selector(NSResponder.insertNewline(_:)): screen.commitQuickAdd(openEditor: false)
             case #selector(NSResponder.cancelOperation(_:)): screen.quickAdd = nil
-            case #selector(NSResponder.insertTab(_:)) where screen.quickAdd?.asking != nil: screen.chooseGuest()
+            case #selector(NSResponder.insertTab(_:)):
+                if screen.quickAdd?.asking != nil { screen.chooseGuest() }
+                else { return screen.quickAdd?.pickCalendarRow(in: screen.model.calendars) == true }
             case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)):
-                guard var q = screen.quickAdd, let guest = q.asking else { return false }
+                guard var q = screen.quickAdd else { return false }
                 let step = selector == #selector(NSResponder.moveUp(_:)) ? -1 : 1
-                q.choice = min(max(q.choice + step, 0), guest.candidates.count)
+                if let guest = q.asking { q.choice = min(max(q.choice + step, 0), guest.candidates.count) }
+                else if !q.moveCalendarRow(by: step, in: screen.model.calendars) { return false }
                 screen.quickAdd = q
             default: return false
             }
@@ -164,8 +167,12 @@ struct QuickAddPanel: View {
                 if let src = q.source, !src.found.isEmpty { Divider(); foundTimes(src) }
                 if let r = q.result {
                     Divider()
-                    preview(q.previewed ?? r, source: q.source)
+                    let target = screen.model.quickAddCalendar(for: q)
+                    let pending = q.hasCalendarRequest && target == nil
+                    let choices = q.calendarChoices(in: screen.model.calendars)
+                    preview(q.previewed ?? r, source: q.source, target: target)
                     if let g = q.asking { Divider(); chooser(g, choice: q.choice) }
+                    else if !choices.isEmpty { Divider(); calendarChooser(choices, row: q.calendarRow) }
                     Divider()
                     HStack(spacing: 14) {
                         Spacer()
@@ -175,6 +182,7 @@ struct QuickAddPanel: View {
                         .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Theme.ink)
                         DarkButton(title: "Add", key: "↩") { screen.commitQuickAdd(openEditor: false) }
                     }
+                    .disabled(pending).opacity(pending ? 0.5 : 1)
                     .padding(.horizontal, 12).frame(height: 50)
                 }
             }
@@ -214,9 +222,8 @@ struct QuickAddPanel: View {
         return "\(day) · \(f.part ?? f.start.formatted(date: .omitted, time: .shortened))"
     }
 
-    private func preview(_ r: QuickAdd.Result, source: EmailSource? = nil) -> some View {
+    private func preview(_ r: QuickAdd.Result, source: EmailSource?, target: CalendarInfo?) -> some View {
         let model = screen.model
-        let cal = model.quickAddCalendar(named: r.calendar)
         return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 8) {
             row("Title") { Text(r.title.isEmpty ? "New event" : r.title).fontWeight(.semibold) }
             row("When") { when(r) }
@@ -246,17 +253,12 @@ struct QuickAddPanel: View {
                 }
             }
             if source?.messageId != nil { row("Notes") { Text("Links back to this conversation").foregroundStyle(Theme.secondary) } }
-            if let cal {
-                row("Calendar") {
-                    HStack(spacing: 6) {
-                        RoundedRectangle(cornerRadius: 2).fill(CalendarStyle.color(cal.color)).frame(width: 9, height: 9)
-                        Text(cal.name)
-                        if let a = r.alert { Text("· alert \(Int(a / 60)) min before").foregroundStyle(Theme.secondary) }
-                        if r.recurrence != nil { Text("· repeats").foregroundStyle(Theme.secondary) }
-                    }
+            row("Calendar") {
+                HStack(spacing: 6) {
+                    QuickAddCalendarMenu(calendars: model.calendars, selected: target) { screen.quickAdd?.chooseCalendar($0) }
+                    if let a = r.alert { Text("· alert \(Int(a / 60)) min before").foregroundStyle(Theme.secondary) }
+                    if r.recurrence != nil { Text("· repeats").foregroundStyle(Theme.secondary) }
                 }
-            } else {
-                row("Calendar") { Text("Choose a calendar").foregroundStyle(Theme.secondary) }
             }
         }
         .font(.system(size: 13))
@@ -294,6 +296,31 @@ struct QuickAddPanel: View {
             Text(label).foregroundStyle(Theme.secondary).gridColumnAlignment(.leading)
             value()
         }
+    }
+
+    private func calendarChooser(_ choices: [CalendarInfo], row: Int) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Which calendar?").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.secondary)
+                .padding(.horizontal, 16).padding(.top, 10)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(Array(choices.enumerated()), id: \.element.href) { i, calendar in
+                            option(i == row, key: "Tab") {
+                                Circle().fill(CalendarText.color(calendar.color)).frame(width: 9, height: 9)
+                                Text(calendar.name)
+                            } action: {
+                                screen.quickAdd?.chooseCalendar(calendar)
+                            }
+                            .id(i)
+                        }
+                    }
+                }
+                .frame(height: CGFloat(min(choices.count, 5) * 32))
+                .onChange(of: row) { _, next in proxy.scrollTo(next) }
+            }
+        }
+        .padding(.bottom, 8)
     }
 
     private func chooser(_ g: QuickAdd.Guest, choice: Int) -> some View {

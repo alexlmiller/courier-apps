@@ -37,6 +37,61 @@ import Testing
         try await window.model.context.close()
     }
 
+    @Test func inlineAppointmentCarriesTheSelectedMessageAndCalendarIntoTheEditor() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let window = try await calendarWindow()
+        let model = window.model, screen = window.calendar
+        model.selection = "mock-thread-4"
+        for _ in 0..<200 where model.messages.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let message = try #require(model.messages.first)
+        try #require(message.messageId != nil && message.messageId != model.messages.last?.messageId)
+        let link = try #require(model.appointment(in: message) { screen.openQuickAdd(from: $0, title: $1) })
+        let start = try #require(Calendar.current.date(byAdding: .day, value: 2, to: Date()))
+        let found = EmailTimes.Found(start: start, part: nil, phrase: EmailTimes.phrase(start, relativeTo: Date()),
+                                     sentence: "How about then?", author: nil, sent: link.sent)
+        link.open(found)
+        #expect(screen.quickAdd?.source?.found.first?.author == "Dana")
+        #expect(screen.quickAddEvent?.emailLink == message.messageId)
+        #expect(screen.quickAdd?.source?.replyEmailId == message.id)
+        #expect(model.replyDraft(messageId: screen.quickAdd?.source?.replyEmailId)?.replyOf == message.id)
+        #expect(screen.quickAddEvent?.guests.isEmpty == true)
+        screen.quickAdd?.text += " /f"
+        screen.readQuickAdd()
+        let choices = try #require(screen.quickAdd?.calendarChoices(in: model.calendars))
+        try #require(choices.count == 2)
+        #expect(screen.quickAdd?.moveCalendarRow(by: 1, in: model.calendars) == true)
+        #expect(!screen.commitQuickAdd(openEditor: false))
+        #expect(screen.editor == nil && screen.quickAdd?.calendarHref == choices[1].href)
+        #expect(screen.commitQuickAdd(openEditor: true))
+        #expect(screen.editor?.calendar == choices[1].href)
+        #expect(screen.editor?.fields.emailLink == message.messageId)
+        screen.editor = nil
+        model.selection = nil
+        link.open(found)
+        #expect(screen.quickAdd == nil)
+        model.stop()
+        try await model.context.close()
+    }
+
+    @Test func stripAndMessageLinkBothStartWithNoGuests() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let window = try await calendarWindow()
+        let model = window.model
+        model.selection = "mock-thread-7"
+        for _ in 0..<200 where model.messages.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let proposal = try #require(model.firstAppointment(now: .distantPast))
+        let message = try #require(model.messages.last)
+        #expect(proposal.source.replyEmailId == message.id)
+        #expect(proposal.source.messageId == message.messageId)
+        #expect(proposal.source.literalTitle == proposal.title)
+        #expect(proposal.source.guests.isEmpty)
+        #expect(model.threadForEvent()?.guests.isEmpty == false)
+        window.calendar.openQuickAdd(from: proposal.source, title: proposal.title)
+        #expect(window.calendar.quickAdd?.result?.guests.isEmpty == true)
+        model.stop()
+        try await model.context.close()
+    }
+
     @Test func drawnRangePreviewsAndOpensInTheEditorWithTheChosenCalendar() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let window = try await calendarWindow()

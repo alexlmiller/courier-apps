@@ -12,7 +12,7 @@ extension AccountModel {
 
     public func quickAddParser(now: Date = Date()) -> QuickAdd {
         let ctx = context
-        return QuickAdd(now: now, settings: calendarSettings.quickAdd) { text in
+        return QuickAdd(now: now, settings: calendarSettings.quickAdd, calendarNames: calendars.map(\.name)) { text in
             ctx.suggestRecipients(matching: text, limit: 5).map { QuickAdd.Contact(name: $0.name, email: $0.email) }
         }
     }
@@ -67,16 +67,20 @@ extension AccountModel {
         }
     }
 
+    static func proposalAuthor(_ m: MessageSummary, me: Set<String>) -> String? {
+        guard !m.from.contains(where: { me.contains($0.email.lowercased()) }) else { return nil }
+        return m.from.first.map { $0.name?.split(separator: " ").first.map(String.init) ?? $0.email }
+    }
+
     /// The open thread read for an event (`B`, spec "Event from an email"): the times proposed in it, everyone else on
     /// it, its subject without "Re:", and the newest message's Message-ID for the event's link back. Nil with no thread.
     public func threadForEvent(now: Date = Date()) -> (found: [EmailTimes.Found], guests: [QuickAdd.Contact], title: String, messageId: String?)? {
         let shown = messages.filter { !$0.isDraft }
         guard let last = shown.last else { return nil }
         let me = myAddresses
-        func mine(_ m: MessageSummary) -> Bool { m.from.contains { me.contains($0.email.lowercased()) } }
         let texts = shown.map { m in
             EmailTimes.Message(text: bodies[m.id]?.text ?? m.preview, sent: m.receivedAt,
-                               author: mine(m) ? nil : m.from.first.map { $0.name?.split(separator: " ").first.map(String.init) ?? $0.email })
+                               author: Self.proposalAuthor(m, me: me))
         }
         var seen = Set<String>(), guests: [QuickAdd.Contact] = []
         for m in shown {
@@ -99,7 +103,7 @@ extension AccountModel {
             guard let gap = freeStretch(f.start, end, atLeast: length) else { return (f, "busy", false) }
             var moved = f
             moved.start = gap.start
-            moved.phrase = EmailTimes.phrase(gap.start)
+            moved.phrase = EmailTimes.phrase(gap.start, relativeTo: Date())
             if gap.start == f.start && gap.end == end { return (moved, "free", true) }
             let t = DateIntervalFormatter()
             t.dateStyle = .none

@@ -12,7 +12,7 @@ typealias PlatformViewRepresentable = UIViewRepresentable
 /// Renders one message body, which is hostile input (design.md "Reading"). The work app's `MailWebView` (its
 /// UI.swift), behind one representable for both platforms: JavaScript off, a CSP first in every document, a
 /// compiled content rule list or plain text, a non-persistent data store of its own, `baseURL` nil, only the view's
-/// own navigation, links through `Links`, and courier's two scripts in their own content world. The view is as
+/// own navigation, links through `Links`, and courier's scripts in their own content world. The view is as
 /// tall as its content, so the conversation scrolls, not the message.
 @MainActor
 extension EnvironmentValues {
@@ -32,6 +32,13 @@ public struct MailWebView: PlatformViewRepresentable {
     /// How much larger the page is drawn for the iPhone's text size setting (`MailDocument.zoomed`).
     var textZoom: CGFloat = 1
     let onWhite: Bool
+    private var appointment: EmailAppointment?
+
+    func linkAppointments(_ info: EmailAppointment?) -> Self {
+        var copy = self
+        copy.appointment = info
+        return copy
+    }
 
     /// Compiled rule lists by mode. A view whose list is missing shows its message as text until it compiles.
     static var rules: [RemoteContent.Mode: WKContentRuleList] = [:]
@@ -165,10 +172,12 @@ public struct MailWebView: PlatformViewRepresentable {
         if context.coordinator.parent.onWhite != onWhite {
             Self.setAppearance(of: view, onWhite: onWhite)
         }
+        let previous = context.coordinator.parent.appointment
         context.coordinator.parent = self
         context.coordinator.select(highlight, in: view)
         // A new text size lays the page out again from its own scale.
-        guard context.coordinator.loaded != document || context.coordinator.textZoom != textZoom else { return }
+        guard context.coordinator.loaded != document || context.coordinator.textZoom != textZoom
+            || previous?.id != appointment?.id || previous?.sent != appointment?.sent else { return }
         context.coordinator.load(document, into: view)
     }
 
@@ -213,6 +222,7 @@ public struct MailWebView: PlatformViewRepresentable {
         private var remeasure: DispatchWorkItem?
         /// True from our own `loadHTMLString` until WebKit asks about it: the only navigation ever allowed.
         private var ownLoad = false
+        private var appointments: AppointmentLinks?
         private var waiting: NSObjectProtocol?
         /// The view's configuration has this mode's rule list. It may have compiled after the view was made.
         var ruleAttached = false
@@ -275,6 +285,7 @@ public struct MailWebView: PlatformViewRepresentable {
         }
 
         private func open(_ document: String, in view: WKWebView) {
+            appointments = nil
             view.stopLoading()
             ownLoad = true
             view.loadHTMLString(MailDocument.zoomed(document, by: textZoom), baseURL: nil)
@@ -292,6 +303,11 @@ public struct MailWebView: PlatformViewRepresentable {
                             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
             if action.navigationType == .linkActivated {
                 if let url = action.request.url {
+                    if action.sourceFrame.isMainFrame, let found = appointments?.target(url) {
+                        decisionHandler(.cancel)
+                        parent.appointment?.open(found)
+                        return
+                    }
                     switch Links.action(url) {
                     case .browser(let u): Self.openInBrowser(u)
                     case .compose(let u): MailWebView.onMailto?(u)
@@ -318,6 +334,10 @@ public struct MailWebView: PlatformViewRepresentable {
 
         public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             webView.evaluateJavaScript(Coordinator.linkTitles, in: nil, in: Coordinator.world, completionHandler: nil)
+            if let info = parent.appointment {
+                appointments = AppointmentLinks()
+                appointments?.decorate(webView, sent: info.sent)
+            }
             finished = true
             selected = nil
             select(parent.highlight, in: webView)

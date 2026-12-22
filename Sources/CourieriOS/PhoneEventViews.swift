@@ -239,6 +239,10 @@ struct PhoneQuickAdd: View {
 
     var body: some View {
         let q = cal.quickAdd ?? QuickAddState()
+        let target = cal.model.quickAddCalendar(for: q)
+        let pending = q.hasCalendarRequest && target == nil
+        let canAdd = !pending && q.event != nil
+        let choices = q.calendarChoices(in: cal.model.calendars)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("New event").scaledFont(13).foregroundStyle(Theme.secondary)
@@ -247,36 +251,38 @@ struct PhoneQuickAdd: View {
             }
             .padding(.top, 6)
             ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-            ZStack(alignment: .topLeading) {
-                if let r = q.result, r.text == q.text {
-                    Text(CalendarText.tinted(r)).scaledFont(22).foregroundStyle(.clear).padding(.top, 0.5)
+                VStack(alignment: .leading, spacing: 12) {
+                    ZStack(alignment: .topLeading) {
+                        if let r = q.result, r.text == q.text {
+                            Text(CalendarText.tinted(r)).scaledFont(22).foregroundStyle(.clear).padding(.top, 0.5)
+                        }
+                        TextField("Lunch with Sam fri 1pm", text: Binding(get: { cal.quickAdd?.text ?? "" }, set: { cal.quickAdd?.text = $0; cal.readQuickAdd() }),
+                                  axis: .vertical)
+                            .scaledFont(22)
+                            .focused($typing)
+                            .submitLabel(.done)
+                            .onSubmit { if canAdd { cal.addQuickAdd() } }
+                    }
+                    if let r = q.result {
+                        if !choices.isEmpty { calendarChooser(choices) }
+                        card(q.previewed ?? r, target: target)
+                        if let g = q.asking { chooser(g) }
+                        chips(r)
+                    }
                 }
-                TextField("Lunch with Sam fri 1pm", text: Binding(get: { cal.quickAdd?.text ?? "" }, set: { cal.quickAdd?.text = $0; cal.readQuickAdd() }),
-                          axis: .vertical)
-                    .scaledFont(22)
-                    .focused($typing)
-                    .submitLabel(.done)
-                    .onSubmit { if q.event != nil { cal.addQuickAdd() } }
-            }
-            if let r = q.result {
-                card(q.previewed ?? r)
-                if let g = q.asking { chooser(g) }
-                chips(r)
-            }
-            }
             }
             .scrollDismissesKeyboard(.never)
             HStack {
-                Button("More details") { cal.quickAddDetails() }.scaledFont(16).foregroundStyle(Theme.accent)
+                Button("More details") { cal.quickAddDetails() }.scaledFont(16).foregroundStyle(pending ? Theme.tertiary : Theme.accent)
+                    .disabled(pending)
                 Spacer()
                 Button { cal.addQuickAdd() } label: {
-                    Text("Add event").scaledFont(16, weight: .semibold).foregroundStyle(q.event == nil ? Theme.tertiary : Theme.onPrimary)
+                    Text("Add event").scaledFont(16, weight: .semibold).foregroundStyle(canAdd ? Theme.onPrimary : Theme.tertiary)
                         .padding(.horizontal, 26).padding(.vertical, 8).frame(minHeight: 46)
-                        .background(q.event == nil ? Theme.fill : Theme.primary, in: Capsule())
+                        .background(canAdd ? Theme.primary : Theme.fill, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(q.event == nil)
+                .disabled(!canAdd)
             }
             .padding(.bottom, 10)
         }
@@ -290,9 +296,8 @@ struct PhoneQuickAdd: View {
         }
     }
 
-    private func card(_ r: QuickAdd.Result) -> some View {
+    private func card(_ r: QuickAdd.Result, target: CalendarInfo?) -> some View {
         let model = cal.model
-        let target = model.quickAddCalendar(named: r.calendar)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(r.title.isEmpty ? "New event" : r.title).scaledFont(17, weight: .semibold).foregroundStyle(Theme.ink)
@@ -313,14 +318,10 @@ struct PhoneQuickAdd: View {
                         .scaledFont(13).foregroundStyle(Theme.secondary)
                 }
             }
-            if let target {
-                cardRow(nil, color: CalendarText.color(target.color)) {
-                    Text(target.name)
-                    if let a = r.alert { Text("· alert \(Int(a / 60)) min before").scaledFont(13).foregroundStyle(Theme.secondary) }
-                    if r.recurrence != nil { Text("· repeats").scaledFont(13).foregroundStyle(Theme.secondary) }
-                }
-            } else {
-                cardRow("calendar") { Text("Choose a calendar").foregroundStyle(Theme.secondary) }
+            cardRow(nil) {
+                QuickAddCalendarMenu(calendars: model.calendars, selected: target) { cal.quickAdd?.chooseCalendar($0) }
+                if let a = r.alert { Text("· alert \(Int(a / 60)) min before").scaledFont(13).foregroundStyle(Theme.secondary) }
+                if r.recurrence != nil { Text("· repeats").scaledFont(13).foregroundStyle(Theme.secondary) }
             }
             if r.problem == nil, let s = r.start, let e = r.end, !r.isAllDay {
                 let busy = cal.model.busy(s, e)
@@ -338,16 +339,34 @@ struct PhoneQuickAdd: View {
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.hairline))
     }
 
-    private func cardRow<V: View>(_ icon: String?, color: Color? = nil, @ViewBuilder _ content: () -> V) -> some View {
+    private func cardRow<V: View>(_ icon: String?, @ViewBuilder _ content: () -> V) -> some View {
         VStack(spacing: 0) {
             Divider()
             HStack(spacing: 10) {
                 if let icon { Image(systemName: icon).scaledFont(15).frame(width: 20) }
-                else if let color { Circle().fill(color).frame(width: 9, height: 9).frame(width: 20) }
                 HStack(spacing: 4) { content() }.scaledFont(15).foregroundStyle(Theme.ink).lineLimit(1)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 14).padding(.vertical, 11)
+        }
+    }
+
+    private func calendarChooser(_ choices: [CalendarInfo]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Which calendar?").scaledFont(13, weight: .semibold).foregroundStyle(Theme.secondary)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 12, alignment: .leading)], spacing: 0) {
+                ForEach(choices) { calendar in
+                    Button { cal.quickAdd?.chooseCalendar(calendar) } label: {
+                        HStack(spacing: 8) {
+                            Circle().fill(CalendarText.color(calendar.color)).frame(width: 9, height: 9)
+                            Text(calendar.name).scaledFont(15).foregroundStyle(Theme.ink)
+                            Spacer()
+                        }
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         }
     }
 
@@ -556,8 +575,7 @@ struct PhoneEventEditor: View {
     }
 }
 
-/// Under a thread that proposes a time (spec "Invitation and event from an email"): the first time found, whether
-/// The user is free then, and Add event, which opens quick add written from the thread.
+/// Offer the same draft as tapping the proposed time in its message.
 struct FoundTimeStrip: View {
     let model: AccountModel
     let add: (EmailSource, String) -> Void
@@ -597,9 +615,7 @@ struct FoundTimeStrip: View {
     }
 
     private func read() {
-        guard let t = model.threadForEvent(), !t.found.isEmpty else { found = nil; return }
-        let checked = model.checkFound(t.found, length: TimeInterval(model.calendarSettings.defaultLength * 60))
-        found = (EmailSource(found: checked.map(\.found), notes: checked.map { ($0.note, $0.free) }, guests: t.guests, messageId: t.messageId), t.title)
+        found = model.firstAppointment()
     }
 
     /// "you are free", "overlaps Standup", "free 11 AM – 2 PM".

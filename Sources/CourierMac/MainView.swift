@@ -575,7 +575,10 @@ struct MainView: View {
             .padding(.leading, 30).padding(.trailing, 32).padding(.top, 58).frame(height: 98, alignment: .top)
             VStack(spacing: 0) {
                 if window.cursor.find != nil { FindBar(window: window, model: model) }
-                ThreadDetailView(model: model, cursor: window.cursor, footer: AnyView(threadFooter), scrollToFooter: replyScroll)
+                ThreadDetailView(model: model, cursor: window.cursor, footer: AnyView(threadFooter), scrollToFooter: replyScroll) { source, title in
+                    guard app.current === model, window.owner === model else { return }
+                    window.calendar.openQuickAdd(from: source, title: title)
+                }
             }
             // With a reply popped out at the lower right, the bar moves to the column's left edge (R2MacReply).
             .overlay(alignment: .bottom) {

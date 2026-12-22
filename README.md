@@ -23,6 +23,10 @@ Choose **Settings → Calendar → Default Calendar** to set where new events an
 imports go. The choice syncs between Mac and iPhone for that account. You can
 pick a different calendar for any event or import.
 
+Click or tap an underlined time in an email to draft an event without inviting
+anyone. In Quick Add, choose a calendar in the preview or type its name, like
+`/team personal`. If several match, pick one. On Mac, use ↑ or ↓ and Tab.
+
 Drop an `.ics` file onto the calendar, or choose **Import Calendar File** from File
 on Mac or Calendars on iPhone. In iPhone Files, use **Share → Courier**. Review the
 events and choose a calendar before importing personal copies without guests or
