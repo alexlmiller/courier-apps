@@ -18,6 +18,10 @@ public struct ThreadRowView: View, Equatable {
     /// The Mac's select circle sits over the unread dot (the hovered or picked row).
     public let hidesDot: Bool
     private let attention: SharedRowAttention?
+    private let snooze: SnoozedThread?
+    private let isSnoozedView: Bool
+    private let sentOpened: Bool
+    private let unsnoozeModel: AccountModel?
 
     public init(row: ThreadSummary, terms: [String] = [], hidesTrailing: Bool = false, hidesDot: Bool = false, model: AccountModel? = nil) {
         self.row = row
@@ -27,6 +31,18 @@ public struct ThreadRowView: View, Equatable {
         if let model, model.record.isShared {
             attention = SharedRowAttention(model: model, threadId: row.id)
         } else { attention = nil }
+        snooze = model?.activeSnooze(for: row.id)
+        let snoozedList = model?.selectedMailbox == .role("snoozed")
+        isSnoozedView = snoozedList
+        sentOpened = model?.selectedMailbox == .role("sent") && model?.isSentThreadOpened(row.id) == true
+        unsnoozeModel = snoozedList ? model : nil
+    }
+
+    nonisolated public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row && lhs.terms == rhs.terms && lhs.hidesTrailing == rhs.hidesTrailing
+            && lhs.hidesDot == rhs.hidesDot && lhs.attention == rhs.attention
+            && lhs.snooze == rhs.snooze && lhs.isSnoozedView == rhs.isSnoozedView
+            && lhs.sentOpened == rhs.sentOpened && lhs.unsnoozeModel === rhs.unsnoozeModel
     }
 
     private func marked(_ s: String) -> AttributedString {
@@ -49,13 +65,36 @@ public struct ThreadRowView: View, Equatable {
         // preview in gray, one quiet note, the date. Semibold marks unread; nothing is blue.
         HStack(spacing: 0) {
             Circle().fill(unread && !hidesDot ? Theme.unreadDot : .clear).frame(width: 5, height: 5).frame(width: 16, alignment: .leading)
-            Text(sender).fontWeight(unread ? .semibold : .regular).lineLimit(1)
-                .padding(.trailing, 16)
-                .frame(width: 208, alignment: .leading)
+            HStack(spacing: 5) {
+                Text(marked(sender)).fontWeight(unread ? .semibold : .regular).lineLimit(1)
+                if row.messageCount > 1 {
+                    Text("\(row.messageCount)").scaledFont(11).foregroundStyle(Theme.tertiary).monospacedDigit()
+                }
+            }
+            .padding(.trailing, 16)
+            .frame(width: 208, alignment: .leading)
             Text("\(Text(marked(subject)).fontWeight(unread ? .semibold : .regular).foregroundStyle(Theme.ink))  \(Text(marked(row.preview)).foregroundStyle(Theme.secondary))")
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let attention { attention.scaledFont(12).padding(.leading, 10) }
+            if let snooze {
+                HStack(spacing: 4) {
+                    Image(systemName: snooze.remindOnly ? "bell" : "clock")
+                    Text(RowDate.format(snooze.until))
+                }
+                .scaledFont(11.5, weight: .medium)
+                .foregroundStyle(Theme.warning)
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .background(Theme.warning.opacity(0.12), in: Capsule())
+                .padding(.leading, 8)
+            }
+            if isSnoozedView, !hidesTrailing, let unsnoozeModel {
+                Button("Unsnooze") { unsnoozeModel.unsnooze([row.id]) }
+                    .buttonStyle(.plain)
+                    .scaledFont(11.5, weight: .medium)
+                    .foregroundStyle(Theme.accent)
+                    .padding(.leading, 8)
+            }
             if !hidesTrailing {
                 marks.scaledFont(12).padding(.leading, 12)
                 Text(RowDate.format(row.latestAt)).scaledFont(12).foregroundStyle(Theme.secondary)
@@ -74,9 +113,22 @@ public struct ThreadRowView: View, Equatable {
                 .frame(width: 24).padding(.top, 8)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(sender).scaledFont(16, weight: unread ? .semibold : .regular).tracking(-0.2).lineLimit(1)
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text(marked(sender)).scaledFont(16, weight: unread ? .semibold : .regular).tracking(-0.2).lineLimit(1)
+                        if row.messageCount > 1 {
+                            Text("\(row.messageCount)").scaledFont(12).foregroundStyle(Theme.tertiary).monospacedDigit()
+                        }
+                    }
                     Spacer(minLength: 4)
                     if let attention { attention.scaledFont(12) }
+                    if let snooze {
+                        HStack(spacing: 3) {
+                            Image(systemName: snooze.remindOnly ? "bell" : "clock")
+                            Text(RowDate.format(snooze.until))
+                        }
+                        .scaledFont(11.5, weight: .medium)
+                        .foregroundStyle(Theme.warning)
+                    }
                     marks.scaledFont(12)
                     Text(RowDate.format(row.latestAt)).scaledFont(13).foregroundStyle(Theme.secondary)
                 }
@@ -94,11 +146,12 @@ public struct ThreadRowView: View, Equatable {
         #endif
     }
 
-    /// What the row knows beyond its text: a draft, a star, an attachment.
+    /// What the row knows beyond its text: a draft, read receipt, a star, an attachment.
     @ViewBuilder private var marks: some View {
         HStack(spacing: 6) {
             // One quiet gray note per row, the same on both (mail-refresh.md "Row status").
             if row.hasDraft { Text("Draft").foregroundStyle(Theme.secondary) }
+            if sentOpened { DoubleCheck() }
             if row.flagged { Image(systemName: "star.fill").foregroundStyle(Theme.tertiary) }
             if row.hasAttachment { Image(systemName: "paperclip").foregroundStyle(Theme.tertiary) }
         }
@@ -178,10 +231,13 @@ public struct ThreadDetailView: View {
     let scrollToFooter: Int
 
     let appointment: ((EmailSource, String) -> Void)?
+    let onOpenCalendar: ((CalendarItem) -> Void)?
 
     public init(model: AccountModel, cursor: ThreadCursor? = nil, footer: AnyView? = nil, scrollToFooter: Int = 0,
-                appointment: ((EmailSource, String) -> Void)? = nil) {
+                appointment: ((EmailSource, String) -> Void)? = nil,
+                onOpenCalendar: ((CalendarItem) -> Void)? = nil) {
         self.appointment = appointment
+        self.onOpenCalendar = onOpenCalendar
         self.model = model
         self.cursor = cursor
         self.footer = footer
@@ -231,6 +287,10 @@ public struct ThreadDetailView: View {
                            let threadId = model.messages.first?.threadId {
                             SharedThreadNotes(model: model, threadId: threadId).id([model.id, threadId])
                         }
+                        if model.supportsThreadNotes, !model.record.isShared,
+                           let threadId = model.messages.first?.threadId {
+                            PersonalThreadNotes(model: model).id("notes-\(model.id)-\(threadId)")
+                        }
                         if let last = model.messages.last, code != nil || last.loginLink != nil {
                             KeyFactsStrip(code: code, probableCode: last.isProbableCode, loginLink: last.loginLink,
                                           linkKind: last.loginLinkKind, probableLink: last.isProbableLoginLink) {
@@ -238,7 +298,7 @@ public struct ThreadDetailView: View {
                             }
                         }
                         if let invite = model.shownInvitation {
-                            InvitationCard(invitation: invite, model: model)
+                            InvitationCard(invitation: invite, model: model, onOpenCalendar: onOpenCalendar)
                         }
                         // Load Images shows once, on the newest open message that has blocked images.
                         let stripId = model.messages.last {
@@ -247,10 +307,21 @@ public struct ThreadDetailView: View {
                         let openCount = model.messages.count { Self.isOpen($0, last: $0.id == lastId, toggled: toggled, unread: model.unreadAtOpen) }
                         ForEach(model.messages) { m in
                             let open = Self.isOpen(m, last: m.id == lastId, toggled: toggled, unread: model.unreadAtOpen)
+                            let verifiedSender = (m.dmarc?.lowercased() == "pass" && m.from.count == 1) ? m.from.first : nil
+                            let canAlwaysLoad = verifiedSender.map { !model.alwaysLoadsImages($0.email) } ?? false
                             MessageView(message: m, content: model.bodies[m.id], images: model.showsImages(m.id), open: open,
                                         current: m.id == (cursor == nil ? lastId : selectedId), selectable: cursor != nil && openCount > 1, me: me,
                                         ownSent: !m.replyTo.isEmpty && model.isOwnSent(m), blocked: m.id == stripId,
-                                        loadImages: { [ids = model.imageBlockedIds] in model.loadImages(ids) }, unsubscribe: unsubscribe,
+                                        loadImages: { [ids = model.imageBlockedIds] in model.loadImages(ids) },
+                                        alwaysLoadImages: canAlwaysLoad ? verifiedSender.map { addr in
+                                            {
+                                                model.setAlwaysLoadImages(addr.email, true)
+                                                model.loadImages([m.id])
+                                            }
+                                        } : nil,
+                                        alwaysLoadSender: canAlwaysLoad ? verifiedSender?.displayName : nil,
+                                        resolvedHTML: { model.resolvedInlineHTML($0, emailId: m.id) },
+                                        unsubscribe: unsubscribe,
                                         oneClick: { await model.context.unsubscribe(emailId: m.id) },
                                         opened: model.readStatus[m.id], opensLine: model.readStatus[m.id] != nil || model.trackedSends[m.id] != nil,
                                         stopTracking: model.trackedSends[m.id] == nil ? nil : { model.stopTracking(m.id) },
@@ -276,7 +347,13 @@ public struct ThreadDetailView: View {
                                 }
                             }
                             .id(m.id)
-                            .environment(\.findHighlight, cursor.flatMap { $0.found == m.id ? $0.find : nil })
+                            .environment(\.findHighlight, cursor?.find)
+                            .environment(\.findActiveIndex, cursor.flatMap { $0.found == m.id ? $0.findOccurrence : nil })
+                            .environment(\.findReportCount, { count in
+                                if let cursor, cursor.findCounts[m.id] != count {
+                                    cursor.findCounts[m.id] = count
+                                }
+                            })
                         }
                     }
                     // Outside the lazy stack, so a reply being written is never unloaded while it scrolls.
@@ -296,6 +373,12 @@ public struct ThreadDetailView: View {
                 // The subject and messages fade softly under the top bar, as the inbox rows do under its title,
                 // instead of meeting a hard line there.
                 .scrollEdgeEffectStyle(.soft, for: .top)
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: cursor?.step) { _, step in
+                    if case .find(let delta) = step?.kind {
+                        runFind(delta, proxy: proxy, lastId: lastId)
+                    }
+                }
                 #endif
                 .modifier(AttachmentPresenter(model: model))
                 #if os(macOS)
@@ -321,6 +404,8 @@ public struct ThreadDetailView: View {
                     cursor?.message = nil
                     cursor?.find = nil
                     cursor?.found = nil
+                    cursor?.findOccurrence = 0
+                    cursor?.findCounts = [:]
                     let firstOpen = model.messages.first { Self.isOpen($0, last: $0.id == lastId, toggled: [:], unread: model.unreadAtOpen) }
                     settling = false
                     if let firstOpen, firstOpen.id != model.messages.first?.id, scrollToFooter == 0 {
@@ -374,16 +459,7 @@ public struct ThreadDetailView: View {
             let anyClosed = model.messages.contains { !Self.isOpen($0, last: $0.id == lastId, toggled: toggled, unread: model.unreadAtOpen) }
             for m in model.messages { toggled[m.id] = anyClosed || m.id == lastId }
         case .find(let delta):
-            let hits = Self.findMatches(model, cursor?.find)
-            guard !hits.isEmpty else { cursor?.found = nil; return }
-            let i = cursor?.found.flatMap { hits.firstIndex(of: $0) }
-            let next = i.map { hits[(($0 + delta) % hits.count + hits.count) % hits.count] } ?? hits[0]
-            cursor?.found = next
-            cursor?.message = next
-            if let m = model.messages.first(where: { $0.id == next }), !Self.isOpen(m, last: next == lastId, toggled: toggled, unread: model.unreadAtOpen) {
-                toggled[next] = true
-            }
-            withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(next, anchor: .top) }
+            runFind(delta, proxy: proxy, lastId: lastId)
         }
     }
     /// Scrolls the inline reply composer into view once it mounts and again after message bodies finish sizing.
@@ -404,6 +480,42 @@ public struct ThreadDetailView: View {
     }
     #endif
 
+    private func runFind(_ delta: Int, proxy: ScrollViewProxy, lastId: String?) {
+        let hits = Self.findMatches(model, cursor?.find)
+        guard !hits.isEmpty else {
+            cursor?.found = nil
+            cursor?.findOccurrence = 0
+            return
+        }
+        let currentId = cursor?.found
+        let currentCount = currentId.flatMap { cursor?.findCounts[$0] }.map { max($0, 1) } ?? 1
+        let currentOcc = cursor?.findOccurrence ?? 0
+        let nextMessage: String
+        let nextOccurrence: Int
+        if delta == 0 || currentId == nil || !hits.contains(currentId!) {
+            nextMessage = hits[0]
+            nextOccurrence = 0
+        } else if delta > 0 && currentOcc + 1 < currentCount {
+            nextMessage = currentId!
+            nextOccurrence = currentOcc + 1
+        } else if delta < 0 && currentOcc > 0 {
+            nextMessage = currentId!
+            nextOccurrence = currentOcc - 1
+        } else {
+            let i = hits.firstIndex(of: currentId!) ?? 0
+            nextMessage = hits[((i + delta) % hits.count + hits.count) % hits.count]
+            let targetCount = max(cursor?.findCounts[nextMessage] ?? 1, 1)
+            nextOccurrence = delta < 0 ? targetCount - 1 : 0
+        }
+        cursor?.found = nextMessage
+        cursor?.findOccurrence = nextOccurrence
+        cursor?.message = nextMessage
+        if let m = model.messages.first(where: { $0.id == nextMessage }), !Self.isOpen(m, last: nextMessage == lastId, toggled: toggled, unread: model.unreadAtOpen) {
+            toggled[nextMessage] = true
+        }
+        withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(nextMessage, anchor: .top) }
+    }
+
     private static let top = "thread-top"
     private static let footer = "thread-footer"
     /// The most a thread may scroll to its open message before it shows from the top instead.
@@ -417,12 +529,18 @@ public struct ThreadDetailView: View {
 
     @ViewBuilder private var header: some View {
         let subject = model.messages.first?.subject ?? ""
+        let activeSnooze = model.messages.first.flatMap { model.activeSnooze(for: $0.threadId) }
         #if os(macOS)
-        HStack(alignment: .center, spacing: 10) {
-            Text(subject.isEmpty ? "(no subject)" : subject)
-                .scaledFont(Theme.current == .vellum ? 26 : 22, weight: .semibold, design: Theme.titleDesign).tracking(-0.2)
-                .textSelection(.enabled)
-            ForEach(model.threadLabels, id: \.self) { LabelChip(name: $0) }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 10) {
+                Text(subject.isEmpty ? "(no subject)" : subject)
+                    .scaledFont(Theme.current == .vellum ? 26 : 22, weight: .semibold, design: Theme.titleDesign).tracking(-0.2)
+                    .textSelection(.enabled)
+                ForEach(model.threadLabels, id: \.self) { LabelChip(name: $0) }
+            }
+            if let activeSnooze {
+                snoozeBanner(activeSnooze)
+            }
         }
         .padding(.top, 8).padding(.bottom, 14)
         #else
@@ -433,9 +551,33 @@ public struct ThreadDetailView: View {
             if !model.threadLabels.isEmpty {
                 Text(model.threadLabels.joined(separator: " · ")).scaledFont(13).foregroundStyle(Theme.secondary)
             }
+            if let activeSnooze {
+                snoozeBanner(activeSnooze).padding(.top, 2)
+            }
         }
         .padding(.horizontal, 24).padding(.top, 4).padding(.bottom, 14)
         #endif
+    }
+
+    private func snoozeBanner(_ snooze: SnoozedThread) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: snooze.remindOnly ? "bell" : "clock")
+                .scaledFont(12)
+                .foregroundStyle(Theme.warning)
+            Text(snooze.remindOnly
+                 ? "Reminder \(RowDate.when(snooze.until))"
+                 : "Snoozed until \(RowDate.when(snooze.until))")
+                .scaledFont(12.5, weight: .medium)
+                .foregroundStyle(Theme.ink)
+            Button(snooze.remindOnly ? "Clear" : "Unsnooze") {
+                model.unsnooze([snooze.id])
+            }
+            .buttonStyle(.plain)
+            .scaledFont(12, weight: .semibold)
+            .foregroundStyle(Theme.accent)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 4)
+        .background(Theme.warning.opacity(0.12), in: Capsule())
     }
 
     private func unsubscribe(_ u: Unsubscribe) {
@@ -537,8 +679,12 @@ public final class ThreadCursor {
     public var message: String?
     /// Find in conversation (`⌘F`): what is looked for, nil while the find bar is closed.
     public var find: String?
-    /// The matching message the find is on, its text selected.
+    /// The matching message the find is on, its text highlighted.
     public var found: String?
+    /// 0-based match index inside `found`.
+    public var findOccurrence = 0
+    /// Reported DOM match counts per message id for `find`.
+    public var findCounts: [String: Int] = [:]
     public private(set) var step: Step?
     private var count = 0
 
@@ -547,6 +693,155 @@ public final class ThreadCursor {
     public func send(_ kind: Step.Kind) {
         count += 1
         step = Step(id: count, kind: kind)
+    }
+
+    public func totalFindMatches(in hitIds: [String]) -> Int {
+        hitIds.reduce(0) { $0 + max(findCounts[$1] ?? 1, 1) }
+    }
+
+    public func currentFindOrdinal(in hitIds: [String]) -> Int? {
+        guard let found, let index = hitIds.firstIndex(of: found) else { return nil }
+        let before = hitIds[..<index].reduce(0) { $0 + max(findCounts[$1] ?? 1, 1) }
+        let inCurrent = min(findOccurrence, max((findCounts[found] ?? 1) - 1, 0))
+        return before + inCurrent + 1
+    }
+}
+
+/// Inline personal notes for a thread (`ThreadNote`), shown when the server advertises `thread-notes`.
+struct PersonalThreadNotes: View {
+    let model: AccountModel
+    @State private var adding = false
+    @State private var draftBody = ""
+    @State private var editingId: String?
+    @State private var editBody = ""
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "note.text").scaledFont(12).foregroundStyle(Theme.secondary)
+                Text("Note").scaledFont(12.5, weight: .semibold).foregroundStyle(Theme.ink)
+                Spacer()
+                if !adding {
+                    Button(model.threadNotes.isEmpty ? "Add note" : "New note") {
+                        draftBody = ""
+                        adding = true
+                    }
+                    .buttonStyle(.plain)
+                    .scaledFont(12, weight: .medium)
+                    .foregroundStyle(Theme.accent)
+                }
+            }
+            ForEach(model.threadNotes) { note in
+                if editingId == note.id {
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextField("Edit note", text: $editBody, axis: .vertical)
+                            .lineLimit(1...6).textFieldStyle(.plain).scaledFont(13.5)
+                            .padding(8).background(Theme.card, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.edge))
+                        HStack {
+                            Spacer()
+                            Button("Cancel") { editingId = nil }.buttonStyle(.plain).scaledFont(12).foregroundStyle(Theme.secondary)
+                            Button("Save") { saveEdit(note.id) }
+                                .buttonStyle(PrimaryButtonStyle())
+                                .disabled(busy || editBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                } else {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(verbatim: note.body)
+                            .scaledFont(13.5).foregroundStyle(Theme.ink)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button {
+                            editBody = note.body
+                            editingId = note.id
+                        } label: {
+                            Image(systemName: "pencil").scaledFont(11).foregroundStyle(Theme.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Edit note")
+                        Button { delete(note.id) } label: {
+                            Image(systemName: "trash").scaledFont(11).foregroundStyle(Theme.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Delete note")
+                    }
+                    .padding(8)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+            if adding {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("Private note on this conversation", text: $draftBody, axis: .vertical)
+                        .lineLimit(1...6).textFieldStyle(.plain).scaledFont(13.5)
+                        .padding(8).background(Theme.card, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.edge))
+                    HStack {
+                        Spacer()
+                        Button("Cancel") { adding = false; draftBody = "" }
+                            .buttonStyle(.plain).scaledFont(12).foregroundStyle(Theme.secondary)
+                        Button("Save") { create() }
+                            .buttonStyle(PrimaryButtonStyle())
+                            .disabled(busy || draftBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+            if let error {
+                Text(error).scaledFont(12).foregroundStyle(Theme.danger)
+            }
+        }
+        .padding(12)
+        .background(Theme.fill, in: RoundedRectangle(cornerRadius: 10))
+        #if os(iOS)
+        .padding(.horizontal, 20)
+        #endif
+    }
+
+    private func create() {
+        let body = draftBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty, !busy else { return }
+        busy = true; error = nil
+        Task {
+            defer { busy = false }
+            do {
+                try await model.createThreadNote(body: body)
+                draftBody = ""
+                adding = false
+            } catch {
+                self.error = "Couldn’t save note."
+            }
+        }
+    }
+
+    private func saveEdit(_ id: String) {
+        let body = editBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty, !busy else { return }
+        busy = true; error = nil
+        Task {
+            defer { busy = false }
+            do {
+                try await model.updateThreadNote(id: id, body: body)
+                editingId = nil
+            } catch {
+                self.error = "Couldn’t update note."
+            }
+        }
+    }
+
+    private func delete(_ id: String) {
+        guard !busy else { return }
+        busy = true; error = nil
+        Task {
+            defer { busy = false }
+            do {
+                try await model.deleteThreadNote(id: id)
+            } catch {
+                self.error = "Couldn’t delete note."
+            }
+        }
     }
 }
 
@@ -612,6 +907,9 @@ struct MessageView<Files: View>: View {
     /// Remote images are blocked in this message and can be loaded.
     var blocked = false
     var loadImages: () -> Void = {}
+    var alwaysLoadImages: (() -> Void)? = nil
+    var alwaysLoadSender: String? = nil
+    var resolvedHTML: ((String) -> String)? = nil
     var unsubscribe: (Unsubscribe) -> Void = { _ in }
     var oneClick: () async -> UnsubscribeResult = { .unavailable }
     /// Its opens, when it was sent tracked and opened; `opensLine`: it was sent tracked, so the collapsed opens line
@@ -686,9 +984,10 @@ struct MessageView<Files: View>: View {
         let expanded = !canFold || showsFullMessage
         let onWhite = original || (reading.designedHistory && expanded && originalPick == nil)
         let shown = reading.visible(expanded: expanded)
+        let renderedHTML = reading.isHTML ? (resolvedHTML?(shown) ?? shown) : shown
         let mode: RemoteContent.Mode = images ? .images : .none
         let document = reading.isHTML
-            ? MailDocument.html(shown, mode: mode, original: onWhite, designed: reading.designed || (reading.designedHistory && expanded))
+            ? MailDocument.html(renderedHTML, mode: mode, original: onWhite, designed: reading.designed || (reading.designedHistory && expanded))
             : MailDocument.text(shown)
         let placeholder = reading.isHTML ? message.preview : String(shown.prefix(20_000))
         let key = message.id + (onWhite ? "#original" : "") + (expanded ? "" : "#folded")
@@ -840,7 +1139,16 @@ struct MessageView<Files: View>: View {
                     .buttonStyle(.plain)
                 }
             }
-            if blocked { imagesStrip }
+            if blocked {
+                imagesStrip
+            } else if message.dmarc?.lowercased() == "fail" {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.shield").foregroundStyle(Theme.warning)
+                    Text("Sender authentication failed").foregroundStyle(Theme.warning)
+                    Spacer()
+                }
+                .scaledFont(12)
+            }
             if let reading {
                 page(reading)
             } else {
@@ -933,11 +1241,20 @@ struct MessageView<Files: View>: View {
             #if os(macOS)
             Text(verified ? "Images not loaded ·" : "Sender unverified ·").foregroundStyle(Theme.secondary)
             Button("Load images", action: loadImages).buttonStyle(.plain).foregroundStyle(Theme.accent).help("⇧L")
+            if verified, let alwaysLoadImages, let senderName = alwaysLoadSender {
+                Text("·").foregroundStyle(Theme.secondary)
+                Button("Always load from \(senderName)", action: alwaysLoadImages)
+                    .buttonStyle(.plain).foregroundStyle(Theme.accent).lineLimit(1)
+            }
             Spacer()
             #else
             Text(verified ? "Remote images not loaded" : "Sender unverified").foregroundStyle(Theme.secondary)
             Text("·").foregroundStyle(Theme.secondary)
             Button("Load images", action: loadImages).buttonStyle(.plain).foregroundStyle(Theme.accent).fontWeight(.medium)
+            if verified, let alwaysLoadImages {
+                Text("·").foregroundStyle(Theme.secondary)
+                Button("Always", action: alwaysLoadImages).buttonStyle(.plain).foregroundStyle(Theme.accent).fontWeight(.medium)
+            }
             Spacer()
             #endif
         }
@@ -1010,42 +1327,81 @@ struct BodyFont: ViewModifier {
 public struct UndoToast: View {
     @Environment(AppState.self) private var app
     let model: AccountModel
+    @State private var dismissedKey: String?
+    @State private var dragY: CGFloat = 0
 
     public init(model: AccountModel) { self.model = model }
 
-    public var body: some View {
-        Group {
-            if let pending = model.undoSend {
-                bar("Sending…", action: "Undo") { app.undoSend(pending, in: model) }
-            } else if model.sendingFromComposer {
-                bar("Sending…")
-            } else if let problem = model.sendProblem {
-                bar(problem, dismiss: { model.sendProblem = nil })
-            } else if let t = model.calendarToast {
-                bar(t, action: "Undo") { Task { await model.undoCalendar() } }
-            } else if model.discardedDraft != nil {
-                bar("Draft deleted", action: "Undo") { if let d = model.restoreDiscardedDraft() { app.edit(d, in: model) } }
-            } else if let t = model.toast {
-                bar(t.threadIds.count == 1 ? t.label : "\(t.label): \(t.threadIds.count) conversations", action: "Undo") {
-                    [shown = model.toast] in model.undo(shown)
-                }
-            } else if let e = model.lastError, app.composerSession?.model !== model {
-                // The composer shows its own errors beside what they are about.
-                bar(e, action: "Retry", run: { model.retry() }, dismiss: { model.lastError = nil })
-            } else if let n = model.notice {
-                bar(n)
-            }
-        }
-        .animation(.snappy, value: model.undoSend?.id)
-        .animation(.snappy, value: model.calendarToast)
-        .animation(.snappy, value: model.discardedDraft?.id)
-        .animation(.snappy, value: model.toast?.id)
-        .animation(.snappy, value: model.lastError)
-        .animation(.snappy, value: model.notice)
+    private var activeKey: String? {
+        if let pending = model.undoSend { return "send:\(pending.id)" }
+        if model.sendingFromComposer { return "sending" }
+        if let problem = model.sendProblem { return "problem:\(problem)" }
+        if let t = model.calendarToast { return "cal:\(t)" }
+        if let d = model.discardedDraft { return "draft:\(d.id)" }
+        if let t = model.toast { return "toast:\(t.id)" }
+        if let e = model.lastError, app.composerSession?.model !== model { return "err:\(e)" }
+        if let n = model.notice { return "notice:\(n)" }
+        return nil
     }
 
-    private func bar(_ text: String, action: String? = nil, run: @escaping () -> Void = {}, dismiss: (() -> Void)? = nil) -> some View {
+    public var body: some View {
+        let key = activeKey
+        Group {
+            if let key, key != dismissedKey {
+                if let pending = model.undoSend {
+                    bar("Sending…", action: "Undo", countdown: Double(max(model.undoSendSeconds, 1)), key: key) {
+                        #if os(iOS)
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        #endif
+                        app.undoSend(pending, in: model)
+                    }
+                } else if model.sendingFromComposer {
+                    bar("Sending…", key: key)
+                } else if let problem = model.sendProblem {
+                    bar(problem, dismiss: { model.sendProblem = nil }, key: key)
+                } else if let t = model.calendarToast {
+                    bar(t, action: "Undo", countdown: 5, key: key) {
+                        #if os(iOS)
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        #endif
+                        Task { await model.undoCalendar() }
+                    }
+                } else if model.discardedDraft != nil {
+                    bar("Draft deleted", action: "Undo", countdown: 8, key: key) {
+                        #if os(iOS)
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        #endif
+                        if let d = model.restoreDiscardedDraft() { app.edit(d, in: model) }
+                    }
+                } else if let t = model.toast {
+                    bar(t.threadIds.count == 1 ? t.label : "\(t.label): \(t.threadIds.count) conversations", action: "Undo", countdown: 8, key: key) { [shown = model.toast] in
+                        #if os(iOS)
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        #endif
+                        model.undo(shown)
+                    }
+                } else if let e = model.lastError, app.composerSession?.model !== model {
+                    // The composer shows its own errors beside what they are about.
+                    bar(e, action: "Retry", dismiss: { model.lastError = nil }, key: key) { model.retry() }
+                } else if let n = model.notice {
+                    bar(n, key: key)
+                }
+            }
+        }
+        .onChange(of: key) { _, next in
+            if next != dismissedKey { dismissedKey = nil }
+            dragY = 0
+        }
+        .animation(.snappy, value: key)
+        .animation(.snappy, value: dismissedKey)
+    }
+
+    private func bar(_ text: String, action: String? = nil, dismiss: (() -> Void)? = nil, countdown: Double? = nil, key: String, run: @escaping () -> Void = {}) -> some View {
         HStack(spacing: 8) {
+            if let countdown {
+                ToastCountdownRing(duration: countdown)
+                    .id(key)
+            }
             Text(text).foregroundStyle(Theme.onStrip).lineLimit(2).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
             if let action {
@@ -1068,7 +1424,7 @@ public struct UndoToast: View {
             }
         }
         .scaledFont(15)
-        .padding(.leading, 20).padding(.trailing, action == nil ? 20 : 10).padding(.vertical, 4)
+        .padding(.leading, countdown == nil ? 20 : 14).padding(.trailing, action == nil ? 20 : 10).padding(.vertical, 4)
         .frame(minHeight: 52)
         #if os(macOS)
         .frame(minWidth: 320, maxWidth: 460)
@@ -1076,6 +1432,51 @@ public struct UndoToast: View {
         .stripSurface(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
+        #if os(iOS)
+        .offset(y: max(0, dragY))
+        .opacity(Double(max(0.25, 1 - max(0, dragY) / 80)))
+        .gesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { value in
+                    if value.translation.height > 0 { dragY = value.translation.height }
+                }
+                .onEnded { value in
+                    if value.translation.height > 28 || value.predictedEndTranslation.height > 56 {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        if let dismiss { dismiss() }
+                        dismissedKey = key
+                        dragY = 0
+                    } else {
+                        withAnimation(.snappy) { dragY = 0 }
+                    }
+                }
+        )
+        #endif
         .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+}
+
+/// Subtle circular countdown indicator inside timed Undo toasts.
+private struct ToastCountdownRing: View {
+    let duration: Double
+    @State private var remaining: CGFloat = 1
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(Theme.stripSecondary.opacity(0.32), lineWidth: 2)
+            Circle()
+                .trim(from: 0, to: remaining)
+                .stroke(Theme.stripAction, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 15, height: 15)
+        .accessibilityHidden(true)
+        .onAppear {
+            remaining = 1
+            withAnimation(.linear(duration: max(0.5, duration))) {
+                remaining = 0
+            }
+        }
     }
 }

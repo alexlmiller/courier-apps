@@ -249,18 +249,58 @@ struct MeetingLinkTests {
         )
         #expect(opened == [meet])
 
-        // Other meeting link -> opens HTTPS directly without probing Zoom or Meet.
+        // Microsoft Teams installed -> opens msteams:// directly; not installed -> falls back to HTTPS.
+        opened = []
+        MeetingLink.open(
+            teams,
+            schemes: [.desktop, .mobile],
+            canOpen: { $0.scheme == "msteams" },
+            launch: { opened.append($0); return true }
+        )
+        #expect(opened.map(\.scheme) == ["msteams"])
+
+        opened = []
+        MeetingLink.open(
+            teams,
+            schemes: [.desktop, .mobile],
+            canOpen: { _ in false },
+            launch: { opened.append($0); return true }
+        )
+        #expect(opened == [teams])
+
+        // Webex installed -> opens webex:// directly; not installed -> falls back to HTTPS.
+        let webex = try #require(URL(string: "https://acme.webex.com/meet/alex"))
+        opened = []
+        MeetingLink.open(
+            webex,
+            schemes: [.desktop, .mobile],
+            canOpen: { $0.scheme == "webex" },
+            launch: { opened.append($0); return true }
+        )
+        #expect(opened.map(\.scheme) == ["webex"])
+
+        opened = []
+        MeetingLink.open(
+            webex,
+            schemes: [.desktop, .mobile],
+            canOpen: { _ in false },
+            launch: { opened.append($0); return true }
+        )
+        #expect(opened == [webex])
+
+        // Other meeting link -> opens HTTPS directly without probing Zoom, Meet, Teams, or Webex.
+        let other = try #require(URL(string: "https://whereby.com/courier-room"))
         opened = []
         var probed = false
         MeetingLink.open(
-            teams,
+            other,
             schemes: [.desktop, .mobile],
             canOpen: { _ in probed = true; return true },
             launch: { opened.append($0); return true },
             openMeetApp: { _ in probed = true; return true }
         )
         #expect(!probed)
-        #expect(opened == [teams])
+        #expect(opened == [other])
 
         // Disallowed scheme -> refused completely.
         let file = try #require(URL(string: "file:///etc/passwd"))

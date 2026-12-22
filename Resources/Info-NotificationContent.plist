@@ -21,8 +21,11 @@
 			<key>UNNotificationExtensionCategory</key>
 			<array>
 				<string>MAIL</string>
+				<string>ORGANIZE</string>
 				<string>SIGN_IN_CODE</string>
+				<string>COPY_ONLY</string>
 				<string>SIGN_IN_LINK</string>
+				<string>LINK_ONLY</string>
 				<string>INVITATION</string>
 				<string>EVENT</string>
 				<string>EVENT_PLACE</string>

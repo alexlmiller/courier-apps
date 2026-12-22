@@ -12,6 +12,16 @@ import UniformTypeIdentifiers
 public final class PhoneRichTextView: UITextView, @preconcurrency NSTextStorageDelegate, UITextViewDelegate, UITextPasteDelegate, RichEditing {
     /// The link button and ⌘K: the composer asks for the address.
     public var linkCommand: (() -> Void)?
+    /// Hardware keyboard ⌘↩ (primary send / send & done).
+    public var sendCommand: (() -> Void)?
+    /// Hardware keyboard ⌘⇧↩ (plain send, keep in inbox).
+    public var sendOnlyCommand: (() -> Void)?
+    /// Hardware keyboard Esc (dismiss/close composer).
+    public var cancelCommand: (() -> Void)?
+    /// Pasted image or file data (`data`, `filename`, `mimeType`).
+    public var onPasteImage: ((Data, String, String) -> Void)?
+    /// Fires when the text view begins editing.
+    public var onBeginEditing: (() -> Void)?
     /// After every change of the text or its formatting.
     public var changed: (() -> Void)?
     var endLine: EndLine?
@@ -20,6 +30,8 @@ public final class PhoneRichTextView: UITextView, @preconcurrency NSTextStorageD
     public var lineHeight: CGFloat { EditorLook.lineHeight }
     private var normalizing = false
     private var laidOutHeight: CGFloat = 0
+    private var appliedScale: CGFloat = 1
+    private var appliedTheme: MailTheme = Theme.current
     private lazy var bar = PhoneFormatBar { [weak self] c in self?.perform(c) }
 
     /// `textScale`: how much the iPhone's text size setting grows body text.
@@ -33,6 +45,8 @@ public final class PhoneRichTextView: UITextView, @preconcurrency NSTextStorageD
         container.lineFragmentPadding = 0
         layout.addTextContainer(container)
         let view = PhoneRichTextView(frame: .zero, textContainer: container)
+        view.appliedScale = textScale
+        view.appliedTheme = Theme.current
         storage.delegate = view
         view.setUp()
         return view
@@ -41,7 +55,10 @@ public final class PhoneRichTextView: UITextView, @preconcurrency NSTextStorageD
     private func setUp() {
         delegate = self
         pasteDelegate = self
-        pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: [UTType.plainText.identifier, UTType.url.identifier])
+        pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: [
+            UTType.plainText.identifier, UTType.url.identifier,
+            UTType.image.identifier, UTType.pdf.identifier,
+        ])
         allowsEditingTextAttributes = true // the edit menu's Bold, Italic and Underline, run as the bar's
         dataDetectorTypes = []
         backgroundColor = .clear
@@ -56,6 +73,63 @@ public final class PhoneRichTextView: UITextView, @preconcurrency NSTextStorageD
         for name in [UIResponder.keyboardDidShowNotification, UIResponder.keyboardDidChangeFrameNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(keyboardSettled), name: name, object: nil)
         }
+    }
+
+    /// Updates fonts, line heights, and theme colors cleanly when Dynamic Type or the active theme changes,
+    /// without resetting selection, undo stack, or typing state.
+    public func applyAppearance(textScale: CGFloat, theme: MailTheme) {
+        let scaleChanged = abs(appliedScale - textScale) > 0.005
+        let themeChanged = appliedTheme != theme
+        guard scaleChanged || themeChanged else { return }
+        appliedScale = textScale
+        appliedTheme = theme
+        EditorLook.scale = textScale
+
+        let savedSelection = selectedRange
+        let currentInline = RichStorage.inline(typingAttributes)
+        let currentBlock = RichStorage.block(typingAttributes)
+
+        font = RichStorage.font([])
+        textColor = EditorLook.text
+        tintColor = EditorLook.accent
+
+        let length = richStorage.length
+        if length > 0 {
+            normalizing = true
+            let whole = NSRange(location: 0, length: length)
+            richStorage.beginEditing()
+            if scaleChanged {
+                richStorage.enumerateAttribute(.courierInline, in: whole) { value, sub, _ in
+                    let style = InlineStyle(rawValue: (value as? NSNumber)?.intValue ?? 0)
+                    richStorage.addAttribute(.font, value: RichStorage.font(style), range: sub)
+                }
+                let text = richStorage.string as NSString
+                var at = 0
+                while at < length {
+                    let p = RichStorage.paragraph(text, at: at)
+                    guard p.length > 0 else { break }
+                    let b = RichStorage.block(richStorage.attributes(at: p.location, effectiveRange: nil))
+                    richStorage.addAttribute(.paragraphStyle, value: RichStorage.paragraphStyle(b), range: p)
+                    at = NSMaxRange(p)
+                }
+            }
+            if themeChanged {
+                richStorage.enumerateAttribute(.courierLink, in: whole) { value, sub, _ in
+                    let color = value == nil ? EditorLook.text : EditorLook.accent
+                    richStorage.addAttribute(.foregroundColor, value: color, range: sub)
+                }
+            }
+            richStorage.endEditing()
+            normalizing = false
+        }
+
+        typingAttributes = RichStorage.attributes(currentInline, currentBlock)
+        if savedSelection.location <= richStorage.length {
+            selectedRange = NSRange(location: savedSelection.location, length: min(savedSelection.length, richStorage.length - savedSelection.location))
+        }
+        bar.refreshTheme()
+        formattingChanged()
+        invalidateIntrinsicContentSize()
     }
 
     // MARK: RichEditing
@@ -252,6 +326,8 @@ public final class PhoneRichTextView: UITextView, @preconcurrency NSTextStorageD
 
     // MARK: UITextViewDelegate
 
+    public func textViewDidBeginEditing(_ textView: UITextView) { onBeginEditing?() }
+
     public func textViewDidChange(_ textView: UITextView) { textChanged() }
 
     public func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
@@ -286,6 +362,8 @@ public final class PhoneRichTextView: UITextView, @preconcurrency NSTextStorageD
         }
         return [
             key("\t", [], "Indent", #selector(tabKey)), key("\t", .shift, "Outdent", #selector(backTabKey)),
+            key("\r", .command, "Send", #selector(sendKey)), key("\r", [.command, .shift], "Send and Keep in Inbox", #selector(sendOnlyKey)),
+            key(UIKeyCommand.inputEscape, [], "Cancel", #selector(cancelKey)),
             key("k", .command, "Add a Link", #selector(linkKey)), key("x", [.command, .shift], "Strikethrough", #selector(strikeKey)),
             key("7", [.command, .shift], "Numbered List", #selector(numberKey)), key("8", [.command, .shift], "Bulleted List", #selector(bulletKey)),
             key("9", [.command, .shift], "Quote", #selector(quoteKey)), key("]", .command, "Indent", #selector(indentKey)),
@@ -295,6 +373,9 @@ public final class PhoneRichTextView: UITextView, @preconcurrency NSTextStorageD
 
     @objc private func tabKey() { if !tabNests(by: 1) { insertText("\t") } }
     @objc private func backTabKey() { _ = tabNests(by: -1) }
+    @objc private func sendKey() { sendCommand?() }
+    @objc private func sendOnlyKey() { sendOnlyCommand?() }
+    @objc private func cancelKey() { cancelCommand?() }
     @objc private func linkKey() { perform(.link) }
     @objc private func strikeKey() { perform(.style(.strike)) }
     @objc private func numberKey() { perform(.list(.number)) }
@@ -309,15 +390,66 @@ public final class PhoneRichTextView: UITextView, @preconcurrency NSTextStorageD
     // UIKit reads the pasteboard for the user's paste: a read of the app's own is refused unless the user allows it
     // each time. Each item comes to `transform` and goes in through `performPasteOf`.
 
-    /// An item as plain text: over selected text, its link's address when it has one; otherwise its text, or the
-    /// address of a link copied with no text (as a share sheet copies one).
+    /// An item as plain text, link, or pasted image/PDF attachment: over selected text, a URL makes a link;
+    /// plain text inserts cleanly; pasted images or PDFs attach via `onPasteImage`.
     public func textPasteConfigurationSupporting(_ s: any UITextPasteConfigurationSupporting, transform item: any UITextPasteItem) {
         let box = PasteItem(item), overText = selectedRange.length > 0
+        let pasteAttachment = onPasteImage
         Task { @MainActor in
             let link = await Self.load(URL.self, box)?.absoluteString
             let text = await Self.load(String.self, box)
-            let chosen = overText && link.flatMap(ComposeLink.pasted) != nil ? link : (text ?? link)
-            if let chosen { box.item.setResult(string: chosen) } else { box.item.setNoResult() }
+            if let chosen = overText && link.flatMap(ComposeLink.pasted) != nil ? link : (text ?? link) {
+                box.item.setResult(string: chosen)
+                return
+            }
+            if let pasteAttachment, let image = await Self.loadImage(box) {
+                pasteAttachment(image.data, image.name, image.mime)
+                box.item.setNoResult()
+                return
+            }
+            if let pasteAttachment, let pdf = await Self.loadPDF(box) {
+                pasteAttachment(pdf.data, pdf.name, "application/pdf")
+                box.item.setNoResult()
+                return
+            }
+            box.item.setNoResult()
+        }
+    }
+
+    private static func loadImage(_ box: PasteItem) async -> (data: Data, name: String, mime: String)? {
+        let provider = box.item.itemProvider
+        guard provider.canLoadObject(ofClass: UIImage.self) else { return nil }
+        let suggested = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return await withCheckedContinuation { c in
+            _ = provider.loadObject(ofClass: UIImage.self) { object, _ in
+                guard let image = object as? UIImage else { return c.resume(returning: nil) }
+                let stamp = Int(Date().timeIntervalSince1970)
+                let base = (suggested?.isEmpty == false ? suggested! : "image-\(stamp)")
+                if let png = image.pngData(), png.count <= 2 * 1024 * 1024 {
+                    let name = base.lowercased().hasSuffix(".png") ? base : "\(base).png"
+                    c.resume(returning: (png, name, "image/png"))
+                } else if let jpg = image.jpegData(compressionQuality: 0.85) {
+                    let name = base.lowercased().hasSuffix(".jpg") || base.lowercased().hasSuffix(".jpeg") ? base : "\(base).jpg"
+                    c.resume(returning: (jpg, name, "image/jpeg"))
+                } else {
+                    c.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private static func loadPDF(_ box: PasteItem) async -> (data: Data, name: String)? {
+        let provider = box.item.itemProvider
+        let id = UTType.pdf.identifier
+        guard provider.hasItemConformingToTypeIdentifier(id) else { return nil }
+        let suggested = provider.suggestedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return await withCheckedContinuation { c in
+            _ = provider.loadDataRepresentation(forTypeIdentifier: id) { data, _ in
+                guard let data, !data.isEmpty else { return c.resume(returning: nil) }
+                let base = (suggested?.isEmpty == false ? suggested! : "document-\(Int(Date().timeIntervalSince1970))")
+                let name = base.lowercased().hasSuffix(".pdf") ? base : "\(base).pdf"
+                c.resume(returning: (data, name))
+            }
         }
     }
 
@@ -342,7 +474,9 @@ public final class PhoneRichTextView: UITextView, @preconcurrency NSTextStorageD
     }
 
     override public func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)) { return isEditable && (UIPasteboard.general.hasStrings || UIPasteboard.general.hasURLs) }
+        if action == #selector(paste(_:)) {
+            return isEditable && (UIPasteboard.general.hasStrings || UIPasteboard.general.hasURLs || (onPasteImage != nil && UIPasteboard.general.hasImages))
+        }
         if action == #selector(pasteAndMatchStyle(_:)) { return false }
         return super.canPerformAction(action, withSender: sender)
     }
@@ -380,8 +514,9 @@ final class PhoneFormatBar: UIInputView {
     /// The text it formats. The keyboard spans the screen, which can be wider than the text, such as the composer
     /// sheet on an open Duo: the bar then lines up with the text rather than the screen's edge.
     weak var host: UIView?
+    private var glassView: UIVisualEffectView!
     private var leading: NSLayoutConstraint!, trailing: NSLayoutConstraint!
-    private static let buttonWidth: CGFloat = 40, spacing: CGFloat = 2
+    private static let buttonWidth: CGFloat = 44, spacing: CGFloat = 2
 
     private struct Item {
         let command: FormatCommand, symbol: String, label: String
@@ -391,7 +526,7 @@ final class PhoneFormatBar: UIInputView {
 
     init(run: @escaping (FormatCommand) -> Void) {
         self.run = run
-        super.init(frame: CGRect(x: 0, y: 0, width: 375, height: 56), inputViewStyle: .default)
+        super.init(frame: CGRect(x: 0, y: 0, width: 375, height: 60), inputViewStyle: .default)
         allowsSelfSizing = true
         backgroundColor = .clear
         stack.axis = .horizontal
@@ -432,13 +567,14 @@ final class PhoneFormatBar: UIInputView {
         stack.addArrangedSubview(spacer)
         stack.addArrangedSubview(more)
         pageWidth = stack.widthAnchor.constraint(greaterThanOrEqualToConstant: 0)
-        // A glass capsule like the keyboard's, tinted so the text behind it doesn't read through.
+        // A glass capsule like the keyboard's, tinted with the active theme's raised surface so text doesn't read through.
         let effect = UIGlassEffect(style: .regular)
-        effect.tintColor = UIColor.systemBackground.withAlphaComponent(0.72)
+        effect.tintColor = UIColor(Theme.raised).withAlphaComponent(0.82)
         let glass = UIVisualEffectView(effect: effect)
         glass.cornerConfiguration = .capsule()
         glass.clipsToBounds = true
         glass.translatesAutoresizingMaskIntoConstraints = false
+        glassView = glass
         let scroll = UIScrollView()
         scroll.showsHorizontalScrollIndicator = false
         scroll.alwaysBounceHorizontal = false
@@ -456,7 +592,7 @@ final class PhoneFormatBar: UIInputView {
             fits,
             glass.topAnchor.constraint(equalTo: topAnchor, constant: 2),
             glass.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-            glass.heightAnchor.constraint(equalToConstant: 46),
+            glass.heightAnchor.constraint(equalToConstant: 50),
             scroll.leadingAnchor.constraint(equalTo: glass.contentView.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: glass.contentView.trailingAnchor),
             scroll.topAnchor.constraint(equalTo: glass.contentView.topAnchor),
@@ -471,16 +607,23 @@ final class PhoneFormatBar: UIInputView {
 
     required init?(coder: NSCoder) { nil }
 
+    func refreshTheme() {
+        let effect = UIGlassEffect(style: .regular)
+        effect.tintColor = UIColor(Theme.raised).withAlphaComponent(0.82)
+        glassView?.effect = effect
+        update()
+    }
+
     private static func button(_ symbol: String, label: String, action: UIAction?) -> UIButton {
         var config = UIButton.Configuration.plain()
         config.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .medium))
-        config.baseForegroundColor = .secondaryLabel
-        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 9, bottom: 8, trailing: 9)
+        config.baseForegroundColor = UIColor(Theme.secondary)
+        config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10)
         let b = UIButton(configuration: config, primaryAction: action)
         b.accessibilityLabel = label
         b.translatesAutoresizingMaskIntoConstraints = false
         b.widthAnchor.constraint(greaterThanOrEqualToConstant: buttonWidth).isActive = true
-        b.heightAnchor.constraint(equalToConstant: 38).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 44).isActive = true
         return b
     }
 
@@ -529,7 +672,7 @@ final class PhoneFormatBar: UIInputView {
     private func update() {
         func paint(_ b: UIButton, on: Bool) {
             var config = b.configuration ?? .plain()
-            config.baseForegroundColor = on ? EditorLook.accent : .secondaryLabel
+            config.baseForegroundColor = on ? EditorLook.accent : UIColor(Theme.secondary)
             config.background.backgroundColor = on ? EditorLook.accent.withAlphaComponent(0.14) : .clear
             config.background.cornerRadius = 8
             b.configuration = config

@@ -105,6 +105,14 @@ public struct QuickAddState {
         if asking == nil { choice = 0 }
     }
 
+    /// Re-parses the line treating `token` as literal title text (accumulating with any already restored tokens).
+    public mutating func restore(_ token: QuickAdd.Token, using parser: QuickAdd) {
+        guard let current = result, current.text == text else { return }
+        var kept = current.keptAsTitle
+        if !kept.contains(token.range) { kept.append(token.range) }
+        read(parser, keepingAsTitle: kept)
+    }
+
     /// The event the line makes, when it makes one, with the email it came from.
     public var event: EventFields? {
         guard var f = previewed.flatMap({ EventFields($0) }) else { return nil }

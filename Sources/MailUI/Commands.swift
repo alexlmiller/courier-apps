@@ -114,15 +114,15 @@ public enum Commands {
                 if let id = model.newestTrackedSend { model.stopTracking(id) }
             },
             Command("go.done", "Go to Done", keys: "G E", icon: "archivebox") { model.selectedMailbox = .role("archive") },
+            Command("go.snoozed", "Go to Snoozed", keys: "G H", icon: "clock", enabled: model.canSnooze,
+                    keywords: ["snooze", "later", "reminders"]) { model.selectedMailbox = .role("snoozed") },
             Command("go.trash", "Go to Trash", icon: "trash") { model.selectedMailbox = .role("trash") },
             Command("go.spam", "Go to Spam", icon: "xmark.bin", enabled: model.hasJunk) { model.selectedMailbox = .role("junk") },
         ]
-        #if os(iOS)
         if let id = model.selection, model.offers(.remind, for: id) {
-            list.append(Command("remind", RowAction.remind.title(), icon: RowAction.remind.icon(),
+            list.append(Command("remind", RowAction.remind.title(), keys: "H", icon: RowAction.remind.icon(),
                                 keywords: ["snooze", "later", "defer"]) { model.run(.remind, on: [id]) })
         }
-        #endif
         for t in ReminderTime.allCases {
             list.append(Command("remind.\(t.rawValue)", "Remind Me \(t.title) If No Reply", icon: "bell", enabled: model.canRemindIfNoReply,
                                 keywords: ["follow up", "nudge", "snooze", "no reply"]) { model.remindIfNoReply(t) })
@@ -143,7 +143,12 @@ public enum Commands {
                 model.deleteDraft(d)
             })
         }
-        list.append(Command("sync", "Sync Now", icon: "arrow.clockwise") { app.reconnectAll() })
+        list.append(Command("sync", "Sync Now", keys: "⇧⌘R", icon: "arrow.clockwise",
+                            keywords: ["refresh", "reload", "fetch"]) { app.refreshAll() })
+        list.append(Command("theme", Theme.current == .vellum ? "Switch Theme to Clean" : "Switch Theme to Vellum",
+                            icon: "paintpalette", keywords: ["theme", "appearance", "vellum", "clean"]) {
+            Theme.toggle()
+        })
         if Device.name != "iPhone" {
             let compact = app.density == .compact
             list.append(Command("density", compact ? "Comfortable Rows" : "Compact Rows", icon: "line.3.horizontal",
@@ -237,19 +242,40 @@ public enum Commands {
         return list.first { $0.keys == keys && $0.enabled }
     }
 
-    /// How well `query` matches a command: 0 its title starts with the first word, 1 a title word does, 2 the title
-    /// holds every word, 3 only with its keywords; nil for no match or a disabled command.
+    /// How well `query` matches a command:
+    /// 0: title starts with the first word (and title holds every word)
+    /// 1: a word in the title starts with the first word (and title holds every word)
+    /// 2: title holds every word
+    /// 3: title + keywords hold every word
+    /// 4: fuzzy subsequence match on title (e.g. "gti" -> "Go to Inbox", "snz" -> "Snooze")
+    /// nil for no match or a disabled command.
     public static func tier(_ c: Command, _ query: String) -> Int? {
         let words = query.lowercased().split(separator: " ").map(String.init)
         guard c.enabled, !words.isEmpty else { return nil }
         let t = c.title.lowercased()
-        guard words.allSatisfy(t.contains) else {
-            let k = c.keywords.joined(separator: " ").lowercased()
-            return words.allSatisfy({ t.contains($0) || k.contains($0) }) ? 3 : nil
+        if words.allSatisfy(t.contains) {
+            if t.hasPrefix(words[0]) { return 0 }
+            if t.split(separator: " ").contains(where: { $0.hasPrefix(words[0]) }) { return 1 }
+            return 2
         }
-        if t.hasPrefix(words[0]) { return 0 }
-        if t.split(separator: " ").contains(where: { $0.hasPrefix(words[0]) }) { return 1 }
-        return 2
+        let k = c.keywords.joined(separator: " ").lowercased()
+        if words.allSatisfy({ t.contains($0) || k.contains($0) }) { return 3 }
+        let collapsed = words.joined()
+        if collapsed.count >= 2, Self.isSubsequence(collapsed, of: t) { return 4 }
+        return nil
+    }
+
+    /// True when every character of `needle` appears in `haystack` in order (case-insensitive).
+    public nonisolated static func isSubsequence(_ needle: String, of haystack: String) -> Bool {
+        guard !needle.isEmpty else { return true }
+        var nIdx = needle.startIndex
+        for ch in haystack {
+            if ch == needle[nIdx] {
+                nIdx = needle.index(after: nIdx)
+                if nIdx == needle.endIndex { return true }
+            }
+        }
+        return false
     }
 
     /// The one likely action for what was typed in the iPhone's search and command field: a command whose title
@@ -334,6 +360,11 @@ public struct CommandPalette: View {
                 .onChange(of: query) { chosen = self.shown.first?.id }
                 .onKeyPress(.downArrow) { step(1, shown); return .handled }
                 .onKeyPress(.upArrow) { step(-1, shown); return .handled }
+                .onKeyPress(characters: CharacterSet(charactersIn: "nNpP")) { press in
+                    guard press.modifiers.contains(.control) else { return .ignored }
+                    step(press.characters.lowercased() == "n" ? 1 : -1, shown)
+                    return .handled
+                }
                 .onKeyPress(.escape) { close(); return .handled }
                 .onKeyPress(.tab) {
                     guard let c = current(shown), let tab = c.tab else { return .ignored }
@@ -353,8 +384,7 @@ public struct CommandPalette: View {
                             }
                             HStack(spacing: 10) {
                                 Image(systemName: c.icon).frame(width: 16).foregroundStyle(Theme.secondary)
-                                (Text(c.title).foregroundStyle(Theme.ink)
-                                 + Text(c.detail.map { " · \($0)" } ?? "").foregroundStyle(Theme.secondary))
+                                Text("\(Text(c.title).foregroundStyle(Theme.ink))\(Text(c.detail.map { " · \($0)" } ?? "").foregroundStyle(Theme.secondary))")
                                     .lineLimit(Self.titleLines)
                                 Spacer()
                                 if showsKeys, c.tab != nil, c.id == current(shown)?.id {

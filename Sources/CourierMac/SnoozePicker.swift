@@ -37,6 +37,22 @@ struct SnoozePicker: View {
                     .onChange(of: query) { chosen = 0 }
                     .onKeyPress(.downArrow) { chosen = min(chosen + 1, max(choices.count - 1, 0)); return .handled }
                     .onKeyPress(.upArrow) { chosen = max(chosen - 1, 0); return .handled }
+                    .onKeyPress(characters: CharacterSet(charactersIn: "nNpP")) { press in
+                        guard press.modifiers.contains(.control) else { return .ignored }
+                        if press.characters.lowercased() == "n" {
+                            chosen = min(chosen + 1, max(choices.count - 1, 0))
+                        } else {
+                            chosen = max(chosen - 1, 0)
+                        }
+                        return .handled
+                    }
+                    .onKeyPress(characters: CharacterSet(charactersIn: "1234")) { press in
+                        guard query.isEmpty, press.modifiers.isEmpty,
+                              let digit = Int(press.characters),
+                              choices.indices.contains(digit - 1) else { return .ignored }
+                        choose(digit - 1, choices)
+                        return .handled
+                    }
                     .onKeyPress(.escape) { close(); return .handled }
             }
             .padding(14)
@@ -44,6 +60,9 @@ struct SnoozePicker: View {
             VStack(spacing: 0) {
                 ForEach(Array(choices.enumerated()), id: \.element.id) { i, c in
                     HStack(spacing: 10) {
+                        if query.isEmpty && i < 4 {
+                            ButtonKey("\(i + 1)")
+                        }
                         Text(c.title)
                         Spacer()
                         Text(c.date.formatted(Self.when(c.date))).foregroundStyle(Theme.secondary)

@@ -4,7 +4,7 @@ import GRDB
 /// First sync, delta sync and reconcile (design.md "Sync, the outbox and sending").
 extension AccountContext {
     static let pageSize = 200
-    static let changeTypes = ["Mailbox", "Identity", "Email", "EmailSubmission", "TrackingEvent"]
+    static let changeTypes = ["Mailbox", "Identity", "Email", "EmailSubmission", "TrackingEvent", "Snooze"]
 
     // MARK: First sync
 
@@ -166,6 +166,7 @@ extension AccountContext {
         let session = try await client.sessionIfNeeded()
         if !session.mailAccountHas(Capability.submission) { pending.removeAll { $0 == "Identity" || $0 == "EmailSubmission" } }
         if !session.mailAccountHas(Capability.tracking) { pending.removeAll { $0 == "TrackingEvent" } }
+        if !session.mailAccountHas(Capability.snooze) { pending.removeAll { $0 == "Snooze" } }
         let acct: JSONValue = .string(try await client.accountId())
         let triage = session.mailAccountHas(Capability.triage)
         // Created and updated ids each go into one `/get`.
@@ -258,6 +259,7 @@ extension AccountContext {
         let identities = type == "Identity" ? try created.decode(GetDTO<IdentityDTO>.self).list + updated.decode(GetDTO<IdentityDTO>.self).list : []
         let submissions = type == "EmailSubmission" ? try created.decode(GetDTO<SubmissionDTO>.self).list + updated.decode(GetDTO<SubmissionDTO>.self).list : []
         let events = type == "TrackingEvent" ? try created.decode(GetDTO<TrackingEventDTO>.self).list + updated.decode(GetDTO<TrackingEventDTO>.self).list : []
+        let snoozes = type == "Snooze" ? try created.decode(GetDTO<SnoozeDTO>.self).list + updated.decode(GetDTO<SnoozeDTO>.self).list : []
         let newEmails = type == "Email" ? try created.decode(GetDTO<EmailDTO>.self).list : []
         let changedEmails = type == "Email" ? try updated.decode(GetDTO<EmailDTO>.self).list : []
         var lanesMoved = false
@@ -282,6 +284,14 @@ extension AccountContext {
             case "TrackingEvent":
                 for e in events { try db.upsertTrackingEvent(e) }
                 for id in changes.destroyed { try db.execute(sql: "DELETE FROM tracking_event WHERE id = ?", arguments: [id]) }
+            case "Snooze":
+                for s in snoozes {
+                    try db.upsertSnooze(s)
+                    threads.insert(s.threadId)
+                }
+                for id in changes.destroyed {
+                    if let t = try db.deleteSnooze(id: id) { threads.insert(t) }
+                }
             case "Email":
                 // Server values are written first, then pending local commands on top (design.md
                 // "Optimistic actions"), so mail never visibly comes back.
@@ -325,7 +335,8 @@ extension AccountContext {
         let g = b.add("\(type)/get", ["accountId": acct, "ids": nil])
         let result = try await client.call(b).result(g)
         let state = result["state"]?.string
-        try mail.write { db in
+        let changedThreads: Set<String> = try mail.write { db in
+            var threads = Set<String>()
             switch type {
             case "Mailbox":
                 let list = try result.decode(GetDTO<MailboxDTO>.self).list
@@ -338,12 +349,26 @@ extension AccountContext {
                 try db.execute(sql: "DELETE FROM identity")
                 for i in list { try db.upsertIdentity(i) }
                 if try db.identityAddresses() != before { try db.rebuildLanes() }
+            case "Snooze":
+                let list = try result.decode(GetDTO<SnoozeDTO>.self).list
+                let existing = try String.fetchAll(db, sql: "SELECT thread_id FROM snooze")
+                threads.formUnion(existing)
+                try db.execute(sql: "DELETE FROM snooze")
+                for s in list {
+                    try db.upsertSnooze(s)
+                    threads.insert(s.threadId)
+                }
             default: break
             }
             try db.setMeta(MetaKey.state(type), state)
+            return threads
         }
-        emit(type == "Mailbox" ? .mailboxesChanged : type == "Identity" ? .identitiesChanged : .sendsChanged)
-        if type == "Mailbox" || type == "Identity" { emit(.lanesChanged) }
+        if type == "Snooze" {
+            if !changedThreads.isEmpty { emit(.threadsChanged(changedThreads)) }
+        } else {
+            emit(type == "Mailbox" ? .mailboxesChanged : type == "Identity" ? .identitiesChanged : .sendsChanged)
+            if type == "Mailbox" || type == "Identity" { emit(.lanesChanged) }
+        }
     }
 
     /// Lists every submission again: ids from `EmailSubmission/query` a page at a time, fetched in chunks of the

@@ -14,14 +14,27 @@ typealias PlatformViewRepresentable = UIViewRepresentable
 /// compiled content rule list or plain text, a non-persistent data store of its own, `baseURL` nil, only the view's
 /// own navigation, links through `Links`, and courier's scripts in their own content world. The view is as
 /// tall as its content, so the conversation scrolls, not the message.
+private struct FindReportCountKey: EnvironmentKey {
+    static let defaultValue: (@Sendable @MainActor (Int) -> Void)? = nil
+}
+
 @MainActor
 extension EnvironmentValues {
-    /// Find in conversation: the text to select in this message's page.
+    /// Find in conversation: the text to highlight in this message's page.
     @Entry var findHighlight: String? = nil
+    /// Find in conversation: 0-based active match occurrence inside this message, or nil if another message is active.
+    @Entry var findActiveIndex: Int? = nil
+    /// Find in conversation: reports how many occurrences of `findHighlight` matched in this message's DOM.
+    var findReportCount: (@Sendable @MainActor (Int) -> Void)? {
+        get { self[FindReportCountKey.self] }
+        set { self[FindReportCountKey.self] = newValue }
+    }
 }
 
 public struct MailWebView: PlatformViewRepresentable {
     @Environment(\.findHighlight) private var highlight
+    @Environment(\.findActiveIndex) private var findActiveIndex
+    @Environment(\.findReportCount) private var findReportCount
     let document: String
     let mode: RemoteContent.Mode
     /// What the measured height is remembered under, so a reopened message lays out without a jump.
@@ -50,6 +63,18 @@ public struct MailWebView: PlatformViewRepresentable {
     static let maxHeight: CGFloat = 60_000, minZoom: CGFloat = 0.6
     /// A mailto: link was clicked: the app opens a draft (never another mail program, never a send).
     public static var onMailto: ((URL) -> Void)?
+    /// Hovered link URL on macOS (nil when pointer leaves a link), for instant bottom-left URL preview.
+    public static var onHoverLink: ((String?) -> Void)?
+
+    #if os(macOS)
+    @MainActor private final class HoverHandler: NSObject, WKScriptMessageHandler {
+        static let shared = HoverHandler()
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            let href = (message.body as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            MailWebView.onHoverLink?(href.isEmpty ? nil : href)
+        }
+    }
+    #endif
 
     public init(document: String, mode: RemoteContent.Mode, heightKey: String, height: Binding<CGFloat>, ready: Binding<Bool> = .constant(true),
                 textZoom: CGFloat = 1, onWhite: Bool = false) {
@@ -108,7 +133,11 @@ public struct MailWebView: PlatformViewRepresentable {
         if let list = rules[mode] { config.userContentController.add(list) }
         config.userContentController.addUserScript(WKUserScript(source: Coordinator.linkTitles, injectionTime: .atDocumentEnd,
                                                                 forMainFrameOnly: true, in: Coordinator.world))
-        #if os(iOS)
+        #if os(macOS)
+        config.userContentController.add(HoverHandler.shared, contentWorld: Coordinator.world, name: "courierHover")
+        config.userContentController.addUserScript(WKUserScript(source: Coordinator.hoverScript, injectionTime: .atDocumentEnd,
+                                                                forMainFrameOnly: true, in: Coordinator.world))
+        #else
         config.dataDetectorTypes = []
         #endif
         return config
@@ -174,9 +203,11 @@ public struct MailWebView: PlatformViewRepresentable {
         }
         let previous = context.coordinator.parent.appointment
         context.coordinator.parent = self
-        context.coordinator.select(highlight, in: view)
-        // A new text size lays the page out again from its own scale.
+        context.coordinator.select(highlight, activeIndex: findActiveIndex, in: view)
+        // A new text size or theme lays the page out again.
+        let currentTheme = Theme.current
         guard context.coordinator.loaded != document || context.coordinator.textZoom != textZoom
+            || context.coordinator.loadedTheme != currentTheme
             || previous?.id != appointment?.id || previous?.sent != appointment?.sent else { return }
         context.coordinator.load(document, into: view)
     }
@@ -215,6 +246,7 @@ public struct MailWebView: PlatformViewRepresentable {
     @MainActor public final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var parent: MailWebView
         var loaded: String?
+        var loadedTheme: MailTheme = Theme.current
         var mode = RemoteContent.Mode.none
         private var zoom: CGFloat = 1, natural: CGFloat = 0
         /// The text zoom the loaded page was laid out with.
@@ -229,20 +261,28 @@ public struct MailWebView: PlatformViewRepresentable {
 
         init(_ p: MailWebView) { parent = p }
 
-        /// The find text selected in the page, and whether the page has finished loading to select it in.
+        /// The find text and active match index highlighted in the page, and whether the page has finished loading.
         private var selected: String?
+        private var selectedIndex: Int?
         private var finished = false
 
-        /// Selects the first `text` in the page (find in conversation); none clears it.
-        func select(_ text: String?, in view: WKWebView) {
-            guard text != selected, finished else { return }
-            selected = text
-            if let text, !text.isEmpty {
-                let c = WKFindConfiguration()
-                c.wraps = true
-                view.find(text, configuration: c) { _ in }
-            } else {
-                view.evaluateJavaScript("getSelection().removeAllRanges()", in: nil, in: Coordinator.world, completionHandler: nil)
+        /// Highlights every occurrence of `text` in the page and focuses `activeIndex` (0-based) if set; empty clears marks.
+        func select(_ text: String?, activeIndex: Int?, in view: WKWebView) {
+            let trimmed = text?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard trimmed != (selected ?? "") || activeIndex != selectedIndex, finished else { return }
+            selected = trimmed.isEmpty ? nil : trimmed
+            selectedIndex = activeIndex
+            let report = parent.findReportCount
+            let args: [String: Any] = [
+                "query": trimmed,
+                "active": activeIndex ?? -1,
+            ]
+            view.callAsyncJavaScript(Coordinator.findScript, arguments: args, in: nil, in: Coordinator.world) { result in
+                if case let .success(val) = result, let count = val as? NSNumber {
+                    report?(count.intValue)
+                } else if trimmed.isEmpty {
+                    report?(0)
+                }
             }
         }
 
@@ -256,6 +296,7 @@ public struct MailWebView: PlatformViewRepresentable {
 
         func load(_ document: String, into view: WKWebView) {
             loaded = document
+            loadedTheme = Theme.current
             finished = false
             textZoom = parent.textZoom
             zoom = 1; natural = 0
@@ -288,7 +329,16 @@ public struct MailWebView: PlatformViewRepresentable {
             appointments = nil
             view.stopLoading()
             ownLoad = true
-            view.loadHTMLString(MailDocument.zoomed(document, by: textZoom), baseURL: nil)
+            var html = MailDocument.zoomed(document, by: textZoom)
+            if !parent.onWhite, Theme.current == .vellum {
+                let css = "<style>:root{color:#302c27}a{color:#984324}@media(prefers-color-scheme:dark){:root{color:#f3eee4}a{color:#f4a674}}</style>"
+                if let range = html.range(of: "</head>", options: .caseInsensitive) {
+                    html.insert(contentsOf: css, at: range.lowerBound)
+                } else {
+                    html = css + html
+                }
+            }
+            view.loadHTMLString(html, baseURL: nil)
         }
 
         private func setZoom(_ view: WKWebView, _ z: CGFloat) {
@@ -340,7 +390,8 @@ public struct MailWebView: PlatformViewRepresentable {
             }
             finished = true
             selected = nil
-            select(parent.highlight, in: webView)
+            selectedIndex = nil
+            select(parent.highlight, activeIndex: parent.findActiveIndex, in: webView)
             for delay in [0.0, 0.35] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.measure(webView) } }
         }
 
@@ -397,6 +448,69 @@ public struct MailWebView: PlatformViewRepresentable {
             "var h=a.href.baseVal||E.getAttributeNS.call(a,X,'href')||'';if(!h)continue;var u=null;try{u=new URL(h)}catch(e){}" +
             "var tt=D.createElementNS.call(document,S,'title');tt.textContent=u?say(u.protocol,u.hostname,u.href):'Blocked link';" +
             "N.insertBefore.call(a,tt,Object.getOwnPropertyDescriptor(N,'firstChild').get.call(a))}})()"
+
+        /// Isolated-world hover listener reporting hovered `a[href]` targets to macOS for instant URL preview.
+        static let hoverScript = """
+            (function(){
+              if(window.__courierHover)return;
+              window.__courierHover=true;
+              var last='';
+              function send(u){if(u===last)return;last=u;try{window.webkit.messageHandlers.courierHover.postMessage(u)}catch(e){}}
+              function linkFor(t){while(t&&t.nodeType===1){if(t.tagName==='A'&&t.href)return t.href;t=t.parentElement}return '';}
+              document.addEventListener('mouseover',function(e){send(linkFor(e.target))},true);
+              document.addEventListener('mouseout',function(e){if(!e.relatedTarget||!linkFor(e.relatedTarget))send('')},true);
+              window.addEventListener('blur',function(){send('')});
+            })()
+            """
+
+        /// Isolated-world DOM highlighter: wraps all case-insensitive occurrences of `query` in `<mark data-courier-find>`,
+        /// styles the `active` occurrence distinctly, scrolls it into view, and returns the total match count.
+        static let findScript = """
+            var marks=document.querySelectorAll('mark[data-courier-find]');
+            for(var i=0;i<marks.length;i++){
+              var m=marks[i],p=m.parentNode;
+              if(!p)continue;
+              while(m.firstChild)p.insertBefore(m.firstChild,m);
+              p.removeChild(m);
+              p.normalize();
+            }
+            if(!query||!document.body)return 0;
+            var q=query.toLowerCase(),ql=q.length;
+            var walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,null);
+            var nodes=[],n;
+            while((n=walker.nextNode())){
+              var tag=n.parentElement?n.parentElement.tagName:'';
+              if(tag==='SCRIPT'||tag==='STYLE'||tag==='NOSCRIPT')continue;
+              if(n.nodeValue&&n.nodeValue.toLowerCase().indexOf(q)!==-1)nodes.push(n);
+            }
+            var all=[];
+            for(var k=0;k<nodes.length;k++){
+              var node=nodes[k],val=node.nodeValue,low=val.toLowerCase(),idx=0,pos;
+              var frag=document.createDocumentFragment();
+              while((pos=low.indexOf(q,idx))!==-1){
+                if(pos>idx)frag.appendChild(document.createTextNode(val.slice(idx,pos)));
+                var mk=document.createElement('mark');
+                mk.setAttribute('data-courier-find','1');
+                mk.style.background='rgba(217,119,6,0.28)';
+                mk.style.color='inherit';
+                mk.style.borderRadius='2px';
+                mk.style.padding='0 1px';
+                mk.textContent=val.slice(pos,pos+ql);
+                frag.appendChild(mk);
+                all.push(mk);
+                idx=pos+ql;
+              }
+              if(idx<val.length)frag.appendChild(document.createTextNode(val.slice(idx)));
+              if(node.parentNode)node.parentNode.replaceChild(frag,node);
+            }
+            if(active>=0&&active<all.length){
+              var cur=all[active];
+              cur.style.background='rgba(217,119,6,0.72)';
+              cur.style.outline='1px solid rgba(180,83,9,0.85)';
+              cur.scrollIntoView({block:'center',behavior:'smooth'});
+            }
+            return all.length;
+            """
 
         /// The content's bottom and right edge, the widest the page wants to be, and the viewport's width, all in the
         /// viewport's pixels. The root's own width is in its zoomed pixels (`MailDocument.zoomed`), so it is scaled back:

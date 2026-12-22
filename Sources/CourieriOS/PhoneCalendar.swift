@@ -3,12 +3,13 @@ import MailCore
 import MailUI
 import SwiftUI
 
-// The iPhone calendar (spec "iPhone": Day timeline, Schedule, Quick add, Event details, Editor). The day shown, the
-// layout, the calendars hidden, and every change's flow through "Change which events?" and "Tell the guests?".
+// The iPhone calendar (spec "iPhone": Day timeline, Schedule, Month, Quick add, Event details, Editor).
+// The day shown, the layout, the calendars hidden (synced with AccountModel.hiddenCalendars),
+// and every change's flow through "Change which events?" and "Tell the guests?".
 
 @MainActor @Observable
 final class PhoneCalendar {
-    enum Layout: String { case timeline, schedule }
+    enum Layout: String { case timeline, schedule, month }
     static let layoutKey = "phone.calendar.layout", hiddenKey = "calendar.hidden", wideDaysKey = "phone.calendar.wideDays"
     private static let copiesKey = "phone.calendar.hiddenCopies", locationsKey = "phone.calendar.hideLocations"
     static let hoursKey = "phone.calendar.visibleHours"
@@ -19,13 +20,23 @@ final class PhoneCalendar {
 
     /// The start of the day shown.
     private(set) var day: Date
-    var layout: Layout { didSet { defaults.set(layout.rawValue, forKey: Self.layoutKey) } }
-    /// Calendar hrefs not shown; the same list as the Mac's.
-    var hidden: Set<String> { didSet { defaults.set(Array(hidden).sorted(), forKey: Self.hiddenKey) } }
+    var layout: Layout {
+        didSet {
+            defaults.set(layout.rawValue, forKey: Self.layoutKey)
+            if layout == .month || oldValue == .month { load() }
+        }
+    }
+    /// The layout to return to when leaving Month view.
+    var lastDayLayout: Layout = .timeline
+    /// Calendar hrefs not shown; kept in sync with `model.hiddenCalendars`.
+    var hidden: Set<String> {
+        didSet {
+            defaults.set(Array(hidden).sorted(), forKey: Self.hiddenKey)
+            if model.hiddenCalendars != hidden { model.hiddenCalendars = hidden }
+        }
+    }
     var showCopies: Bool { didSet { defaults.set(showCopies, forKey: Self.copiesKey) } }
     var showLocations: Bool { didSet { defaults.set(!showLocations, forKey: Self.locationsKey) } }
-    /// The month picker, from a tap on the date under the title.
-    var monthOpen = false
     /// Days side by side on a wide screen (the Duo open sideways): 3, 5 or 7.
     var wideDays: Int { didSet { defaults.set(wideDays, forKey: Self.wideDaysKey) } }
     /// Columns the screen shows now: 1, or the wide or sideways count. Set by the screen from its size.
@@ -34,11 +45,8 @@ final class PhoneCalendar {
     var single = false
     @ObservationIgnored private var oldSpan: CalendarSpan?
 
-    /// The pages drawn side by side so a swipe or a jump slides between them: the one shown and its neighbors, or
-    /// during a jump every page it passes (`CalendarSpan.passing`).
     var pages: [CalendarSpan] { trail ?? [span.shifted(-1, calendar), span, span.shifted(1, calendar)] }
     private var trail: [CalendarSpan]?
-    /// The slide itself, apart so only the sliding views redraw as the finger moves.
     @ObservationIgnored let motion = PageMotion()
     /// 1 after a move to a later day, -1 to an earlier one: the side a new title comes in from.
     private(set) var heading = 1
@@ -48,7 +56,6 @@ final class PhoneCalendar {
     @ObservationIgnored private var pendingStep: Int?
 
     var quickAdd: QuickAddState?
-    /// "No invitation" in quick add: guests are added without a message.
     var quietQuickAdd = false
     var editor: EditorState?
     var ask: CalendarAsk?
@@ -62,26 +69,40 @@ final class PhoneCalendar {
         self.model = model
         self.defaults = defaults
         day = Calendar.current.startOfDay(for: now)
-        layout = defaults.string(forKey: Self.layoutKey).flatMap(Layout.init) ?? .timeline
-        hidden = Set(defaults.stringArray(forKey: Self.hiddenKey) ?? [])
+        let savedLayout = defaults.string(forKey: Self.layoutKey).flatMap(Layout.init) ?? .timeline
+        layout = savedLayout
+        lastDayLayout = savedLayout == .month ? .timeline : savedLayout
+        model.syncHiddenCalendarsFromDefaults()
+        hidden = model.hiddenCalendars
         showCopies = defaults.bool(forKey: Self.copiesKey)
         showLocations = !defaults.bool(forKey: Self.locationsKey)
         let w = defaults.integer(forKey: Self.wideDaysKey)
         wideDays = [3, 5, 7].contains(w) ? w : 5
     }
 
-    /// The days shown: the day alone, or 5 and 7 as weeks (spec "Weeks"), any other count from the day.
+    func syncHidden() {
+        model.syncHiddenCalendarsFromDefaults()
+        if hidden != model.hiddenCalendars { hidden = model.hiddenCalendars }
+    }
+
     var span: CalendarSpan { CalendarSpan.showing(day, days: columns, calendar: calendar) }
+    var week: CalendarSpan { CalendarSpan.showing(day, days: 7, calendar: calendar) }
+    var secondZone: TimeZone? { model.calendarSettings.second() }
 
     // MARK: What is shown
 
-    /// The Sunday-first week of the day shown, as the strip draws it.
-    var week: CalendarSpan { CalendarSpan.showing(day, days: 7, calendar: calendar) }
-
-    /// Loads the week and every page drawn; a far jump's two ends load only the new one's side.
     func load() {
+        syncHidden()
         let w = week, s = span
         oldSpan = s
+        if layout == .month {
+            let monthDays = MiniMonth.days(day, calendar)
+            let start = monthDays.first ?? w.start
+            let last = monthDays.last ?? w.end(calendar)
+            let end = calendar.date(byAdding: .day, value: 1, to: last) ?? last.addingTimeInterval(86_400)
+            model.showCalendar(DateInterval(start: min(start, w.start), end: max(end, w.end(calendar))))
+            return
+        }
         var p = pages
         if let first = p.first, let last = p.last, last.end(calendar).timeIntervalSince(first.start) > 45 * 86_400 {
             p = [s.shifted(-1, calendar), s.shifted(1, calendar)]
@@ -91,10 +112,27 @@ final class PhoneCalendar {
         model.showCalendar(DateInterval(start: start, end: end))
     }
 
-    /// The week's events on the calendars shown, one per meeting.
     var items: [GridEvent] {
         let visible = showLocations ? model.calendarItems : model.calendarItems.filter { !$0.workingLocation }
-        return CalendarGrid.merge(visible, calendars: model.calendars, hidden: hidden, showHiddenCopies: showCopies)
+        return CalendarGrid.merge(visible, calendars: model.calendars, hidden: model.hiddenCalendars, showHiddenCopies: showCopies)
+    }
+
+    /// Overlapping timed events for `start..<end`, excluding the event currently being edited by ID/UID.
+    func conflicts(start: Date, end: Date, excluding editing: CalendarItem?) -> [String] {
+        let raw = (try? model.context.mail.read { try $0.occurrences(from: start, to: end) }) ?? []
+        let merged = CalendarGrid.merge(raw, calendars: model.calendars, hidden: model.hiddenCalendars, showHiddenCopies: showCopies).map(\.item)
+        return merged.filter { candidate in
+            guard !candidate.allDay, !candidate.declined, !candidate.cancelled,
+                  candidate.start < end, candidate.end > start else { return false }
+            if let editing {
+                if candidate.id == editing.id { return false }
+                if candidate.start == editing.start {
+                    if !editing.uid.isEmpty && (candidate.uid == editing.uid || candidate.copyOf == editing.uid) { return false }
+                    if let copy = editing.copyOf, candidate.uid == copy || candidate.copyOf == copy { return false }
+                }
+            }
+            return true
+        }.map(\.summary)
     }
 
     func showOnly(_ href: String?) {
@@ -112,21 +150,31 @@ final class PhoneCalendar {
         let start = calendar.startOfDay(for: d)
         guard start != day else { return }
         let before = week, shown = span
+        let monthChanged = !calendar.isDate(start, equalTo: day, toGranularity: .month)
         heading = start > day ? 1 : -1
         day = start
-        if week != before || span != shown { load() }
+        if week != before || span != shown || (layout == .month && monthChanged) { load() }
     }
 
-    /// A swipe: a day, or as many days as are shown (a week for 5 or 7).
+    func stepMonth(_ delta: Int) {
+        guard let next = calendar.date(byAdding: .month, value: delta, to: day) else { return }
+        go(next)
+    }
+
     func step(_ n: Int) {
         guard columns > 1 else { return go(calendar.date(byAdding: .day, value: n, to: day) ?? day) }
         go(span.shifted(n, calendar).start)
     }
 
+    func setLayout(_ next: Layout) {
+        if next != .month { lastDayLayout = next }
+        withAnimation(.snappy(duration: 0.25)) {
+            layout = next
+        }
+    }
+
     // MARK: Sliding between pages
 
-    /// Where the week strip's mark sits, in days from `week`'s Sunday: on the day shown, or between days while
-    /// pages of single days slide.
     func markSpot(in week: CalendarSpan) -> CGFloat {
         func index(_ d: Date) -> CGFloat { CGFloat(calendar.dateComponents([.day], from: week.start, to: d).day ?? 0) }
         let p = pages
@@ -135,7 +183,6 @@ final class PhoneCalendar {
         return min(max(index(first.start) + motion.position, -1), 7)
     }
 
-    /// A finger took hold of the pages: a slide still running lands where it was going.
     func hold() {
         slide += 1
         landStep()
@@ -143,7 +190,6 @@ final class PhoneCalendar {
         motion.sliding = true
     }
 
-    /// A swipe let go: slides on to the next (`n` 1) or previous (-1) page, or back (0), then shows that page.
     func settle(_ n: Int, page: CGFloat) {
         slide += 1
         let mine = slide
@@ -167,9 +213,11 @@ final class PhoneCalendar {
         }
     }
 
-    /// Moves to `d` by sliding through the pages between (or, from far away, beside the old page), faster per page
-    /// the more it passes, so the distance shows.
     func jump(to d: Date) {
+        if layout == .month {
+            go(d)
+            return
+        }
         hold()
         let from = span, target = CalendarSpan.showing(d, days: columns, calendar: calendar)
         guard target.start != from.start else {
@@ -186,7 +234,6 @@ final class PhoneCalendar {
             jumps += 1
         }
         let mine = slide, passes = run.count - 1
-        // After the pages are laid out at the old one, so the slide starts from there.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.slide == mine else { return }
             withAnimation(.smooth(duration: min(0.3 + 0.04 * Double(passes), 0.65)), completionCriteria: .logicallyComplete) {
@@ -208,8 +255,6 @@ final class PhoneCalendar {
         load()
     }
 
-    /// A tap on an event in the pages. A drag sideways that ends over an event isn't a tap on it: the pages are still
-    /// moving then (`motion.sliding`), and nothing opens.
     func tapped(_ item: CalendarItem) {
         guard !motion.sliding, !motion.pinching else { return }
         open = item
@@ -225,8 +270,6 @@ final class PhoneCalendar {
         if !text.isEmpty { readQuickAdd() }
     }
 
-    /// Add event under an email: quick add written from the thread, the time picked in the line, the others on the
-    /// thread invited, and the event linked back to the newest message (spec "Event from an email").
     func openQuickAdd(from source: EmailSource, title: String, picked: Int = 0) {
         quietQuickAdd = false
         var q = QuickAddState(text: title)
@@ -243,7 +286,6 @@ final class PhoneCalendar {
         quickAdd = q
     }
 
-    /// "Which Priya?": the contact tapped, or nil to keep the name in the title.
     func choose(_ c: QuickAdd.Contact?) {
         guard var q = quickAdd, let g = q.asking, let r = q.result else { return }
         if let c {
@@ -258,20 +300,20 @@ final class PhoneCalendar {
         }
     }
 
-    /// Add event: the line as an event, and the day shown moves to it.
-    func addQuickAdd() {
-        guard let q = quickAdd, let f = q.event else { return }
+    @discardableResult
+    func addQuickAdd() -> Bool {
+        guard let q = quickAdd, let f = q.event else { return false }
         guard let target = model.quickAddCalendar(for: q) else {
             if !q.hasCalendarRequest { quickAddDetails() }
-            return
+            return false
         }
         let notify = !quietQuickAdd
         quickAdd = nil
         Task { _ = await model.addEvent(f, calendar: target.href, notify: notify) }
         go(f.start)
+        return true
     }
 
-    /// More details: the editor, with everything the line read.
     func quickAddDetails() {
         guard let q = quickAdd else { return }
         let f = q.event ?? EventFields(summary: q.result?.title ?? q.text, start: nextHalfHour(),
@@ -285,7 +327,6 @@ final class PhoneCalendar {
         editor = e
     }
 
-    /// Long-press on empty time: quick add at that time.
     func startEvent(at time: Date) { openQuickAdd(EmailTimes.phrase(time) + " ") }
 
     private func nextHalfHour(_ now: Date = Date()) -> Date {
@@ -311,8 +352,6 @@ final class PhoneCalendar {
         editor = e
     }
 
-    /// Save: the sheet closes and the questions follow. The form is kept until the change is made: a question put away,
-    /// or a save that fails, opens it again as it was.
     func saveEditor() {
         guard var e = editor else { return }
         if !e.guestText.trimmingCharacters(in: .whitespaces).isEmpty { e.addGuests(model) }
@@ -332,21 +371,17 @@ final class PhoneCalendar {
         afterEditor = .save(item, e.fields, details: d, moveTo: e.calendar != e.originalCalendar ? e.calendar : nil)
     }
 
-    /// The editor as it was when a change from it went to its questions.
     private var savingForm: EditorState?
 
-    /// The form back, after a change from it was put away or failed.
     private func reopenForm() {
         guard let form = savingForm else { return }
         savingForm = nil
         Task { @MainActor in
-            // After the question's sheet has gone.
             try? await Task.sleep(for: .milliseconds(350))
             if editor == nil { editor = form }
         }
     }
 
-    /// A save waiting for the editor sheet to go, so its question can show.
     private var afterEditor: PendingChange?
 
     func editorClosed() {
@@ -356,13 +391,11 @@ final class PhoneCalendar {
         begin(c)
     }
 
-    /// Delete from the editor: asked once its sheet has gone.
     func deleteFromEditor(_ item: CalendarItem, _ d: EventDetails) {
         editor = nil
         afterEditor = .delete(item, details: d)
     }
 
-    /// Duplicate: the same event as a new one, in the editor, without the user as a guest.
     func duplicate(_ item: CalendarItem, _ d: EventDetails) {
         var f = d.fields
         f.guests = f.guests.filter { !d.me.contains($0.email.lowercased()) }
@@ -375,7 +408,6 @@ final class PhoneCalendar {
 
     func delete(_ item: CalendarItem, _ d: EventDetails) {
         guard !readOnly(item) else { return }
-        // Details stay open under the question; they close once the delete runs.
         begin(.delete(item, details: d))
     }
 
@@ -402,7 +434,6 @@ final class PhoneCalendar {
         ask = a
     }
 
-    /// An option tapped on the question sheet.
     func answerAsk(_ i: Int) {
         guard let a = ask else { return }
         ask = nil
@@ -410,7 +441,6 @@ final class PhoneCalendar {
         case .scope:
             scope = CalendarAsk.scope(at: i)
             if case .respond = pending { return run(notify: true) }
-            // The next question comes once this sheet has gone.
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(350))
                 askNotifyOrRun()
@@ -438,31 +468,20 @@ final class PhoneCalendar {
 
 // MARK: - The screen
 
-/// The calendar on the iPhone. The shell owns the bottom action and its Quick Add presentation.
 struct PhoneCalendarScreen: View {
     @Bindable var cal: PhoneCalendar
     private var model: AccountModel { cal.model }
-    /// True when shown inside the Duo open top bar (Mail/Calendar switcher is already at the top).
     var embeddedWide = false
-    /// Mail: back to the list.
     let close: () -> Void
-    /// Open Email from details.
     let openThread: (String) -> Void
     @State private var pickingCalendars = false
-    /// The inbox's rail has Mail: no second one here.
     @Environment(\.hasRail) private var hasRail
 
-    /// How the screen's size lays the calendar out (spec "iPhone Duo"): the width decides, never the device.
     struct Shape: Equatable {
-        /// Columns of days: 1, 3 on a phone turned sideways, or the picked count on a wide screen.
         var columns: Int
-        /// Details open beside the days rather than pushed.
         var beside: Bool
-        /// Wide and sideways: the day count menu shows.
         var wide: Bool
-        /// The share of the width details take beside the days.
         var detailsShare: CGFloat
-        /// Sideways: the days shown when not showing one day alone; 0 upright.
         var days = 0
     }
 
@@ -472,7 +491,6 @@ struct PhoneCalendarScreen: View {
         let beside = size.width >= 600 && tall
         guard sideways else { return Shape(columns: 1, beside: beside, wide: false, detailsShare: 0.58) }
         if !tall { return Shape(columns: single ? 1 : 3, beside: false, wide: false, detailsShare: 0, days: 3) }
-        // Details narrow the grid to three days.
         return Shape(columns: single ? 1 : open ? min(3, wideDays) : wideDays, beside: true, wide: true, detailsShare: 0.4, days: wideDays)
     }
 
@@ -503,7 +521,11 @@ struct PhoneCalendarScreen: View {
         .calendarFileDropTarget()
         .stillUnderKeyboard()
         .toolbar(.hidden, for: .navigationBar)
+        .userActivity(CourierActivityType.viewCalendar) { activity in
+            CourierHandoff.configureCalendar(activity, accountId: model.id, day: cal.day)
+        }
         .onAppear {
+            cal.syncHidden()
             if let focus = model.agendaFocus {
                 cal.go(focus)
                 model.agendaFocus = nil
@@ -516,13 +538,13 @@ struct PhoneCalendarScreen: View {
                 model.agendaFocus = nil
             }
         }
+        .onChange(of: model.calendarItems) { _, items in
+            if !AppState.isSample(model.id), !items.isEmpty {
+                SpotlightIndexer.indexEvents(items, accountId: model.id)
+            }
+        }
         .navigationDestination(item: Binding(get: { beside ? nil : cal.open }, set: { if !beside { cal.open = $0 } })) { item in
             PhoneEventDetails(cal: cal, item: item) { id in openThread(id) }
-        }
-        .sheet(isPresented: $cal.monthOpen) {
-            DatePicker("", selection: Binding(get: { cal.day }, set: { cal.monthOpen = false; cal.jump(to: $0) }), displayedComponents: .date)
-                .datePickerStyle(.graphical).labelsHidden().tint(Theme.accent).padding()
-                .presentationDetents([.medium])
         }
         .modifier(CalendarAskDialog(cal: cal, onDetails: false))
         .onChange(of: cal.hidden) { closeHiddenEvent() }
@@ -534,15 +556,11 @@ struct PhoneCalendarScreen: View {
         if let item = cal.open, !cal.items.contains(where: { $0.id == item.id }) { cal.open = nil }
     }
 
-    /// Details beside the days, so nothing is pushed.
     @State private var beside = false
-    /// The drag's sideways travel when it took hold of the pages; nil until it does.
     @State private var sideways: CGFloat?
-    /// The drag went up or down first: it scrolls and leaves the pages alone.
     @State private var upDown = false
     @GestureState private var dragging = false
 
-    /// A sideways drag pulls the pages with the finger; let go past a third of a page (or flung), it slides on.
     private var pageDrag: some Gesture {
         DragGesture(minimumDistance: 16)
             .updating($dragging) { _, on, _ in on = true }
@@ -576,120 +594,168 @@ struct PhoneCalendarScreen: View {
             let now = context.date
             VStack(spacing: 0) {
                 header(now, shape: shape)
-                if shape.columns == 1 { WeekStrip(cal: cal, now: now) }
-                // A phone turned sideways keeps its little height for the hours.
-                if shape.columns == 1 || shape.wide, cal.span.contains(now), let next = nextMeeting(now) {
-                    NextMeetingStrip(item: next, now: now) { cal.open = next }
-                        .padding(.horizontal, 16).padding(.bottom, 6)
-                }
-                Group {
-                    if shape.columns > 1 || cal.layout == .timeline {
-                        DayTimeline(cal: cal, now: now)
-                    } else {
-                        SchedulePages(cal: cal, now: now)
+                if cal.layout == .month {
+                    PhoneMonthView(cal: cal, now: now, wide: shape.wide)
+                        .frame(maxHeight: .infinity)
+                } else {
+                    if shape.columns == 1 { WeekStrip(cal: cal, now: now) }
+                    if shape.columns == 1 || shape.wide, cal.span.contains(now), let next = nextMeeting(now) {
+                        NextMeetingStrip(item: next, now: now) { cal.open = next }
+                            .padding(.horizontal, 16).padding(.bottom, 6)
                     }
-                }
-                .frame(maxHeight: .infinity)
-                // Beside the scroll view's pan, not under it: the pan takes any slow drag, sideways too, and would
-                // cancel a plain `.gesture` before the finger has gone far enough to be read as sideways. A row the
-                // drag started on still sees its tap end there, so taps in the pages go through `cal.tapped`.
-                .simultaneousGesture(pageDrag)
-                .onChange(of: cal.motion.pinching) { _, pinching in
-                    guard pinching else { return }
-                    upDown = true
-                    if sideways != nil {
+                    Group {
+                        if shape.columns > 1 || cal.layout == .timeline {
+                            DayTimeline(cal: cal, now: now)
+                        } else {
+                            SchedulePages(cal: cal, now: now)
+                        }
+                    }
+                    .frame(maxHeight: .infinity)
+                    .simultaneousGesture(pageDrag)
+                    .onChange(of: cal.motion.pinching) { _, pinching in
+                        guard pinching else { return }
+                        upDown = true
+                        if sideways != nil {
+                            sideways = nil
+                            cal.settle(0, page: max(1, cal.motion.width))
+                        }
+                    }
+                    .onChange(of: dragging) { _, on in
+                        guard !on else { return }
+                        let held = sideways != nil
                         sideways = nil
-                        cal.settle(0, page: max(1, cal.motion.width))
+                        upDown = false
+                        if held { cal.settle(0, page: cal.motion.width) }
                     }
+                    .sensoryFeedback(.selection, trigger: cal.span.start)
                 }
-                .onChange(of: dragging) { _, on in
-                    // A drag taken over by something else (a scroll, the system) slides back.
-                    guard !on else { return }
-                    let held = sideways != nil
-                    sideways = nil
-                    upDown = false
-                    if held { cal.settle(0, page: cal.motion.width) }
-                }
-                .sensoryFeedback(.selection, trigger: cal.span.start)
             }
             .overlay(alignment: .bottom) { UndoToast(model: model) }
         }
     }
 
     private func nextMeeting(_ now: Date) -> CalendarItem? {
-        let a = MeetingAgenda(cal.items(on: Calendar.current.startOfDay(for: now)).map(\.item), now: now)
+        let a = MeetingAgenda(cal.items(on: Calendar.current.startOfDay(for: now)).map(\.item), now: now,
+                              calendars: model.calendars, hidden: model.hiddenCalendars)
         return a.upcomingStrip(at: now)
     }
 
     private func header(_ now: Date, shape: Shape) -> some View {
-        let many = shape.columns > 1
-        let today = many ? cal.span.contains(now) : Calendar.current.isDate(cal.day, inSameDayAs: now)
-        // Beside the details panel on an upright Duo the calendar can be less than 280 pt wide.
+        let isMonth = cal.layout == .month
+        let many = !isMonth && shape.columns > 1
+        let today = isMonth
+            ? Calendar.current.isDate(cal.day, equalTo: now, toGranularity: .month) && Calendar.current.isDate(cal.day, inSameDayAs: now)
+            : (many ? cal.span.contains(now) : Calendar.current.isDate(cal.day, inSameDayAs: now))
         let narrow = !shape.wide && shape.beside && cal.open != nil
-        let title = many ? cal.span.title(now: now)
-            : narrow ? cal.day.formatted(.dateTime.weekday(.abbreviated))
-            : today ? "Today" : Calendar.current.isDateInTomorrow(cal.day) ? "Tomorrow" : cal.day.formatted(.dateTime.weekday(.wide))
+        let title: String = if isMonth {
+            cal.day.formatted(.dateTime.month(.wide).year())
+        } else if many {
+            cal.span.title(now: now)
+        } else if narrow {
+            cal.day.formatted(.dateTime.weekday(.abbreviated))
+        } else if today {
+            "Today"
+        } else if Calendar.current.isDateInTomorrow(cal.day) {
+            "Tomorrow"
+        } else {
+            cal.day.formatted(.dateTime.weekday(.wide))
+        }
         let subtitle = narrow ? cal.day.formatted(.dateTime.month(.abbreviated).day())
             : today || title == "Tomorrow" ? cal.day.formatted(.dateTime.weekday(.wide).month(.wide).day())
             : cal.day.formatted(.dateTime.month(.wide).day())
-        return HStack(alignment: .top, spacing: 6) {
-            Button { cal.monthOpen = true } label: {
+        return HStack(alignment: .center, spacing: 6) {
+            Button {
+                Haptics.selection()
+                cal.setLayout(isMonth ? cal.lastDayLayout : .month)
+            } label: {
                 VStack(alignment: .leading, spacing: 0) {
-                    // The new title pushes in from the side the day moved to, and the date's digits roll.
-                    ZStack(alignment: .leading) {
-                        Text(title).scaledFont(many ? 24 : 28, weight: .bold).foregroundStyle(Theme.ink)
-                            .lineLimit(1).minimumScaleFactor(0.6).allowsTightening(true)
-                            .id(many ? cal.span.start : cal.day)
-                            .transition(.push(from: cal.heading > 0 ? .trailing : .leading))
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        ZStack(alignment: .leading) {
+                            Text(title).scaledFont(many || isMonth ? 24 : 28, weight: .bold, design: Theme.titleDesign)
+                                .foregroundStyle(Theme.ink)
+                                .lineLimit(1).minimumScaleFactor(0.6).allowsTightening(true)
+                                .id(isMonth ? cal.day.formatted(.dateTime.year().month()) : "\(many ? cal.span.start.timeIntervalSince1970 : cal.day.timeIntervalSince1970)")
+                                .transition(.push(from: cal.heading > 0 ? .trailing : .leading))
+                        }
+                        .clipped()
+                        Image(systemName: "chevron.down")
+                            .scaledFont(11, weight: .bold)
+                            .foregroundStyle(Theme.secondary)
+                            .rotationEffect(.degrees(isMonth ? 180 : 0))
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .clipped()
-                    if !many {
+                    if !many && !isMonth {
                         Text(subtitle)
                             .scaledFont(14).foregroundStyle(Theme.secondary)
-                            // One line, so the strip under it doesn't jump when a long date would wrap.
                             .lineLimit(1).minimumScaleFactor(0.75).allowsTightening(true).frame(minHeight: 17, alignment: .leading)
                             .contentTransition(.numericText(countsDown: cal.heading < 0))
                     }
                 }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
                 .animation(.snappy(duration: 0.3), value: cal.span.start)
             }
             .buttonStyle(.plain)
             .layoutPriority(1)
+            .accessibilityLabel(isMonth ? "Close Month View" : "Open Month View")
             HStack(alignment: .center, spacing: 2) {
                 if !today {
-                    Button("Today") { cal.jump(to: now) }
-                        .scaledFont(15, weight: .medium).foregroundStyle(Theme.accent)
-                        .lineLimit(1).fixedSize()
-                        .frame(minHeight: 44).contentShape(Rectangle())
-                        .padding(.trailing, 4)
+                    Button("Today") {
+                        Haptics.selection()
+                        cal.jump(to: now)
+                    }
+                    .scaledFont(15, weight: .medium).foregroundStyle(Theme.accent)
+                    .lineLimit(1).fixedSize()
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    .padding(.trailing, 2)
                 }
-                if cal.single, shape.days > 0 {
-                    Button("\(shape.days) days") { withAnimation(.snappy) { cal.single = false } }
-                        .scaledFont(15, weight: .medium).foregroundStyle(Theme.ink)
-                        .lineLimit(1).fixedSize()
-                        .frame(minHeight: 44).contentShape(Rectangle())
-                        .padding(.trailing, 4)
-                } else if shape.wide {
-                    Menu {
-                        Picker("Days", selection: $cal.wideDays) {
-                            ForEach([3, 5, 7], id: \.self) { Text("\($0) days").tag($0) }
-                        }
-                    } label: {
-                        Text("\(cal.wideDays) days").scaledFont(15, weight: .medium).foregroundStyle(Theme.ink)
+                if !isMonth {
+                    if cal.single, shape.days > 0 {
+                        Button("\(shape.days) days") { withAnimation(.snappy) { cal.single = false } }
+                            .scaledFont(15, weight: .medium).foregroundStyle(Theme.ink)
                             .lineLimit(1).fixedSize()
-                            .frame(minHeight: 44).contentShape(Rectangle())
+                            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                            .padding(.trailing, 2)
+                    } else if shape.wide {
+                        Menu {
+                            Picker("Days", selection: $cal.wideDays) {
+                                ForEach([3, 5, 7], id: \.self) { Text("\($0) days").tag($0) }
+                            }
+                        } label: {
+                            Text("\(cal.wideDays) days").scaledFont(15, weight: .medium).foregroundStyle(Theme.ink)
+                                .lineLimit(1).fixedSize()
+                                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                        }
+                        .padding(.trailing, 2)
                     }
-                    .padding(.trailing, 4)
                 }
-                if !many {
-                    Button { cal.layout = cal.layout == .timeline ? .schedule : .timeline } label: {
-                        Image(systemName: cal.layout == .timeline ? "list.bullet" : "calendar.day.timeline.left")
-                            .font(.system(size: 18)).foregroundStyle(Theme.ink).frame(width: 40, height: 44)
-                            .contentShape(Rectangle())
+                Menu {
+                    Button {
+                        Haptics.selection()
+                        cal.setLayout(.timeline)
+                    } label: {
+                        Label("Timeline", systemImage: cal.layout == .timeline ? "checkmark" : "calendar.day.timeline.left")
                     }
-                    .accessibilityLabel(cal.layout == .timeline ? "Schedule" : "Timeline")
+                    if !many {
+                        Button {
+                            Haptics.selection()
+                            cal.setLayout(.schedule)
+                        } label: {
+                            Label("Schedule", systemImage: cal.layout == .schedule ? "checkmark" : "list.bullet")
+                        }
+                    }
+                    Button {
+                        Haptics.selection()
+                        cal.setLayout(.month)
+                    } label: {
+                        Label("Month", systemImage: cal.layout == .month ? "checkmark" : "calendar")
+                    }
+                } label: {
+                    Image(systemName: cal.layout == .month ? "calendar" : cal.layout == .schedule ? "list.bullet" : "calendar.day.timeline.left")
+                        .font(.system(size: 18)).foregroundStyle(Theme.ink)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("Calendar View")
                 calendarsMenu
                 if !embeddedWide, !hasRail {
                     Button(action: close) {
@@ -697,7 +763,7 @@ struct PhoneCalendarScreen: View {
                             .frame(width: 36, height: 36)
                             .background(Theme.fill, in: Circle())
                             .overlay(Circle().strokeBorder(Theme.edge, lineWidth: 0.75))
-                            .frame(width: 40, height: 44).contentShape(Rectangle())
+                            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Mail")
@@ -705,7 +771,7 @@ struct PhoneCalendarScreen: View {
             }
             .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.leading, embeddedWide ? 10 : 16).padding(.trailing, embeddedWide ? 10 : 10).padding(.top, 8).padding(.bottom, 6)
+        .padding(.leading, embeddedWide ? 10 : 16).padding(.trailing, 10).padding(.top, 8).padding(.bottom, 6)
     }
 
     private var calendarsMenu: some View {
@@ -727,8 +793,170 @@ struct PhoneCalendarScreen: View {
     }
 }
 
-/// Keep selections live while the picker stays open. A menu snapshots its children and inherits the
-/// app's switch style. Explicit buttons also let Only act independently of the rest of the row.
+// MARK: - Month view
+
+/// Full monthly calendar grid with colored event dots per day and selected-day agenda preview.
+private struct PhoneMonthView: View {
+    let cal: PhoneCalendar
+    let now: Date
+    let wide: Bool
+
+    var body: some View {
+        let rows = MiniMonth.rows(cal.day, cal.calendar)
+        let weekdays = MiniMonth.weekdays(cal.calendar)
+        let monthNumber = cal.calendar.component(.month, from: cal.day)
+        let dotsByDay = eventColorsByDay(for: rows.flatMap { $0 })
+
+        Group {
+            if wide {
+                HStack(alignment: .top, spacing: 0) {
+                    monthGrid(rows: rows, weekdays: weekdays, monthNumber: monthNumber, dotsByDay: dotsByDay)
+                        .frame(maxWidth: 420)
+                    Divider()
+                    selectedDayPane
+                }
+            } else {
+                VStack(spacing: 0) {
+                    monthGrid(rows: rows, weekdays: weekdays, monthNumber: monthNumber, dotsByDay: dotsByDay)
+                    Divider().padding(.top, 8)
+                    selectedDayPane
+                }
+            }
+        }
+    }
+
+    private func monthGrid(rows: [[Date]], weekdays: [String], monthNumber: Int, dotsByDay: [Date: [Color]]) -> some View {
+        VStack(spacing: 8) {
+            HStack {
+                Button {
+                    Haptics.selection()
+                    cal.stepMonth(-1)
+                } label: {
+                    Image(systemName: "chevron.left").scaledFont(15, weight: .semibold).foregroundStyle(Theme.ink)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Previous Month")
+                Spacer()
+                Text(cal.day.formatted(.dateTime.month(.wide).year()))
+                    .scaledFont(16, weight: .semibold).foregroundStyle(Theme.ink)
+                Spacer()
+                Button {
+                    Haptics.selection()
+                    cal.stepMonth(1)
+                } label: {
+                    Image(systemName: "chevron.right").scaledFont(15, weight: .semibold).foregroundStyle(Theme.ink)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Next Month")
+            }
+            .padding(.horizontal, 8)
+
+            HStack(spacing: 0) {
+                ForEach(Array(weekdays.enumerated()), id: \.offset) { _, symbol in
+                    Text(symbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.secondary)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(.horizontal, 10)
+
+            VStack(spacing: 4) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, week in
+                    HStack(spacing: 0) {
+                        ForEach(week, id: \.self) { date in
+                            let inMonth = cal.calendar.component(.month, from: date) == monthNumber
+                            let isToday = cal.calendar.isDate(date, inSameDayAs: now)
+                            let isSelected = cal.calendar.isDate(date, inSameDayAs: cal.day)
+                            let dots = dotsByDay[date] ?? []
+                            Button {
+                                Haptics.selection()
+                                if isSelected {
+                                    cal.setLayout(cal.lastDayLayout)
+                                } else {
+                                    cal.go(date)
+                                }
+                            } label: {
+                                VStack(spacing: 3) {
+                                    Text(date.formatted(.dateTime.day()))
+                                        .font(.system(size: 16, weight: isToday || isSelected ? .semibold : .regular))
+                                        .foregroundStyle(
+                                            isSelected ? Theme.onPrimary
+                                                : isToday ? Theme.accent
+                                                : inMonth ? Theme.ink : Theme.tertiary
+                                        )
+                                        .frame(width: 32, height: 32)
+                                        .background(
+                                            Circle().fill(isSelected ? Theme.primary : isToday ? Theme.accent.opacity(0.14) : .clear)
+                                        )
+                                    HStack(spacing: 3) {
+                                        ForEach(Array(dots.prefix(3).enumerated()), id: \.offset) { _, color in
+                                            Circle().fill(color).frame(width: 4.5, height: 4.5)
+                                        }
+                                    }
+                                    .frame(height: 6)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 46)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(date.formatted(.dateTime.weekday(.wide).month(.wide).day()))
+                            .accessibilityValue(dots.isEmpty ? "No events" : "\(dots.count) events")
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+        }
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 30)
+                .onEnded { value in
+                    guard abs(value.translation.width) > abs(value.translation.height) * 1.5,
+                          abs(value.translation.width) > 48 else { return }
+                    Haptics.selection()
+                    cal.stepMonth(value.translation.width < 0 ? 1 : -1)
+                }
+        )
+    }
+
+    private var selectedDayPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(cal.day.formatted(.dateTime.weekday(.wide).month(.abbreviated).day()))
+                    .scaledFont(15, weight: .semibold).foregroundStyle(Theme.ink)
+                Spacer()
+                Button("Open Day") {
+                    Haptics.selection()
+                    cal.setLayout(cal.lastDayLayout)
+                }
+                .scaledFont(14, weight: .semibold).foregroundStyle(Theme.accent)
+                .frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .padding(.horizontal, 16)
+            DaySchedule(cal: cal, now: now, day: cal.day)
+        }
+    }
+
+    private func eventColorsByDay(for days: [Date]) -> [Date: [Color]] {
+        let all = cal.items.filter { !$0.item.workingLocation && !$0.item.cancelled && !$0.item.declined }
+        var map: [Date: [Color]] = [:]
+        for day in days {
+            let next = cal.calendar.date(byAdding: .day, value: 1, to: day) ?? day.addingTimeInterval(86_400)
+            let colors = all.compactMap { event -> Color? in
+                let i = event.item
+                guard i.start < next, i.end > day, !(i.allDay && i.end <= day) else { return nil }
+                return CalendarText.color(i.color)
+            }
+            if !colors.isEmpty { map[day] = colors }
+        }
+        return map
+    }
+}
+
 private struct PhoneCalendarPicker: View {
     let cal: PhoneCalendar
     @Environment(AppState.self) private var app
@@ -758,6 +986,7 @@ private struct PhoneCalendarPicker: View {
                         let visible = !cal.hidden.contains(c.href)
                         HStack(spacing: 6) {
                             Button {
+                                Haptics.selection()
                                 if visible { cal.hidden.insert(c.href) } else { cal.hidden.remove(c.href) }
                             } label: {
                                 HStack(spacing: 8) {
@@ -771,7 +1000,10 @@ private struct PhoneCalendarPicker: View {
                             .accessibilityLabel(c.name)
                             .accessibilityValue(visible ? "Visible" : "Hidden")
                             .accessibilityAddTraits(visible ? .isSelected : [])
-                            Button { cal.showOnly(c.href) } label: {
+                            Button {
+                                Haptics.selection()
+                                cal.showOnly(c.href)
+                            } label: {
                                 Text("Only").scaledFont(14, weight: .medium)
                                     .frame(minWidth: 44, minHeight: row).contentShape(Rectangle())
                             }
@@ -853,7 +1085,6 @@ struct WeekStrip: View {
 
     var body: some View {
         let week = cal.week
-        // A new week pushes in from the side the day moved to.
         ZStack {
             row(week).id(week.start).transition(.push(from: cal.heading > 0 ? .trailing : .leading))
         }
@@ -882,7 +1113,6 @@ struct WeekStrip: View {
                         .frame(maxWidth: .infinity)
                 }
             }
-            // The mark under the day shown slides with the pages; the digits it covers turn light.
             numbers(days, color: Theme.ink)
                 .background { StripMark(cal: cal, week: week) }
                 .overlay { numbers(days, color: Theme.ground).mask { StripMark(cal: cal, week: week) } }
@@ -926,7 +1156,6 @@ struct WeekStrip: View {
     }
 }
 
-/// The week strip's mark: on the day shown, or between days while the pages slide.
 private struct StripMark: View {
     let cal: PhoneCalendar
     let week: CalendarSpan
@@ -940,7 +1169,6 @@ private struct StripMark: View {
     }
 }
 
-/// Black, under the strip on today: the next meeting with its countdown, and Join.
 struct NextMeetingStrip: View {
     let item: CalendarItem
     let now: Date
@@ -957,11 +1185,14 @@ struct NextMeetingStrip: View {
             }
             Spacer(minLength: 8)
             if let url = item.joinURL {
-                Button("Join") { MeetingLink.open(url) }
-                    .scaledFont(15, weight: .semibold).foregroundStyle(Theme.onStripButton)
-                    .padding(.horizontal, 20).padding(.vertical, 8).frame(minHeight: 44)
-                    .background(Theme.onStrip, in: Capsule())
-                    .buttonStyle(.plain)
+                Button("Join") {
+                    Haptics.light()
+                    MeetingLink.open(url)
+                }
+                .scaledFont(15, weight: .semibold).foregroundStyle(Theme.onStripButton)
+                .padding(.horizontal, 20).padding(.vertical, 8).frame(minHeight: 44)
+                .background(Theme.onStrip, in: Capsule())
+                .buttonStyle(.plain)
             }
         }
         .padding(.leading, 16).padding(.trailing, 10).padding(.vertical, 10)
@@ -974,15 +1205,15 @@ struct NextMeetingStrip: View {
 
 // MARK: - Timeline
 
-/// The days as an hour grid: all-day chips over it, events side by side where they overlap, the now line, and a
-/// long-press on empty time to start an event there. The hours stay put while the pages (`PhoneCalendar.pages`)
-/// slide under the finger, so every page keeps the time of day in view.
 struct DayTimeline: View {
     let cal: PhoneCalendar
     let now: Date
     static let gutter: CGFloat = 50
+    static let secondGutter: CGFloat = 38
 
-    /// Prepare text once per event on the page, outside the magnification gesture's updates.
+    private var secondZone: TimeZone? { cal.secondZone }
+    private var totalGutter: CGFloat { Self.gutter + (secondZone == nil ? 0 : Self.secondGutter) }
+
     private struct EventLabel {
         let place: String?
         let spoken: String
@@ -1032,37 +1263,71 @@ struct DayTimeline: View {
     var body: some View {
         let pages = pages
         let current = pages.first { $0.id == cal.span.start } ?? pages[pages.count / 2]
+        let gutterWidth = totalGutter
         GeometryReader { geo in
-            let page = max(geo.size.width - Self.gutter - 8, 1)
+            let page = max(geo.size.width - gutterWidth - 8, 1)
             VStack(spacing: 0) {
-                if many {
-                    PageRow(motion: cal.motion, count: pages.count, width: page) {
-                        ForEach(pages) { dayHeaders($0).frame(width: page) }
+                if many || secondZone != nil {
+                    HStack(spacing: 0) {
+                        if let zone = secondZone {
+                            HStack(spacing: 0) {
+                                Text(zone.abbreviation(for: current.days.first ?? now) ?? "")
+                                    .font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.tertiary)
+                                    .frame(width: Self.secondGutter, alignment: .trailing)
+                                Text(TimeZone.current.abbreviation(for: current.days.first ?? now) ?? "")
+                                    .font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.secondary)
+                                    .frame(width: Self.gutter - 4, alignment: .trailing)
+                            }
+                            .frame(width: gutterWidth, alignment: .trailing)
+                            .padding(.trailing, 8)
+                            .accessibilityHidden(true)
+                        } else {
+                            Color.clear.frame(width: gutterWidth + 8)
+                        }
+                        if many {
+                            PageRow(motion: cal.motion, count: pages.count, width: page) {
+                                ForEach(pages) { p in
+                                    dayHeaders(p).frame(width: page)
+                                        .accessibilityHidden(p.id != cal.span.start)
+                                }
+                            }
+                        } else {
+                            Spacer(minLength: 0)
+                        }
                     }
-                    .frame(height: 32)
-                    .padding(.leading, Self.gutter + 8).padding(.bottom, 6)
+                    .frame(height: many ? 32 : 18)
+                    .padding(.bottom, 4)
                 }
                 if many, !current.layout.banners.isEmpty {
                     PageRow(motion: cal.motion, count: pages.count, width: page) {
-                        ForEach(pages) { bannerLanes($0, page: page) }
+                        ForEach(pages) { p in
+                            bannerLanes(p, page: page)
+                                .accessibilityHidden(p.id != cal.span.start)
+                        }
                     }
                     .frame(height: bannerHeight(current), alignment: .top).clipped()
-                    .padding(.leading, Self.gutter + 8).padding(.bottom, 6)
+                    .padding(.leading, gutterWidth + 8).padding(.bottom, 6)
                 } else if !many, current.events.contains(where: { CalendarGrid.isBanner($0.item) }) {
                     PageRow(motion: cal.motion, count: pages.count, width: page) {
-                        ForEach(pages) { chips($0).frame(width: page, alignment: .leading) }
+                        ForEach(pages) { p in
+                            chips(p).frame(width: page, alignment: .leading)
+                                .accessibilityHidden(p.id != cal.span.start)
+                        }
                     }
                     .frame(height: 26)
-                    .padding(.leading, Self.gutter + 8).padding(.bottom, 6)
+                    .padding(.leading, gutterWidth + 8).padding(.bottom, 6)
                 }
                 Divider().padding(.leading, 8)
                 TimelineViewport(cal: cal, openingHour: CalendarGrid.openingHour(current.days, now: now, settings: cal.model.calendarSettings)) { hour in
                     ZStack(alignment: .topLeading) {
-                        hours(hour)
+                        hours(hour, anchorDay: current.days.first ?? now)
                         PageRow(motion: cal.motion, count: pages.count, width: page) {
-                            ForEach(pages) { columns($0, page: page, hour: hour) }
+                            ForEach(pages) { p in
+                                columns(p, page: page, hour: hour)
+                                    .accessibilityHidden(p.id != cal.span.start)
+                            }
                         }
-                        .padding(.leading, Self.gutter + 8)
+                        .padding(.leading, gutterWidth + 8)
                         if cal.span.contains(now) { nowPill(hour) }
                     }
                 }
@@ -1072,7 +1337,6 @@ struct DayTimeline: View {
         }
     }
 
-    /// One day's all-day events as chips, scrolling sideways when they don't fit.
     private func chips(_ p: Page) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
@@ -1082,8 +1346,8 @@ struct DayTimeline: View {
                             Text(b.item.shownTitle).font(.system(size: 13)).foregroundStyle(CalendarText.ink(b.item.color)).lineLimit(1)
                             dots(b)
                         }
-                            .padding(.horizontal, 9).frame(height: 26)
-                            .background(CalendarText.fill(b.item.color), in: RoundedRectangle(cornerRadius: 6))
+                        .padding(.horizontal, 9).frame(height: 26)
+                        .background(CalendarText.fill(b.item.color), in: RoundedRectangle(cornerRadius: 6))
                     }
                     .buttonStyle(.plain)
                 }
@@ -1096,7 +1360,6 @@ struct DayTimeline: View {
         (p.layout.banners.isEmpty ? 0 : 28) + (p.layout.more.isEmpty ? 0 : 24)
     }
 
-    /// One row across the columns. Each day's overflow opens the full schedule.
     private func bannerLanes(_ p: Page, page: CGFloat) -> some View {
         let row: CGFloat = 28
         let day = page / CGFloat(max(p.days.count, 1))
@@ -1107,21 +1370,20 @@ struct DayTimeline: View {
                         Text(b.item.item.shownTitle).font(.system(size: 13)).foregroundStyle(CalendarText.ink(b.item.item.color)).lineLimit(1)
                         dots(b.item)
                     }
-                        .padding(.horizontal, 8)
-                        .frame(width: max(day * CGFloat(b.last - b.first + 1) - 4, 0), height: row - 4, alignment: .leading)
-                        .background(CalendarText.fill(b.item.item.color), in: RoundedRectangle(cornerRadius: 6))
+                    .padding(.horizontal, 8)
+                    .frame(width: max(day * CGFloat(b.last - b.first + 1) - 4, 0), height: row - 4, alignment: .leading)
+                    .background(CalendarText.fill(b.item.item.color), in: RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
                 .offset(x: day * CGFloat(b.first) + 2)
             }
             ForEach(p.layout.more.sorted { $0.key < $1.key }, id: \.key) { d, n in
-                // The day's list, where every all-day event has its own row.
                 Button {
                     guard d < p.days.count else { return }
                     withAnimation(.snappy) {
                         cal.go(p.days[d])
                         cal.single = true
-                        cal.layout = .schedule
+                        cal.setLayout(.schedule)
                     }
                 } label: {
                     Text("+\(n)").font(.system(size: 12)).foregroundStyle(Theme.secondary)
@@ -1135,7 +1397,6 @@ struct DayTimeline: View {
         .frame(width: page, height: bannerHeight(p), alignment: .topLeading)
     }
 
-    /// Weekday and date over each column; a tap shows that day alone.
     private func dayHeaders(_ p: Page) -> some View {
         HStack(spacing: 0) {
             ForEach(p.days, id: \.self) { d in
@@ -1161,13 +1422,44 @@ struct DayTimeline: View {
         }
     }
 
-    /// The hour labels and rules, which stay put while the days slide.
-    private func hours(_ hour: CGFloat) -> some View {
-        VStack(spacing: 0) {
+    /// Compact second-zone hour label (e.g. "6p", "6:30p", or "18" on 24h clock).
+    private static func zoneLabel(_ instant: Date, zone: TimeZone) -> String {
+        var c = Calendar.current
+        c.timeZone = zone
+        let h = c.component(.hour, from: instant)
+        let m = c.component(.minute, from: instant)
+        if CalendarText.uses24Hour {
+            return m == 0 ? String(format: "%02d", h) : String(format: "%02d:%02d", h, m)
+        }
+        let h12 = h % 12 == 0 ? 12 : h % 12
+        let suffix = h < 12 ? "a" : "p"
+        return m == 0 ? "\(h12)\(suffix)" : String(format: "%d:%02d%@", h12, m, suffix)
+    }
+
+    /// The hour labels and rules, hiding any hour label colliding with today's red current-time pill.
+    private func hours(_ hour: CGFloat, anchorDay: Date) -> some View {
+        let nowHours: Double? = cal.span.contains(now)
+            ? CalendarGrid.clockHours(now, on: Calendar.current.startOfDay(for: now))
+            : nil
+        let dayStart = Calendar.current.startOfDay(for: anchorDay)
+        return VStack(spacing: 0) {
             ForEach(0..<24, id: \.self) { h in
+                let hideLocal = PhoneTimelineLayout.hidesHourLabel(h, nowHours: nowHours, hourHeight: hour)
                 HStack(alignment: .top, spacing: 8) {
-                    Text(h == 0 ? "" : CalendarText.hour(h)).font(.system(size: 11)).foregroundStyle(Theme.secondary)
-                        .frame(width: Self.gutter - 8, alignment: .trailing).offset(y: -7)
+                    HStack(spacing: 4) {
+                        if let zone = secondZone {
+                            Text(h == 0 ? "" : Self.zoneLabel(dayStart.addingTimeInterval(TimeInterval(h * 3600)), zone: zone))
+                                .font(.system(size: 10)).foregroundStyle(Theme.tertiary)
+                                .lineLimit(1)
+                                .frame(width: Self.secondGutter - 4, alignment: .trailing)
+                                .accessibilityHidden(true)
+                        }
+                        Text(h == 0 ? "" : CalendarText.hour(h)).font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                            .lineLimit(1)
+                            .opacity(hideLocal ? 0 : 1)
+                            .frame(width: Self.gutter - 8, alignment: .trailing)
+                    }
+                    .offset(y: -7)
                     VStack { Divider() }
                 }
                 .frame(height: hour, alignment: .top)
@@ -1175,19 +1467,18 @@ struct DayTimeline: View {
         }
     }
 
-    /// One page of day columns: empty time to press, the events, and the now line.
     private func columns(_ p: Page, page: CGFloat, hour: CGFloat) -> some View {
         let column = page / CGFloat(max(p.days.count, 1))
         return ZStack(alignment: .topLeading) {
             HStack(spacing: 0) {
                 ForEach(Array(p.days.enumerated()), id: \.offset) { i, d in
-                    // A press on empty time starts an event in that day's column.
                     VStack(spacing: 0) {
                         ForEach(0..<24, id: \.self) { h in
                             Color.clear.frame(height: hour)
                                 .contentShape(Rectangle())
                                 .onLongPressGesture(minimumDuration: 0.4) {
                                     guard !cal.motion.pinching else { return }
+                                    Haptics.light()
                                     if let date = Calendar.current.date(bySettingHour: h, minute: 0, second: 0, of: d) { cal.startEvent(at: date) }
                                 }
                         }
@@ -1208,20 +1499,17 @@ struct DayTimeline: View {
         .overlay(alignment: .leading) { PageSeam(motion: cal.motion) }
     }
 
-    /// The time beside the now line, in the hours, while today's page is the one shown.
     private func nowPill(_ hour: CGFloat) -> some View {
         let y = CGFloat(CalendarGrid.clockHours(now, on: Calendar.current.startOfDay(for: now))) * hour
         return Text(CalendarText.clock(now)).font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.onAlarm)
             .padding(.horizontal, 5).padding(.vertical, 1)
             .background(Theme.alarm, in: Capsule())
             .padding(.leading, 4)
-            .frame(width: Self.gutter, height: 16, alignment: .trailing)
+            .frame(width: totalGutter, height: 16, alignment: .trailing)
             .offset(y: y - 8)
             .allowsHitTesting(false)
     }
 
-    /// The colored mark always ends at the next event. For very short events, put the name in the
-    /// nearest free space. Never inflate a block over the following appointment.
     private func block(_ slot: CalendarTimeline.Slot, column: CGFloat, hour: CGFloat, label: EventLabel?) -> some View {
         let b = slot.block, item = b.item.item
         let width = column / CGFloat(b.columns), w = max(1, width - 3)
@@ -1306,25 +1594,17 @@ struct DayTimeline: View {
 
 // MARK: - Sliding pages
 
-/// The pages' slide: the finger's pull and where the view stands among `PhoneCalendar.pages`. Apart from the
-/// calendar so only the views that slide redraw while it moves.
 @MainActor @Observable
 final class PageMotion {
     var pinching = false
-    /// The finger's pull, in points.
     var drag: CGFloat = 0
-    /// Where the view stands among the pages, in pages: 1 at rest, the neighbors on each side.
     var at: CGFloat = 1
-    /// A page's width, as the pages last laid out.
     var width: CGFloat = 0
-    /// A finger or a slide is moving the pages: the seams between them show.
     var sliding = false
 
-    /// The pages passed so far, from the first one drawn: `at` less the finger's pull.
     var position: CGFloat { at - (width > 0 ? drag / width : 0) }
 }
 
-/// Pages side by side, `width` each, shifted so the one `motion` stands at fills the frame.
 struct PageRow<Content: View>: View {
     let motion: PageMotion
     let count: Int
@@ -1337,7 +1617,6 @@ struct PageRow<Content: View>: View {
             .modifier(PageSlide(motion: motion, width: width))
             .frame(width: width, alignment: .leading)
             .clipped()
-            // The neighbors drawn outside the frame take no touches.
             .contentShape(Rectangle())
     }
 }
@@ -1351,7 +1630,6 @@ private struct PageSlide: ViewModifier {
     }
 }
 
-/// A hairline at a page's leading edge, shown only while the pages move, so even an empty day is seen to pass.
 struct PageSeam: View {
     let motion: PageMotion
 
@@ -1365,7 +1643,6 @@ struct PageSeam: View {
 
 // MARK: - Schedule
 
-/// The schedule's days side by side, sliding with the finger like the timeline's.
 struct SchedulePages: View {
     let cal: PhoneCalendar
     let now: Date
@@ -1378,6 +1655,7 @@ struct SchedulePages: View {
                     DaySchedule(cal: cal, now: now, day: span.start)
                         .frame(width: page)
                         .overlay(alignment: .leading) { PageSeam(motion: cal.motion) }
+                        .accessibilityHidden(span.start != cal.span.start)
                 }
             }
             .onAppear { cal.motion.width = page }
@@ -1386,12 +1664,10 @@ struct SchedulePages: View {
     }
 }
 
-/// The day as rows: start and length, the gaps between as "30m free", and overlaps in words.
 struct DaySchedule: View {
     let cal: PhoneCalendar
     let now: Date
     let day: Date
-    /// The time column grows with the text so "10:00 AM" and "All day" stay on one line.
     @ScaledMetric(relativeTo: .subheadline) private var timeWidth: CGFloat = 52
 
     var body: some View {
@@ -1401,7 +1677,6 @@ struct DaySchedule: View {
         let today = Calendar.current.isDate(day, inSameDayAs: now)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                // One row per all-day event, each opening its own details.
                 ForEach(Array(banners.enumerated()), id: \.element.id) { i, b in
                     Button { cal.tapped(b) } label: {
                         HStack(alignment: .center, spacing: 10) {
@@ -1485,7 +1760,10 @@ struct DaySchedule: View {
             }
             .padding(.vertical, 4)
             .contentShape(Rectangle())
-            .onLongPressGesture { cal.startEvent(at: after) }
+            .onLongPressGesture {
+                Haptics.light()
+                cal.startEvent(at: after)
+            }
         }
     }
 
@@ -1499,7 +1777,6 @@ struct DaySchedule: View {
     }
 }
 
-/// An invitation's bar: dashes in its calendar's color.
 struct DashedBar: View {
     let color: Color
     var body: some View {
@@ -1514,7 +1791,6 @@ struct Line: Shape {
     func path(in r: CGRect) -> Path { Path { p in p.move(to: CGPoint(x: 0, y: r.midY)); p.addLine(to: CGPoint(x: r.maxX, y: r.midY)) } }
 }
 
-/// The scope and notify questions, shown by whichever screen is on top: the day, or an event's details.
 struct CalendarAskDialog: ViewModifier {
     @Bindable var cal: PhoneCalendar
     let onDetails: Bool

@@ -39,6 +39,7 @@ import Testing
         check(colors.onAccent, on: colors.accounts, 4.5, "account letter")
         check(colors.onAlarm, on: [colors.alarm], 4.5, "now pill")
         check(colors.onAccent, on: [colors.label], 4.5, "label chip")
+        check(colors.onAccent, on: [colors.swipeArchive, colors.swipeSnooze, colors.swipeDelete, colors.swipeRead, colors.swipeStar], 3.0, "swipe actions")
     }
 
     @Test(arguments: MailTheme.allCases) func quietTextReadsAndIncreaseContrastRaisesIt(_ theme: MailTheme) {
@@ -94,7 +95,8 @@ import Testing
         #expect(vellum.ground != clean.ground)
         #expect(vellum.mailCard == clean.mailCard)
         #expect(vellum.onMailCard == clean.onMailCard)
-        #expect(vellum.accounts == clean.accounts)
+        #expect(vellum.accent != clean.accent)
+        #expect(vellum.accounts != clean.accounts)
     }
 
     @Test @MainActor func preferenceDefaultsToVellumAndPersistsChanges() throws {

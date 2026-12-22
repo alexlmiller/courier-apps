@@ -199,6 +199,8 @@ public struct RequestBuilder: Sendable {
         if name == "Email/unsubscribe" { using.insert(Capability.unsubscribe) }
         if name.hasPrefix("TrackingEvent/") { using.insert(Capability.tracking) }
         if name.hasPrefix("Snooze/") { using.insert(Capability.snooze) }
+        if name.hasPrefix("SpamRule/") { using.insert(Capability.spam) }
+        if name.hasPrefix("VacationResponse/") { using.insert(Capability.vacationResponse) }
         if name.hasPrefix("Triage/") || name.hasPrefix("TriageCorrection/") || name.hasPrefix("TriageSuggestion/") || name.hasPrefix("MarketingDigest/") {
             using.insert(Capability.triage)
         }

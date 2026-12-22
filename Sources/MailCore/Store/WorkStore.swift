@@ -192,6 +192,25 @@ public struct SendIntent: Sendable, Hashable, Identifiable {
     public var createdAt: Date
     /// The draft revision the submission carried. Text saved after it was not sent.
     public var sentRevision: Int? = nil
+    /// Scheduled delivery time (`HOLDUNTIL`), persisted across offline queuing.
+    public var sendAt: Date? = nil
+    /// Follow-up reminder time armed automatically once submission succeeds.
+    public var remindIfNoReply: Date? = nil
+
+    public init(id: String, draftId: String, emailId: String, state: SendState, submissionId: String? = nil,
+                error: String? = nil, createdAt: Date, sentRevision: Int? = nil,
+                sendAt: Date? = nil, remindIfNoReply: Date? = nil) {
+        self.id = id
+        self.draftId = draftId
+        self.emailId = emailId
+        self.state = state
+        self.submissionId = submissionId
+        self.error = error
+        self.createdAt = createdAt
+        self.sentRevision = sentRevision
+        self.sendAt = sendAt
+        self.remindIfNoReply = remindIfNoReply
+    }
 }
 
 /// `work.sqlite`: work that exists only on this device. Included in device backups. An item leaves only
@@ -227,6 +246,12 @@ public final class WorkStore: Sendable {
                 CREATE TABLE note_outbox (id TEXT PRIMARY KEY NOT NULL, account TEXT NOT NULL,
                     member TEXT NOT NULL, thread_id TEXT NOT NULL, json BLOB NOT NULL,
                     failed INTEGER NOT NULL DEFAULT 0)
+                """)
+        }
+        m.registerMigration("send.scheduled") { db in
+            try db.execute(sql: """
+                ALTER TABLE send_intent ADD COLUMN send_at REAL;
+                ALTER TABLE send_intent ADD COLUMN remind_if_no_reply REAL;
                 """)
         }
         try m.migrate(pool)
@@ -509,11 +534,13 @@ public final class WorkStore: Sendable {
             try db.execute(sql: "DELETE FROM send_intent WHERE draft_id = ? AND state = 'failed'", arguments: [i.draftId])
             try db.execute(
                 sql: """
-                    INSERT INTO send_intent (id, draft_id, email_id, state, submission_id, error, created_at, sent_revision)
-                    VALUES (?,?,?,?,?,?,?,?)
+                    INSERT INTO send_intent
+                        (id, draft_id, email_id, state, submission_id, error, created_at, sent_revision, send_at, remind_if_no_reply)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)
                     """,
                 arguments: [i.id, i.draftId, i.emailId, i.state.rawValue, i.submissionId, i.error,
-                            i.createdAt.timeIntervalSince1970, i.sentRevision])
+                            i.createdAt.timeIntervalSince1970, i.sentRevision,
+                            i.sendAt?.timeIntervalSince1970, i.remindIfNoReply?.timeIntervalSince1970])
             return true
         }
     }
@@ -577,6 +604,8 @@ public final class WorkStore: Sendable {
         SendIntent(
             id: r["id"], draftId: r["draft_id"], emailId: r["email_id"],
             state: SendState(rawValue: r["state"]) ?? .unknown, submissionId: r["submission_id"],
-            error: r["error"], createdAt: Date(timeIntervalSince1970: r["created_at"]), sentRevision: r["sent_revision"])
+            error: r["error"], createdAt: Date(timeIntervalSince1970: r["created_at"]), sentRevision: r["sent_revision"],
+            sendAt: (r["send_at"] as Double?).map(Date.init(timeIntervalSince1970:)),
+            remindIfNoReply: (r["remind_if_no_reply"] as Double?).map(Date.init(timeIntervalSince1970:)))
     }
 }

@@ -1,4 +1,5 @@
 #if os(iOS)
+import CoreSpotlight
 import MailCore
 import MailUI
 import SwiftUI
@@ -14,6 +15,8 @@ struct CourierPhoneApp: App {
         let app = AppState.make()
         _app = State(initialValue: app)
         AlertCenter.shared.attach(app)
+        CourierIntentBridge.shared.app = app
+        PhoneAppDelegate.app = app
     }
 
     var body: some Scene {
@@ -33,8 +36,11 @@ struct CourierPhoneApp: App {
             if CommandLine.arguments.contains("--review-demo") { return }
             #endif
             switch now {
-            case .active: Background.resume(app)
-            case .background: Background.suspend(app)
+            case .active:
+                Background.resume(app)
+                PhoneAppDelegate.consumePendingShortcut()
+            case .background:
+                Background.suspend(app)
             default: break
             }
         }
@@ -43,17 +49,39 @@ struct CourierPhoneApp: App {
     private var root: some View {
         PhoneRoot()
             .courierOpenItems(app)
+            .onContinueUserActivity(CourierActivityType.viewThread) { app.handleUserActivity($0) }
+            .onContinueUserActivity(CourierActivityType.composeDraft) { app.handleUserActivity($0) }
+            .onContinueUserActivity(CourierActivityType.viewCalendar) { app.handleUserActivity($0) }
+            .onContinueUserActivity(CSSearchableItemActionType) { app.handleUserActivity($0) }
             .toggleStyle(ThemedSwitch())
             .environment(app)
             .dynamicTypeSize(...TextSize.largest)
     }
 }
 
-/// The system's push callbacks (design.md "Push"), handed to `AlertCenter`.
+/// The system's push callbacks (design.md "Push") and Home Screen Quick Action routing.
 final class PhoneAppDelegate: NSObject, UIApplicationDelegate {
+    @MainActor static weak var app: AppState?
+    @MainActor private static var pendingShortcutType: String?
+
     func application(_ application: UIApplication, willFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         AlertCenter.shared.install()
         return true
+    }
+
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        if let shortcut = options.shortcutItem {
+            Self.pendingShortcutType = shortcut.type
+        }
+        let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        config.delegateClass = PhoneSceneDelegate.self
+        return config
+    }
+
+    func application(_ application: UIApplication, performActionFor shortcutItem: UIApplicationShortcutItem,
+                     completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(Self.handleShortcut(shortcutItem.type))
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
@@ -62,6 +90,51 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         AlertCenter.shared.didFailToRegister(error)
+    }
+
+    @MainActor @discardableResult
+    static func handleShortcut(_ type: String) -> Bool {
+        guard let app, app.loaded, let current = app.current else {
+            pendingShortcutType = type
+            return true
+        }
+        pendingShortcutType = nil
+        switch type {
+        case CourierShortcutType.compose:
+            app.compose(reply: false)
+            return true
+        case CourierShortcutType.search:
+            current.selectedMailbox = .search("")
+            return true
+        case CourierShortcutType.calendar:
+            let login = app.inboxOwner(for: current)
+            guard login.hasCalendar else { return false }
+            if current !== login { _ = app.switchAccount(to: login.id) }
+            login.dayPanel = true
+            return true
+        default:
+            return false
+        }
+    }
+
+    @MainActor
+    static func consumePendingShortcut() {
+        guard let pending = pendingShortcutType, let app, app.loaded, app.current != nil else { return }
+        _ = handleShortcut(pending)
+    }
+}
+
+/// Scene delegate forwarding Home Screen Quick Actions on warm and cold scene connections.
+final class PhoneSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        if let shortcut = connectionOptions.shortcutItem {
+            _ = PhoneAppDelegate.handleShortcut(shortcut.type)
+        }
+    }
+
+    func windowScene(_ windowScene: UIWindowScene, performActionFor shortcutItem: UIApplicationShortcutItem,
+                     completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(PhoneAppDelegate.handleShortcut(shortcutItem.type))
     }
 }
 
@@ -156,6 +229,9 @@ struct PhoneRoot: View {
             } else {
                 Theme.ground.ignoresSafeArea()
             }
+        }
+        .onChange(of: app.loaded, initial: true) { _, loaded in
+            if loaded { PhoneAppDelegate.consumePendingShortcut() }
         }
         .sheet(item: Bindable(app).composer) { _ in
             if let (model, draft) = app.openDraft() {

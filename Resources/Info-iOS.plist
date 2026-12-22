@@ -45,8 +45,31 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key><false/>
 	<!-- Alerts are communication notifications, so each shows its sender's avatar (design.md "Push"). -->
 	<key>NSUserActivityTypes</key>
-	<array><string>INSendMessageIntent</string></array>
+	<array>
+		<string>INSendMessageIntent</string>
+		<string>net.alexmiller.courier.activity.thread</string>
+		<string>net.alexmiller.courier.activity.compose</string>
+		<string>net.alexmiller.courier.activity.calendar</string>
+	</array>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemType</key><string>net.alexmiller.courier.shortcut.compose</string>
+			<key>UIApplicationShortcutItemTitle</key><string>New Message</string>
+			<key>UIApplicationShortcutItemIconType</key><string>UIApplicationShortcutIconTypeCompose</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key><string>net.alexmiller.courier.shortcut.search</string>
+			<key>UIApplicationShortcutItemTitle</key><string>Search</string>
+			<key>UIApplicationShortcutItemIconType</key><string>UIApplicationShortcutIconTypeSearch</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key><string>net.alexmiller.courier.shortcut.calendar</string>
+			<key>UIApplicationShortcutItemTitle</key><string>Calendar</string>
+			<key>UIApplicationShortcutItemIconType</key><string>UIApplicationShortcutIconTypeDate</string>
+		</dict>
+	</array>
 	<key>LSApplicationQueriesSchemes</key>
-	<array><string>zoomus</string><string>zoommtg</string><string>gmeet</string></array>
+	<array><string>zoomus</string><string>zoommtg</string><string>gmeet</string><string>msteams</string><string>webex</string></array>
 </dict>
 </plist>

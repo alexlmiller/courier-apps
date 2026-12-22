@@ -21,13 +21,31 @@ public struct ThemePicker: View {
     }
 }
 
+/// Selects a device-wide theme cleanly from anywhere (Settings, ⌘K).
+public extension Theme {
+    @MainActor static func select(_ theme: MailTheme) {
+        ThemePreference.shared.select(theme)
+    }
+
+    @MainActor static func toggle() {
+        select(current == .vellum ? .clean : .vellum)
+    }
+}
+
 #if os(macOS)
 public struct AppearanceSettings: View {
+    @Environment(AppState.self) private var app
     public init() {}
 
     public var body: some View {
+        @Bindable var app = app
         VStack(alignment: .leading, spacing: 22) {
             ThemePicker()
+            Picker("Density", selection: $app.density) {
+                Text("Comfortable").tag(Density.comfortable)
+                Text("Compact").tag(Density.compact)
+            }
+            .pickerStyle(.segmented)
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 20) {
                     Text("Important").font(.system(size: 17, weight: .bold))
@@ -63,8 +81,6 @@ public struct AppearanceSettings: View {
             .clipShape(RoundedRectangle(cornerRadius: 14))
             .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.raisedEdge, lineWidth: 1))
             .accessibilityHidden(true)
-            Text("Applies to all accounts on this Mac and follows light and dark appearance.")
-                .foregroundStyle(Theme.secondary)
         }
         .frame(maxWidth: 560)
         .padding(28)

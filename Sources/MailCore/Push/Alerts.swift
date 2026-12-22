@@ -33,6 +33,7 @@ public enum AlertAction {
     public static let reply = "REPLY"
     public static let star = "STAR"
     public static let delete = "DELETE"
+    public static let snooze = "SNOOZE"
 }
 
 /// The ids an alert push carries (apns, "Payload"), plus what the app's notification extension adds after it fetches
@@ -97,11 +98,25 @@ public struct AlertPayload: Sendable, Equatable {
         fromName = userInfo["fromName"] as? String
         inviteStart = (userInfo["start"] as? String).flatMap(EventAlertPayload.instant)
         inviteEnd = (userInfo["end"] as? String).flatMap(EventAlertPayload.instant)
-        conflicts = ((userInfo["conflicts"] as? [Any]) ?? []).compactMap { c in
-            guard let d = c as? [String: Any], let t = d["title"] as? String,
-                  let at = (d["start"] as? String).flatMap(EventAlertPayload.instant) else { return nil }
-            return (t, at)
+        if let rawConflicts = userInfo["conflicts"] as? [Any] {
+            conflicts = rawConflicts.compactMap { c in
+                guard let d = c as? [String: Any], let t = d["title"] as? String,
+                      let at = (d["start"] as? String).flatMap(EventAlertPayload.instant) else { return nil }
+                return (t, at)
+            }
+        } else if let json = userInfo["conflictsJson"] as? String,
+                  let data = json.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([SerializedConflict].self, from: data) {
+            conflicts = decoded.compactMap { c in
+                guard let at = EventAlertPayload.instant(c.start) else { return nil }
+                return (c.title, at)
+            }
         }
+    }
+
+    private struct SerializedConflict: Codable {
+        var title: String
+        var start: String
     }
 
     public var userInfo: [String: String] {
@@ -116,6 +131,14 @@ public struct AlertPayload: Sendable, Equatable {
         out["fromName"] = fromName
         out["start"] = inviteStart.map(EventAlertPayload.format)
         out["end"] = inviteEnd.map(EventAlertPayload.format)
+        if !conflicts.isEmpty {
+            let items = conflicts.map { SerializedConflict(title: $0.title, start: EventAlertPayload.format($0.start)) }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            if let data = try? encoder.encode(items) {
+                out["conflictsJson"] = String(decoding: data, as: UTF8.self)
+            }
+        }
         return out
     }
 

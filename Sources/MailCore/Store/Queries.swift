@@ -299,6 +299,36 @@ extension Database {
 
     /// `meta` key: the primary send-as address, as the server's settings last said.
     static let primaryIdentityKey = "identity.primary"
+    static func signatureOverrideKey(_ identityId: String) -> String { "identity.signature.\(identityId)" }
+
+    struct SignatureOverride: Codable, Equatable {
+        var text: String
+        var html: String
+    }
+
+    func localSignatureOverride(for identityId: String) throws -> (text: String, html: String)? {
+        guard let raw = try meta(Self.signatureOverrideKey(identityId)),
+              let decoded = try? JSONDecoder.jmap.decode(SignatureOverride.self, from: Data(raw.utf8)) else { return nil }
+        return (decoded.text, decoded.html)
+    }
+
+    func setLocalSignatureOverride(for identityId: String, text: String?, html: String?) throws {
+        if let text, let html {
+            let data = try JSONEncoder.jmap.encode(SignatureOverride(text: text, html: html))
+            try setMeta(Self.signatureOverrideKey(identityId), String(decoding: data, as: UTF8.self))
+        } else {
+            try setMeta(Self.signatureOverrideKey(identityId), nil)
+        }
+    }
+
+    /// The text and HTML signatures for an identity, applying any local override when the server doesn't support `Identity/set`.
+    public func signature(for identityId: String) throws -> (text: String, html: String) {
+        if let override = try localSignatureOverride(for: identityId) { return override }
+        guard let row = try Row.fetchOne(self, sql: "SELECT text_signature, html_signature FROM identity WHERE id = ?", arguments: [identityId]) else {
+            return ("", "")
+        }
+        return ((row["text_signature"] as String?) ?? "", (row["html_signature"] as String?) ?? "")
+    }
 
     /// The account's identities, the primary first (the first of the server's send-as addresses, as last read), then
     /// by address. New mail goes out from the first.
@@ -307,13 +337,123 @@ extension Database {
         let rows = try Row.fetchAll(self, sql: """
             SELECT * FROM identity
             ORDER BY lower(email) = lower(COALESCE((SELECT value FROM meta WHERE key = ?), '')) DESC, email
-            """, arguments: [Self.primaryIdentityKey]).map {
-            IdentityDTO(id: $0["id"], name: $0["name"], email: $0["email"], textSignature: $0["text_signature"])
+            """, arguments: [Self.primaryIdentityKey]).map { r -> IdentityDTO in
+            let id: String = r["id"]
+            let override = try localSignatureOverride(for: id)
+            return IdentityDTO(
+                id: id,
+                name: r["name"],
+                email: r["email"],
+                textSignature: override?.text ?? r["text_signature"],
+                htmlSignature: override?.html ?? r["html_signature"]
+            )
         }
         guard let allowed = access?.allowed else { return rows }
         return rows.filter { allowed.contains($0.email.lowercased()) }.sorted {
             ($0.email.lowercased() == access?.primary ? 0 : 1) < ($1.email.lowercased() == access?.primary ? 0 : 1)
         }
+    }
+
+    /// Pending scheduled/delayed submissions (`undo_status = 'pending'`, with `send_at`), earliest first.
+    public func scheduledSubmissions() throws -> [ScheduledSubmission] {
+        try Row.fetchAll(self, sql: """
+            SELECT s.id, s.email_id, s.thread_id, s.undo_status, s.send_at, s.send_state,
+                   e.subject, e.to_json, e.cc_json, e.bcc_json
+            FROM submission s
+            LEFT JOIN email e ON e.id = s.email_id
+            WHERE s.send_at IS NOT NULL
+              AND s.undo_status = 'pending'
+              AND (s.send_state IS NULL OR s.send_state IN ('queued', 'held'))
+            ORDER BY s.send_at ASC, s.id ASC
+            """).compactMap { r in
+            guard let sendAt: Double = r["send_at"] else { return nil }
+            let recipients = decodeAddresses(r["to_json"]) + decodeAddresses(r["cc_json"]) + decodeAddresses(r["bcc_json"])
+            return ScheduledSubmission(
+                submissionId: r["id"],
+                emailId: (r["email_id"] as String?) ?? "",
+                threadId: r["thread_id"],
+                subject: (r["subject"] as String?) ?? "",
+                recipients: recipients,
+                sendAt: Date(timeIntervalSince1970: sendAt),
+                undoStatus: r["undo_status"],
+                sendState: r["send_state"]
+            )
+        }
+    }
+
+    /// Cached snoozed threads and follow-up reminders, ordered by soonest `until` first.
+    public func snoozedThreads(includeReminders: Bool = true) throws -> [SnoozedThread] {
+        let whereClause = includeReminders ? "" : "WHERE s.remind_only = 0"
+        return try Row.fetchAll(self, sql: """
+            SELECT t.*, t.latest_at AS sort_at, s.snooze_id, s.until, s.remind_only
+            FROM snooze s
+            JOIN thread_row t ON t.thread_id = s.thread_id
+            \(whereClause)
+            ORDER BY s.until ASC, t.latest_at DESC, t.thread_id DESC
+            """).map { r in
+            SnoozedThread(
+                thread: ThreadSummary(r),
+                until: Date(timeIntervalSince1970: r["until"]),
+                remindOnly: r["remind_only"],
+                snoozeId: r["snooze_id"]
+            )
+        }
+    }
+
+    /// Number of currently snoozed threads (and optionally follow-up reminders) whose threads exist locally.
+    public func snoozeCount(includeReminders: Bool = true) throws -> Int {
+        let whereClause = includeReminders ? "" : "WHERE s.remind_only = 0"
+        return try Int.fetchOne(self, sql: """
+            SELECT COUNT(*) FROM snooze s
+            JOIN thread_row t ON t.thread_id = s.thread_id
+            \(whereClause)
+            """) ?? 0
+    }
+
+    /// Active snooze/reminder metadata for a single thread, if any.
+    public func snooze(forThread threadId: String) throws -> (until: Date, remindOnly: Bool, snoozeId: String?)? {
+        guard let r = try Row.fetchOne(self, sql: "SELECT snooze_id, until, remind_only FROM snooze WHERE thread_id = ?", arguments: [threadId]) else {
+            return nil
+        }
+        return (Date(timeIntervalSince1970: r["until"]), r["remind_only"], r["snooze_id"])
+    }
+
+    func upsertSnooze(_ s: SnoozeDTO) throws {
+        let remindOnly = (s.reminder == true) || (s.followUp == true)
+        try execute(
+            sql: """
+                INSERT INTO snooze (thread_id, snooze_id, until, remind_only)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    snooze_id = excluded.snooze_id,
+                    until = excluded.until,
+                    remind_only = excluded.remind_only
+                """,
+            arguments: [s.threadId, s.id, s.until.timeIntervalSince1970, remindOnly])
+    }
+
+    func upsertLocalSnooze(threadId: String, until: Date, remindOnly: Bool, snoozeId: String? = nil) throws {
+        try execute(
+            sql: """
+                INSERT INTO snooze (thread_id, snooze_id, until, remind_only)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    snooze_id = COALESCE(excluded.snooze_id, snooze.snooze_id),
+                    until = excluded.until,
+                    remind_only = excluded.remind_only
+                """,
+            arguments: [threadId, snoozeId, until.timeIntervalSince1970, remindOnly])
+    }
+
+    @discardableResult
+    func deleteSnooze(id snoozeId: String) throws -> String? {
+        let threadId = try String.fetchOne(self, sql: "SELECT thread_id FROM snooze WHERE snooze_id = ?", arguments: [snoozeId])
+        try execute(sql: "DELETE FROM snooze WHERE snooze_id = ?", arguments: [snoozeId])
+        return threadId
+    }
+
+    func deleteSnooze(threadId: String) throws {
+        try execute(sql: "DELETE FROM snooze WHERE thread_id = ?", arguments: [threadId])
     }
 
     public func pendingOutboxCount() throws -> Int {

@@ -61,31 +61,120 @@ extension AccountContext {
         // The series' own rule: a VTIMEZONE's RRULE is its daylight-saving switch, not a repeat.
         let rule = Self.seriesRule(ics)
         return EventDetails(fields: fields, organizer: event?.organizer, attendees: event?.attendees ?? [], me: localCalendarMe(),
-                            recurring: Database.isRecurring(ics), repeats: rule.map(Self.repeatWords), readOnly: calendar?.readOnly ?? true,
+                            recurring: Database.isRecurring(ics), repeats: rule.map { Self.repeatWords($0) }, readOnly: calendar?.readOnly ?? true,
                             pending: pending)
     }
 
-    /// An RRULE in words: "every day", "every weekday", "every 2 weeks on Tuesday", "every month", "every year".
-    static func repeatWords(_ rule: String) -> String {
+    /// An RRULE in words: "every day", "every weekday", "every 2 weeks on Tuesday", "every month on the 15th",
+    /// "every month on the 3rd Thursday", "every month on the last Friday, until Jun 30", "every day, 10 times".
+    public static func repeatWords(_ rule: String, calendar: Calendar = .current, now: Date? = nil) -> String {
         var parts: [String: String] = [:]
         for p in rule.split(separator: ";") {
             let kv = p.split(separator: "=", maxSplits: 1)
-            if kv.count == 2 { parts[kv[0].uppercased()] = String(kv[1]) }
+            if kv.count == 2 { parts[kv[0].uppercased()] = String(kv[1]).uppercased() }
         }
         let n = Int(parts["INTERVAL"] ?? "1") ?? 1
         let days = (parts["BYDAY"] ?? "").split(separator: ",").map(String.init)
+        let monthDays = (parts["BYMONTHDAY"] ?? "").split(separator: ",").compactMap { Int($0) }
+        let months = (parts["BYMONTH"] ?? "").split(separator: ",").compactMap { Int($0) }
         let names = ["SU": "Sunday", "MO": "Monday", "TU": "Tuesday", "WE": "Wednesday", "TH": "Thursday", "FR": "Friday", "SA": "Saturday"]
+        let monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
         func every(_ unit: String) -> String { n == 1 ? "every \(unit)" : "every \(n) \(unit)s" }
-        switch parts["FREQ"]?.uppercased() {
-        case "DAILY": return every("day")
-        case "WEEKLY":
-            if Set(days) == ["MO", "TU", "WE", "TH", "FR"], n == 1 { return "every weekday" }
-            let on = days.compactMap { names[$0] }
-            return every("week") + (on.isEmpty ? "" : " on " + ListFormatter.localizedString(byJoining: on))
-        case "MONTHLY": return every("month")
-        case "YEARLY": return every("year")
-        default: return "on a schedule"
+
+        func ordinal(_ value: Int) -> String {
+            if value == -1 { return "last" }
+            let absVal = abs(value)
+            let suffix: String
+            if (11...13).contains(absVal % 100) {
+                suffix = "th"
+            } else {
+                switch absVal % 10 {
+                case 1: suffix = "st"
+                case 2: suffix = "nd"
+                case 3: suffix = "rd"
+                default: suffix = "th"
+                }
+            }
+            return value < 0 ? "\(absVal)\(suffix)-to-last" : "\(absVal)\(suffix)"
         }
+
+        func formatByDay(_ token: String, withArticle: Bool) -> String? {
+            if let plain = names[token] { return plain }
+            guard token.count > 2 else { return nil }
+            let code = String(token.suffix(2))
+            guard let dayName = names[code], let ord = Int(token.dropLast(2)), ord != 0 else { return nil }
+            let phrase = "\(ordinal(ord)) \(dayName)"
+            return withArticle ? "the \(phrase)" : phrase
+        }
+
+        func formatMonthDays(_ list: [Int]) -> String? {
+            guard !list.isEmpty else { return nil }
+            if list.allSatisfy({ $0 > 0 }) {
+                return "the " + ListFormatter.localizedString(byJoining: list.map(ordinal))
+            }
+            let pieces = list.map { d -> String in
+                if d == -1 { return "the last day" }
+                if d > 0 { return "the \(ordinal(d))" }
+                return "\(-d) days before month end"
+            }
+            return ListFormatter.localizedString(byJoining: pieces)
+        }
+
+        var base: String
+        switch parts["FREQ"] {
+        case "DAILY":
+            base = every("day")
+        case "WEEKLY":
+            if Set(days) == ["MO", "TU", "WE", "TH", "FR"], n == 1 {
+                base = "every weekday"
+            } else {
+                let on = days.compactMap { formatByDay($0, withArticle: false) }
+                base = every("week") + (on.isEmpty ? "" : " on " + ListFormatter.localizedString(byJoining: on))
+            }
+        case "MONTHLY":
+            base = every("month")
+            let byDay = days.compactMap { formatByDay($0, withArticle: true) }
+            if !byDay.isEmpty {
+                base += " on " + ListFormatter.localizedString(byJoining: byDay)
+            } else if let byMonthDay = formatMonthDays(monthDays) {
+                base += " on " + byMonthDay
+            }
+        case "YEARLY":
+            base = every("year")
+            let namedMonths = months.compactMap { (1...12).contains($0) ? monthNames[$0 - 1] : nil }
+            let byDay = days.compactMap { formatByDay($0, withArticle: true) }
+            if !namedMonths.isEmpty && !byDay.isEmpty {
+                base += " on " + ListFormatter.localizedString(byJoining: byDay) + " of " + ListFormatter.localizedString(byJoining: namedMonths)
+            } else if !namedMonths.isEmpty && !monthDays.isEmpty && monthDays.allSatisfy({ $0 > 0 }) {
+                let dayNums = ListFormatter.localizedString(byJoining: monthDays.map(String.init))
+                base += " on " + ListFormatter.localizedString(byJoining: namedMonths) + " " + dayNums
+            } else if !namedMonths.isEmpty {
+                base += " in " + ListFormatter.localizedString(byJoining: namedMonths)
+            } else if !byDay.isEmpty {
+                base += " on " + ListFormatter.localizedString(byJoining: byDay)
+            } else if let byMonthDay = formatMonthDays(monthDays) {
+                base += " on " + byMonthDay
+            }
+        default:
+            return "on a schedule"
+        }
+
+        if let countStr = parts["COUNT"], let c = Int(countStr), c > 0 {
+            base += ", \(c == 1 ? "1 time" : "\(c) times")"
+        } else if let untilRaw = parts["UNTIL"] {
+            let line = ICal.Line(name: "UNTIL", params: untilRaw.count == 8 ? ["VALUE": "DATE"] : [:], value: untilRaw)
+            if let (untilDate, _) = ICal.date(line, local: calendar.timeZone) {
+                let formatter = DateFormatter()
+                formatter.calendar = calendar
+                formatter.timeZone = calendar.timeZone
+                formatter.locale = calendar.locale ?? Locale(identifier: "en_US_POSIX")
+                let sameYear = now.map { calendar.component(.year, from: untilDate) == calendar.component(.year, from: $0) } ?? true
+                formatter.dateFormat = sameYear ? "MMM d" : "MMM d, yyyy"
+                base += ", until \(formatter.string(from: untilDate))"
+            }
+        }
+        return base
     }
 
     /// Undo (`Z`, within `window` seconds): writes back the events as they were before the last change made here. A

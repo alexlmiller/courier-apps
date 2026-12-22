@@ -15,6 +15,36 @@ import AppKit
 public final class AlertCenter {
     public static let shared = AlertCenter()
 
+    /// Which unread count the app icon / dock badge displays across platforms.
+    public enum BadgePreference: String, CaseIterable, Sendable, Identifiable {
+        case important, allInbox, off
+
+        public var id: String { rawValue }
+        public var title: String {
+            switch self {
+            case .important: "Important"
+            case .allInbox: "All Inbox"
+            case .off: "Off"
+            }
+        }
+    }
+
+    private static let badgePreferenceKey = "courier.badgePreference"
+    public private(set) var badgePreference: BadgePreference =
+        UserDefaults.standard.string(forKey: "courier.badgePreference").flatMap(BadgePreference.init(rawValue:)) ?? .important
+
+    public func setBadgePreference(_ preference: BadgePreference) {
+        badgePreference = preference
+        UserDefaults.standard.set(preference.rawValue, forKey: Self.badgePreferenceKey)
+        refreshBadge()
+    }
+
+    /// Triggers an asynchronous badge update when the notification center is active.
+    public func refreshBadge() {
+        guard started else { return }
+        Task { await updateBadge() }
+    }
+
     /// This device's APNs registration, once the system gives a token.
     public internal(set) var token: PushToken?
     public private(set) var permission: UNAuthorizationStatus = .notDetermined
@@ -135,9 +165,7 @@ public final class AlertCenter {
         return Task {
             // The extension stops filling in this account's alerts before anything goes to the network.
             await writeDirectory()
-            #if os(iOS)
             await updateBadge()
-            #endif
             await register(model)
         }
     }
@@ -193,6 +221,7 @@ public final class AlertCenter {
         guard !AppState.isSample(model.id) else { return }
         Task {
             await register(model)
+            await updateBadge()
         }
     }
 
@@ -324,9 +353,7 @@ public final class AlertCenter {
         UserDefaults.standard.removeObject(forKey: Self.eventAlertsKey(model.id))
         await writeDirectory()
         if started, !mine.isEmpty { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: mine) }
-        #if os(iOS)
         await updateBadge()
-        #endif
     }
 
     /// Removals a quit cut off, finished at launch with their push registrations gone: their entries stay a day.
@@ -417,6 +444,8 @@ public final class AlertCenter {
         let reply = UNTextInputNotificationAction(identifier: AlertAction.reply, title: "Reply", options: [.authenticationRequired],
                                                   icon: .init(systemImageName: "arrowshape.turn.up.left"),
                                                   textInputButtonTitle: "Send", textInputPlaceholder: "Reply")
+        let snooze = UNNotificationAction(identifier: AlertAction.snooze, title: "Snooze", options: [],
+                                          icon: .init(systemImageName: "clock"))
         let star = UNNotificationAction(identifier: AlertAction.star, title: "Star", options: [], icon: .init(systemImageName: "star"))
         let delete = UNNotificationAction(identifier: AlertAction.delete, title: "Delete", options: [.destructive, .authenticationRequired],
                                           icon: .init(systemImageName: "trash"))
@@ -425,10 +454,10 @@ public final class AlertCenter {
                                    hiddenPreviewsBodyPlaceholder: "Sign-in code", options: []),
             UNNotificationCategory(identifier: AlertCategory.link, actions: [open, done], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Sign-in link", options: []),
-            UNNotificationCategory(identifier: AlertCategory.mail, actions: [done, reply, star, read, delete], intentIdentifiers: [],
+            UNNotificationCategory(identifier: AlertCategory.mail, actions: [done, reply, snooze, star, read, delete], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "New mail",
                                    categorySummaryFormat: "%u more", options: []),
-            UNNotificationCategory(identifier: AlertCategory.organize, actions: [done, star, read, delete], intentIdentifiers: []),
+            UNNotificationCategory(identifier: AlertCategory.organize, actions: [done, snooze, star, read, delete], intentIdentifiers: []),
             UNNotificationCategory(identifier: AlertCategory.copyOnly, actions: [copy], intentIdentifiers: []),
             UNNotificationCategory(identifier: AlertCategory.linkOnly, actions: [open], intentIdentifiers: []),
             invitationCategory,
@@ -543,7 +572,7 @@ public final class AlertCenter {
             guard let partstat = AlertAction.partstat(action), let model = await model(for: payload) else { return }
             resumeForAction()
             await answer(partstat, payload: payload, in: model)
-        case AlertAction.done, AlertAction.markRead, AlertAction.star, AlertAction.delete:
+        case AlertAction.done, AlertAction.markRead, AlertAction.star, AlertAction.delete, AlertAction.snooze:
             guard let model = await model(for: payload) else { return }
             resumeForAction()
             // The alert can come before the sync that brings its message.
@@ -557,6 +586,11 @@ public final class AlertCenter {
             case AlertAction.done: _ = try? await model.context.archive(threadIds: [payload.threadId], only: scope)
             case AlertAction.star: _ = try? await model.context.setFlagged(emailId: payload.emailId, threadId: payload.threadId)
             case AlertAction.delete: _ = try? await model.context.move(threadIds: [payload.threadId], toRole: "trash", only: scope)
+            case AlertAction.snooze:
+                let now = Date()
+                if let until = SnoozeTime.laterToday.date(after: now) ?? SnoozeTime.tomorrow.date(after: now) {
+                    _ = try? await model.context.snooze(threadIds: [payload.threadId], until: until)
+                }
             default: _ = try? await model.context.setSeen(threadIds: [payload.threadId], true, only: scope)
             }
             await model.context.waitForSync()
@@ -583,8 +617,7 @@ public final class AlertCenter {
             // Addressed and titled from the alert, so the copy that may reach the server's Drafts reads as a reply.
             let to = payload.from.map { [EmailAddress(name: payload.fromName, email: $0)] } ?? []
             // The alert's subtitle, less the account name it carries when there are several.
-            let shown = subject.map { $0.hasPrefix("\(model.record.name) · ") ? String($0.dropFirst(model.record.name.count + 3)) : $0 }
-            let re = shown.map { $0.lowercased().hasPrefix("re:") ? $0 : "Re: \($0)" } ?? ""
+            let re = Self.replySubject(from: subject, accountName: model.record.name)
             var kept = model.newDraft(to: to, subject: re, body: text)
             if let id { kept.id = id }
             do {
@@ -616,6 +649,20 @@ public final class AlertCenter {
         default:
             break
         }
+    }
+
+    /// Builds an offline reply subject from a notification subtitle, never producing a bare `"Re: "` or using the
+    /// account name as a subject.
+    public nonisolated static func replySubject(from subtitle: String?, accountName: String) -> String {
+        guard var raw = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return "" }
+        let separatorPrefix = "\(accountName) ·"
+        if raw.hasPrefix(separatorPrefix) {
+            raw = String(raw.dropFirst(separatorPrefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if raw.caseInsensitiveCompare(accountName) == .orderedSame {
+            return ""
+        }
+        guard !raw.isEmpty else { return "" }
+        return raw.lowercased().hasPrefix("re:") ? raw : "Re: \(raw)"
     }
 
     /// One draft per alert reply, so the outbox's once-only send holds even across launches.
@@ -732,6 +779,44 @@ public final class AlertCenter {
     }
 
     func recoveredRequest(_ content: UNMutableNotificationContent, replacing: String?) -> UNNotificationRequest? {
+        if let event = EventAlertPayload(userInfo: content.userInfo) {
+            guard let local = event.localAccountId, let device = event.deviceId,
+                  let model = app?.models.first(where: { $0.id == local }),
+                  !removed.contains(local), !AppState.isSample(local), eventAlertsShown(local),
+                  (try? model.context.storedServerAccountId()) == event.accountId,
+                  (try? model.context.pushRegistration())?.id == device else { return nil }
+            let directory = PushDirectory.load(from: directoryURL)
+            let entries = directory.entries(for: event)
+            guard entries.count == 1, let entry = entries.first, entry.id == local,
+                  entry.alerts, entry.retiredUntil == nil else { return nil }
+            let account = directory.accounts.filter { $0.retiredUntil == nil }.count > 1 ? entry.name : nil
+            var info = content.userInfo
+            info["localAccountId"] = local
+            info["enriched"] = "1"
+            if event.title != nil {
+                let text = EventAlertText.served(event, subtitle: content.subtitle, body: content.body, account: account)
+                content.title = text.title
+                content.subtitle = text.subtitle
+                content.body = text.body
+                content.categoryIdentifier = EventAlertPayload.category(join: event.join, location: event.location)
+            } else if let stored = model.context.eventAlertEvent(event) {
+                let text = EventAlertText(event: stored, account: account)
+                content.title = text.title
+                content.subtitle = text.subtitle
+                content.body = text.body
+                content.categoryIdentifier = EventAlertPayload.category(join: stored.join, location: stored.location)
+                if let join = stored.join { info["join"] = join.absoluteString }
+                if let location = stored.location { info["location"] = location }
+            } else if !event.enriched && content.title.isEmpty {
+                return nil
+            }
+            content.userInfo = info
+            content.threadIdentifier = "\(local)/calendar"
+            content.interruptionLevel = .timeSensitive
+            if replacing != nil { content.sound = nil }
+            let id = replacing ?? EventAlertPayload.notificationId(local: local, href: event.eventHref, start: event.start)
+            return UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        }
         guard let payload = AlertPayload(userInfo: content.userInfo), payload.enriched,
               let local = payload.localAccountId, let device = payload.deviceId,
               let model = app?.models.first(where: { $0.id == local }),
@@ -865,9 +950,7 @@ public final class AlertCenter {
             repeat {
                 pruneAgain.remove(model.id)
                 await pruneDelivered(for: model)
-                #if os(iOS)
                 await updateBadge()
-                #endif
             } while pruneAgain.contains(model.id)
             pruning.remove(model.id)
         }
@@ -904,17 +987,40 @@ public final class AlertCenter {
         if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
     }
 
-    #if os(iOS)
-    /// The badge a push sets is its account's Inbox unread count; the app keeps it current: the sum over the accounts
-    /// that alert on this device.
-    private func updateBadge() async {
-        guard started else { return }
-        let count = (app?.models ?? [])
-            .filter { !AppState.isSample($0.id) && !removed.contains($0.id) && level($0.id) != .off }
-            .reduce(0) { $0 + $1.context.inboxUnread() }
-        try? await UNUserNotificationCenter.current().setBadgeCount(count)
+    /// Computes the app/dock badge count according to `badgePreference` across all active accounts.
+    public func badgeCount() -> Int {
+        guard badgePreference != .off else { return 0 }
+        let active = (app?.models ?? []).filter { !AppState.isSample($0.id) && !removed.contains($0.id) }
+        #if os(iOS)
+        let counted = active.filter { level($0.id) != .off }
+        #else
+        let counted = active
+        #endif
+        switch badgePreference {
+        case .important:
+            return counted.reduce(0) { total, model in
+                if let imp = model.lanes.first(where: { $0.id == "important" }) {
+                    return total + imp.unread
+                }
+                return total + model.context.inboxUnread()
+            }
+        case .allInbox:
+            return counted.reduce(0) { $0 + $1.context.inboxUnread() }
+        case .off:
+            return 0
+        }
     }
-    #endif
+
+    /// Updates the system app icon / dock tile badge across platforms.
+    public func updateBadge() async {
+        guard started else { return }
+        let count = badgeCount()
+        #if os(iOS)
+        try? await UNUserNotificationCenter.current().setBadgeCount(count)
+        #else
+        NSApp.dockTile.badgeLabel = count > 0 ? "\(count)" : nil
+        #endif
+    }
 
     /// Settings' "Send a Test Alert": a made-up sign-in code alert, so the buttons can be tried without mail.
     public func sendTestAlert(for model: AccountModel) async {

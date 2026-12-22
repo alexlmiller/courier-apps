@@ -79,7 +79,7 @@ import Testing
         for change in changes {
             let text = try #require(change.ics)
             #expect(!text.contains("ATTENDEE") && !text.contains("ORGANIZER") && !text.contains("mid:"))
-            #expect(text.contains("ACTION:NONE") && !text.contains("ACTION:DISPLAY") && !text.contains("ACTION:EMAIL"))
+            #expect(!text.contains("VALARM") && !text.contains("ACTION:NONE") && !text.contains("ACTION:DISPLAY") && !text.contains("ACTION:EMAIL"))
         }
         #expect(try items(ctx).map(\.summary) == ["Coffee", "Lunch"])
         #expect(try await ctx.undoCalendarChange())

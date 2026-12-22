@@ -60,6 +60,7 @@ extension Database {
                 """, arguments: [emailId, i, blob, name, type, max(p.size ?? 0, 0), cid, inline,
                                  files["\(i)/\(blob)"]?.0, files["\(i)/\(blob)"]?.1])
         }
+        try indexForSearch(emailId: emailId)
     }
 
     /// The sender's file name, reduced to one safe path component of at most 255 bytes (APFS's limit), keeping

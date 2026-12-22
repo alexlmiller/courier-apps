@@ -57,8 +57,10 @@ extension Database {
     }
 
     /// The invitations among these emails, keyed by email id. `me`: this account's addresses, lowercased.
-    public func invitations(_ emailIds: [String], me: Set<String>, now: Date = Date()) throws -> [String: Invitation] {
+    /// `hidden`: calendar hrefs excluded from selection and conflict checks; sync-rule `copyOf` mirrors are deduplicated.
+    public func invitations(_ emailIds: [String], me: Set<String>, hidden: Set<String> = [], now: Date = Date()) throws -> [String: Invitation] {
         guard !emailIds.isEmpty else { return [:] }
+        let cals = try calendars()
         let rows = try Row.fetchAll(self, sql: """
             SELECT id, calendar_uid, calendar_method FROM email
             WHERE calendar_uid IS NOT NULL AND id IN (\(emailIds.map { _ in "?" }.joined(separator: ",")))
@@ -66,15 +68,16 @@ extension Database {
         var out: [String: Invitation] = [:]
         for r in rows {
             let id: String = r["id"], uid: String = r["calendar_uid"]
-            let all = try occurrences(uid: uid)
+            let all = try occurrences(uid: uid, calendars: cals, hidden: hidden)
             let item = all.first { $0.end > now } ?? all.last
             var inv = Invitation(emailId: id, method: (r["calendar_method"] as String?) ?? "REQUEST", item: item, conflicts: [], people: [],
                                  myAnswer: item?.myPartstat, from: nil, writable: false)
             if let item {
                 if !item.allDay {
-                    let around = try occurrences(from: item.start, to: item.end)
+                    let around = CalendarGrid.merge(try occurrences(from: item.start, to: item.end), calendars: cals, hidden: hidden).map(\.item)
                     inv.conflicts = around.filter { (o: CalendarItem) -> Bool in
-                        let other = o.uid != uid && !o.allDay && !o.declined && !o.cancelled
+                        let same = o.uid == uid || o.copyOf == uid || (item.copyOf != nil && (o.uid == item.copyOf || o.copyOf == item.copyOf))
+                        let other = !same && !o.allDay && !o.declined && !o.cancelled
                         return other && o.start < item.end && o.end > item.start
                     }
                 }
@@ -104,19 +107,25 @@ extension Database {
                            from: (r["from_name"] as String?) ?? r["from_email"], date: Date(timeIntervalSince1970: r["received_at"]))
     }
 
-    /// Every stored occurrence of one UID, by start, the first calendar's copy of each.
-    func occurrences(uid: String) throws -> [CalendarItem] {
-        var seen = Set<Double>()
-        return try Row.fetchAll(self, sql: """
-            SELECT o.*, c.name AS calendar_name, c.color FROM occurrence o JOIN calendar c ON c.href = o.calendar_href
-            WHERE o.uid = ? ORDER BY o.start, c.read_only, c.position
-            """, arguments: [uid]).compactMap { r in
-            guard seen.insert(r["start"]).inserted else { return nil }
-            return CalendarItem(eventHref: r["event_href"], recurrenceId: r["recurrence_id"], calendarHref: r["calendar_href"],
-                                calendarName: r["calendar_name"], color: r["color"], uid: r["uid"],
-                                start: Date(timeIntervalSince1970: r["start"]), end: Date(timeIntervalSince1970: r["end"]),
-                                allDay: r["all_day"], summary: r["summary"], location: r["location"], status: r["status"],
-                                joinURL: (r["join_url"] as String?).flatMap(URL.init(string:)), myPartstat: r["my_partstat"])
+    /// Every stored occurrence of one UID (including sync-rule copies), deduplicated with hidden calendars respected.
+    func occurrences(uid: String, calendars cals: [CalendarInfo]? = nil, hidden: Set<String> = []) throws -> [CalendarItem] {
+        let cals = try cals ?? calendars()
+        let raw = try Row.fetchAll(self, sql: """
+            SELECT o.*, c.name AS calendar_name, c.color, e.working_location
+            FROM occurrence o
+            JOIN calendar c ON c.href = o.calendar_href
+            JOIN event e ON e.href = o.event_href
+            WHERE o.uid = ? OR o.copy_of = ?
+            ORDER BY o.start, c.read_only, c.position
+            """, arguments: [uid, uid]).map { r in
+            CalendarItem(eventHref: r["event_href"], recurrenceId: r["recurrence_id"], calendarHref: r["calendar_href"],
+                         calendarName: r["calendar_name"], color: r["color"], uid: r["uid"],
+                         start: Date(timeIntervalSince1970: r["start"]), end: Date(timeIntervalSince1970: r["end"]),
+                         allDay: r["all_day"], summary: r["summary"], location: r["location"], status: r["status"],
+                         joinURL: (r["join_url"] as String?).flatMap(URL.init(string:)), myPartstat: r["my_partstat"],
+                         people: Self.people(r["people"]), copyOf: r["copy_of"], detail: r["detail"] ?? 0,
+                         workingLocation: r["working_location"])
         }
+        return CalendarGrid.merge(raw, calendars: cals, hidden: hidden).map(\.item).sorted { $0.start < $1.start }
     }
 }

@@ -293,7 +293,8 @@ import Testing
         #expect(p.text.hasSuffix("line javascript:alert(1)") && p.view.links.count == 1, "anything else pastes as text")
         p.undo.undo()
         #expect(p.text.hasSuffix("line two"), "a paste is one step of the undo")
-        #expect(p.view.readablePasteboardTypes == [.string, .URL], "only plain text and a link's address are read from the pasteboard")
+        #expect(p.view.readablePasteboardTypes == [.fileURL, .png, .tiff, .rtf, .html, .string, .URL],
+                "supports plain text, links, safe rich text, pasted images, and copied files")
     }
 
     /// Pasting an address over selected text links the text and keeps it, whatever form the address is copied in.

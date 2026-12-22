@@ -234,6 +234,21 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
         var snooze = false
         /// `Snooze` objects by id: thread, until, returnOnReply, reminder.
         var snoozes: [String: (threadId: String, until: String, returnOnReply: Bool, reminder: Bool, followUp: Bool)] = [:]
+        /// Stored sendAt ISO8601 strings per submission id (`HOLDUNTIL` / `HOLDFOR`).
+        var submissionSendAt: [String: String] = [:]
+        /// Stored identity signatures (id -> (text, html)).
+        var identitySignatures: [String: (text: String, html: String)] = [:]
+        /// When true, `Identity/set` returns `forbidden` so tests can verify local fallback.
+        var refuseIdentitySet = false
+        /// Advertises `Capability.threadNotes`.
+        var threadNotes = false
+        var notes: [String: (threadId: String, anchorEmailIds: [String], body: String, created: String, updated: String)] = [:]
+        /// Advertises `Capability.vacationResponse`.
+        var vacationResponse = false
+        var vacation: VacationResponseDTO = VacationResponseDTO(isEnabled: false)
+        /// Advertises `Capability.spam`.
+        var spam = false
+        var spamRules: [String: (sender: String, verdict: String, source: String)] = [:]
     }
 
     let state = Mutex(State())
@@ -585,6 +600,9 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
         case "TrackingEvent": Capability.tracking
         case "CalendarFeed", "EventAlert": Capability.calendar
         case "Snooze": Capability.snooze
+        case "ThreadNote": Capability.threadNotes
+        case "VacationResponse": Capability.vacationResponse
+        case "SpamRule": Capability.spam
         default: nil
         }
         if let method, lacks(method) { return "unknownMethod" }
@@ -662,6 +680,9 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
         if with({ $0.tracking }) { capabilities[Capability.tracking] = [:] }
         if with({ $0.unsubscribeStatus != nil }) { capabilities[Capability.unsubscribe] = [:] }
         if with({ $0.snooze }) { capabilities[Capability.snooze] = [:] }
+        if with({ $0.threadNotes }) { capabilities[Capability.threadNotes] = [:] }
+        if with({ $0.vacationResponse }) { capabilities[Capability.vacationResponse] = [:] }
+        if with({ $0.spam }) { capabilities[Capability.spam] = [:] }
         var accountCapabilities: [String: JSONValue] = [:]
         if with({ $0.maxDelayedSend }) > 0 {
             accountCapabilities[Capability.submission] = ["maxDelayedSend": .number(Double(with { $0.maxDelayedSend }))]
@@ -669,7 +690,8 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
         let account = with { $0.primaryAccount }
         // The extensions are account capabilities too, as cf-mail-server lists them (`src/jmap/routes.ts`).
         var extensions: [String: JSONValue] = [:]
-        for c in [Capability.outbound, Capability.triage, Capability.settings, Capability.snooze, Capability.unsubscribe] where capabilities[c] != nil { extensions[c] = [:] }
+        for c in [Capability.outbound, Capability.triage, Capability.settings, Capability.snooze, Capability.unsubscribe,
+                  Capability.threadNotes, Capability.vacationResponse, Capability.spam] where capabilities[c] != nil { extensions[c] = [:] }
         if with({ $0.review != nil }) { extensions[Capability.triage] = ["splitReview": true] }
         if with({ $0.contextualImport }) { extensions[Capability.triage] = ["contextualImport": true] }
         if capabilities[Capability.tracking] != nil { extensions[Capability.tracking] = ["retentionDays": 180] }
@@ -743,19 +765,45 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
                 if s.emailChangeAfterMailboxGet { s.emailChangeAfterMailboxGet = false; Self.log(&s, "Email", "moving") }
                 return [(name, ["accountId": "acct", "state": state, "list": .array(list), "notFound": .strings((asked ?? []).filter { s.mailboxes[$0] == nil })])]
             case ("Identity", "get"):
-                let more = s.moreIdentities.map { JSONValue.object(["id": .string($0.id), "name": "Me", "email": .string($0.email)]) }
+                func identityJSON(_ id: String, _ email: String) -> JSONValue {
+                    var obj: [String: JSONValue] = ["id": .string(id), "name": "Me", "email": .string(email)]
+                    if let sig = s.identitySignatures[id] {
+                        obj["textSignature"] = .string(sig.text)
+                        obj["htmlSignature"] = .string(sig.html)
+                    }
+                    return .object(obj)
+                }
+                let more = s.moreIdentities.map { identityJSON($0.id, $0.email) }
                 return [(name, ["accountId": "acct", "state": state,
-                                "list": .array([["id": "id-me", "name": "Me", "email": "me@example.test"]] + more), "notFound": []])]
+                                "list": .array([identityJSON("id-me", "me@example.test")] + more), "notFound": []])]
+            case ("Identity", "set"):
+                if s.refuseIdentitySet { return [("error", ["type": "forbidden"])] }
+                let valid = Set(["id-me"] + s.moreIdentities.map(\.id))
+                var updated: [String: JSONValue] = [:], notUpdated: [String: JSONValue] = [:]
+                for (id, patch) in args["update"]?.object ?? [:] {
+                    guard valid.contains(id) else { notUpdated[id] = ["type": "notFound"]; continue }
+                    var current = s.identitySignatures[id] ?? ("", "")
+                    if let t = patch["textSignature"]?.string { current.text = t }
+                    if let h = patch["htmlSignature"]?.string { current.html = h }
+                    s.identitySignatures[id] = current
+                    Self.log(&s, "Identity", id)
+                    updated[id] = .null
+                }
+                return [(name, ["accountId": "acct", "updated": .object(updated), "notUpdated": .object(notUpdated)])]
             case ("EmailSubmission", "get"):
                 let ids = args["ids"]?.array?.compactMap(\.string) ?? Array(s.submissions.keys)
                 // RFC 8620 section 5.1: more ids than maxObjectsInGet is an error.
                 if ids.count > s.maxObjectsInGet { return [("error", ["type": "requestTooLarge"])] }
                 let list: [JSONValue] = ids.compactMap { id in
                     s.submissions[id].map { sub in
+                        let st = s.sendStates[id]
+                        let pendingUndo = (st?.state == "queued" || st?.state == "held") && !s.canceled.contains(id)
                         var o: [String: JSONValue] = ["id": .string(id), "emailId": .string(sub.emailId),
                                                       "identityId": .string(sub.identityId),
-                                                      "undoStatus": s.canceled.contains(id) ? "canceled" : "final"]
-                        if let st = s.sendStates[id] {
+                                                      "undoStatus": s.canceled.contains(id) ? "canceled" : (pendingUndo ? "pending" : "final")]
+                        if let threadId = s.emails[sub.emailId]?.threadId { o["threadId"] = .string(threadId) }
+                        if let sendAt = s.submissionSendAt[id] { o["sendAt"] = .string(sendAt) }
+                        if let st {
                             o["sendState"] = .string(st.state)
                             o["sendError"] = st.error.map(JSONValue.string) ?? .null
                             o["sentEmailId"] = st.sentEmailId.map(JSONValue.string) ?? .null
@@ -866,12 +914,23 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
                     s.nextId += 1
                     let id = "s\(s.nextId)"
                     s.submissions[id] = (emailId, v["identityId"]?.string ?? "")
-                    let delayed = s.maxDelayedSend > 0 && v["envelope"]?["mailFrom"]?["parameters"]?["HOLDFOR"] != nil
+                    let params = v["envelope"]?["mailFrom"]?["parameters"]
+                    let holdFor = params?["HOLDFOR"]?.string.flatMap(Int.init)
+                    let holdUntil = params?["HOLDUNTIL"]?.string
+                    let delayed = s.maxDelayedSend > 0 && (holdFor != nil || holdUntil != nil)
+                    if let holdUntil {
+                        s.submissionSendAt[id] = holdUntil
+                    } else if let holdFor, delayed {
+                        s.submissionSendAt[id] = JMAPDate.format(Date().addingTimeInterval(TimeInterval(holdFor)))
+                    }
                     if s.outbound || delayed { s.sendStates[id] = ("queued", nil, nil) }
                     if s.tracking, v["track"] == true { s.tracked.insert(id) }
                     for k in keys { s.idempotency[k] = id }
                     Self.log(&s, "EmailSubmission", id)
-                    created[cid] = ["id": .string(id), "undoStatus": s.outbound || delayed ? "pending" : "final"]
+                    var createdObj: [String: JSONValue] = ["id": .string(id), "undoStatus": s.outbound || delayed ? "pending" : "final"]
+                    if let threadId = s.emails[emailId]?.threadId { createdObj["threadId"] = .string(threadId) }
+                    if let sendAt = s.submissionSendAt[id] { createdObj["sendAt"] = .string(sendAt) }
+                    created[cid] = .object(createdObj)
                     createdIds[cid] = id
                 }
                 // RFC 8621 section 7.5: only `undoStatus: canceled` may be set, and only while the send can be stopped
@@ -1073,6 +1132,16 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
                 }
                 return [(name, ["accountId": "acct", "state": state, "list": .array(list),
                                 "notFound": .strings(ids.filter { s.trackingEvents[$0] == nil })])]
+            case ("Snooze", "get"):
+                let ids = args["ids"]?.array?.compactMap(\.string) ?? s.snoozes.keys.sorted()
+                let list: [JSONValue] = ids.compactMap { id in
+                    s.snoozes[id].map { sn in
+                        ["id": .string(id), "threadId": .string(sn.threadId), "until": .string(sn.until),
+                         "returnOnReply": .bool(sn.returnOnReply), "reminder": .bool(sn.reminder), "followUp": .bool(sn.followUp)]
+                    }
+                }
+                return [(name, ["accountId": "acct", "state": state, "list": .array(list),
+                                "notFound": .strings(ids.filter { s.snoozes[$0] == nil })])]
             case ("Snooze", "query"):
                 let threadFilter = args["filter"]?["threadId"]?.string
                 let ids = s.snoozes.filter { threadFilter == nil || $0.value.threadId == threadFilter }.map(\.key).sorted()
@@ -1090,10 +1159,12 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
                     s.nextId += 1
                     let id = "sn\(s.nextId)"
                     s.snoozes[id] = (thread, until, v["returnOnReply"]?.bool ?? true, !inInbox, v["followUp"]?.bool ?? false)
+                    Self.log(&s, "Snooze", id)
                     created[cid] = ["id": .string(id), "reminder": .bool(!inInbox)]
                 }
                 var destroyed: [JSONValue] = []
                 for id in args["destroy"]?.array?.compactMap(\.string) ?? [] where s.snoozes.removeValue(forKey: id) != nil {
+                    Self.log(&s, "Snooze", id)
                     destroyed.append(.string(id))
                 }
                 for (id, v) in args["update"]?.object ?? [:] {
@@ -1101,10 +1172,124 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
                     if let until = v["until"]?.string { existing.until = until }
                     if let ror = v["returnOnReply"]?.bool { existing.returnOnReply = ror }
                     s.snoozes[id] = existing
+                    Self.log(&s, "Snooze", id)
                     updated[id] = .null
                 }
                 return [(name, ["accountId": "acct", "created": .object(created), "notCreated": .object(notCreated),
                                 "updated": .object(updated), "notUpdated": .object(notUpdated), "destroyed": .array(destroyed)])]
+            case ("ThreadNote", "query"):
+                let threadFilter = args["filter"]?["threadId"]?.string
+                let ids = s.notes.filter { threadFilter == nil || $0.value.threadId == threadFilter }
+                    .sorted { ($0.value.updated, $0.key) > ($1.value.updated, $1.key) }
+                    .map(\.key)
+                return [(name, ["accountId": "acct", "ids": .strings(ids), "position": 0])]
+            case ("ThreadNote", "get"):
+                let ids = args["ids"]?.array?.compactMap(\.string) ?? s.notes.keys.sorted()
+                let list: [JSONValue] = ids.compactMap { id in
+                    s.notes[id].map { n in
+                        ["id": .string(id), "threadId": .string(n.threadId), "anchorEmailIds": .strings(n.anchorEmailIds),
+                         "body": .string(n.body), "created": .string(n.created), "updated": .string(n.updated)]
+                    }
+                }
+                return [(name, ["accountId": "acct", "state": state, "list": .array(list),
+                                "notFound": .strings(ids.filter { s.notes[$0] == nil })])]
+            case ("ThreadNote", "set"):
+                var created: [String: JSONValue] = [:], notCreated: [String: JSONValue] = [:]
+                var updated: [String: JSONValue] = [:], notUpdated: [String: JSONValue] = [:]
+                var destroyed: [String] = [], notDestroyed: [String: JSONValue] = [:]
+                let nowISO = JMAPDate.format(Date())
+                for (cid, v) in args["create"]?.object ?? [:] {
+                    guard let threadId = v["threadId"]?.string, !threadId.isEmpty, let body = v["body"]?.string else {
+                        notCreated[cid] = ["type": "invalidProperties"]; continue
+                    }
+                    s.nextId += 1
+                    let id = "tn\(s.nextId)"
+                    let anchors = s.emails.values.filter { $0.threadId == threadId }.map(\.id).sorted()
+                    s.notes[id] = (threadId, anchors, body, nowISO, nowISO)
+                    created[cid] = ["id": .string(id), "anchorEmailIds": .strings(anchors), "created": .string(nowISO), "updated": .string(nowISO)]
+                }
+                for (id, patch) in args["update"]?.object ?? [:] {
+                    guard var existing = s.notes[id] else { notUpdated[id] = ["type": "notFound"]; continue }
+                    guard let body = patch["body"]?.string else { notUpdated[id] = ["type": "invalidProperties"]; continue }
+                    existing.body = body
+                    existing.updated = nowISO
+                    s.notes[id] = existing
+                    updated[id] = ["updated": .string(nowISO)]
+                }
+                for id in args["destroy"]?.array?.compactMap(\.string) ?? [] {
+                    if s.notes.removeValue(forKey: id) != nil { destroyed.append(id) } else { notDestroyed[id] = ["type": "notFound"] }
+                }
+                return [(name, ["accountId": "acct", "created": .object(created), "notCreated": .object(notCreated),
+                                "updated": .object(updated), "notUpdated": .object(notUpdated),
+                                "destroyed": .strings(destroyed), "notDestroyed": .object(notDestroyed)])]
+            case ("VacationResponse", "get"):
+                let v = s.vacation
+                let obj: JSONValue = [
+                    "id": .string(v.id),
+                    "isEnabled": .bool(v.isEnabled),
+                    "fromDate": v.fromDate.map { .string(JMAPDate.format($0)) } ?? .null,
+                    "toDate": v.toDate.map { .string(JMAPDate.format($0)) } ?? .null,
+                    "subject": v.subject.map(JSONValue.string) ?? .null,
+                    "textBody": v.textBody.map(JSONValue.string) ?? .null,
+                    "htmlBody": v.htmlBody.map(JSONValue.string) ?? .null,
+                ]
+                return [(name, ["accountId": "acct", "state": state, "list": [obj], "notFound": []])]
+            case ("VacationResponse", "set"):
+                var updated: [String: JSONValue] = [:], notUpdated: [String: JSONValue] = [:]
+                for (id, patch) in args["update"]?.object ?? [:] {
+                    guard id == VacationResponseDTO.singletonId else { notUpdated[id] = ["type": "notFound"]; continue }
+                    if let en = patch["isEnabled"]?.bool { s.vacation.isEnabled = en }
+                    if let from = patch["fromDate"] { s.vacation.fromDate = from.string.flatMap(JMAPDate.parse) }
+                    if let to = patch["toDate"] { s.vacation.toDate = to.string.flatMap(JMAPDate.parse) }
+                    if let subj = patch["subject"] { s.vacation.subject = subj.string }
+                    if let txt = patch["textBody"] { s.vacation.textBody = txt.string }
+                    if let html = patch["htmlBody"] { s.vacation.htmlBody = html.string }
+                    updated[id] = .null
+                }
+                return [(name, ["accountId": "acct", "updated": .object(updated), "notUpdated": .object(notUpdated)])]
+            case ("SpamRule", "query"):
+                let senderFilter = args["filter"]?["sender"]?.string?.lowercased()
+                let ids = s.spamRules.filter { senderFilter == nil || $0.value.sender == senderFilter }.keys.sorted()
+                return [(name, ["accountId": "acct", "ids": .strings(ids), "position": 0])]
+            case ("SpamRule", "get"):
+                let ids = args["ids"]?.array?.compactMap(\.string) ?? s.spamRules.keys.sorted()
+                let list: [JSONValue] = ids.compactMap { id in
+                    s.spamRules[id].map { r in
+                        ["id": .string(id), "sender": .string(r.sender), "verdict": .string(r.verdict), "source": .string(r.source)]
+                    }
+                }
+                return [(name, ["accountId": "acct", "state": state, "list": .array(list),
+                                "notFound": .strings(ids.filter { s.spamRules[$0] == nil })])]
+            case ("SpamRule", "set"):
+                var created: [String: JSONValue] = [:], notCreated: [String: JSONValue] = [:]
+                var updated: [String: JSONValue] = [:], notUpdated: [String: JSONValue] = [:]
+                var destroyed: [String] = [], notDestroyed: [String: JSONValue] = [:]
+                for (cid, v) in args["create"]?.object ?? [:] {
+                    guard let sender = v["sender"]?.string?.lowercased(), !sender.isEmpty,
+                          let verdict = v["verdict"]?.string, ["junk", "notjunk"].contains(verdict) else {
+                        notCreated[cid] = ["type": "invalidProperties"]; continue
+                    }
+                    if s.spamRules.values.contains(where: { $0.sender == sender }) {
+                        notCreated[cid] = ["type": "alreadyExists"]; continue
+                    }
+                    s.nextId += 1
+                    let id = "sr\(s.nextId)"
+                    s.spamRules[id] = (sender, verdict, v["source"]?.string ?? "manual")
+                    created[cid] = ["id": .string(id)]
+                }
+                for (id, patch) in args["update"]?.object ?? [:] {
+                    guard var existing = s.spamRules[id] else { notUpdated[id] = ["type": "notFound"]; continue }
+                    if let verdict = patch["verdict"]?.string { existing.verdict = verdict }
+                    if let source = patch["source"]?.string { existing.source = source }
+                    s.spamRules[id] = existing
+                    updated[id] = .null
+                }
+                for id in args["destroy"]?.array?.compactMap(\.string) ?? [] {
+                    if s.spamRules.removeValue(forKey: id) != nil { destroyed.append(id) } else { notDestroyed[id] = ["type": "notFound"] }
+                }
+                return [(name, ["accountId": "acct", "created": .object(created), "notCreated": .object(notCreated),
+                                "updated": .object(updated), "notUpdated": .object(notUpdated),
+                                "destroyed": .strings(destroyed), "notDestroyed": .object(notDestroyed)])]
             case ("TrackingEvent", "query"):
                 let all = s.trackingEvents.sorted { ($0.value.at, $0.key) > ($1.value.at, $1.key) }.map(\.key)
                 let position = args["position"]?.int ?? 0
@@ -1139,7 +1324,7 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
                 else if case .number(let n) = value { n.rounded() == n && n >= 0 && n <= 40_320 }
                 else { false }
                 return ok ? Optional.none : ["type": "invalidProperties", "description": "minutes from 0 to 40320, or null for no default alert"]
-            case HostedProcessingConsent.key:
+            case HostedProcessingConsent.key, ServerSettings.hybridSpamKey:
                 return value.bool != nil ? Optional.none : ["type": "invalidProperties"]
             case LaneSync.settingKey:
                 let ok = value.array != nil && (value.array?.count ?? 0) <= 25
@@ -1271,6 +1456,7 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
         case "Setting": return s.settings[id] != nil
         case "PushDevice": return s.pushDevices[id] != nil
         case "TrackingEvent": return s.trackingEvents[id] != nil
+        case "Snooze": return s.snoozes[id] != nil
         default: return true
         }
     }

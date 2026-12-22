@@ -59,23 +59,38 @@ extension AccountModel {
         if let d = TimeText.day(free ?? line, now: now) {
             out.day = d
             let end = Calendar.current.date(byAdding: .day, value: 1, to: d)!
-            let items = ((try? context.mail.read { try $0.occurrences(from: d, to: end) }) ?? [])
+            let hidden = hiddenCalendars
+            let raw = (try? context.mail.read { try $0.occurrences(from: d, to: end) }) ?? []
+            let items = CalendarGrid.merge(raw, calendars: calendars, hidden: hidden).map(\.item)
                 .filter { !$0.cancelled && !$0.declined && $0.start < end && $0.end > d }
             out.dayEvents = Set(items.map { "\($0.uid)\($0.start)" }).count
-            out.free = Self.gaps(items.filter { !$0.allDay }, day: d, now: now)
+            out.free = Self.gaps(items.filter { !$0.allDay }, day: d, now: now, settings: calendarSettings)
         } else if free == nil {
             let r = quickAddParser(now: now).parse(line)
             if CalendarLookup.makesEvent(r) { out.create = r }
             let q = EventQuery.parse(line, now: now)
+            let hidden = hiddenCalendars
             // Event search: any text that isn't a date. A line that makes an event searches its title words only.
-            out.events = (try? context.mail.read { try $0.searchEvents(out.create == nil ? q : EventQuery.parse(r.title, now: now), now: now) }) ?? []
+            out.events = (try? context.mail.read { try $0.searchEvents(out.create == nil ? q : EventQuery.parse(r.title, now: now), now: now, hidden: hidden) }) ?? []
         }
         return out.day == nil && out.create == nil && out.events.isEmpty ? nil : out
     }
 
     /// Free stretches of 30 minutes or more inside working hours, from now on today.
-    static func gaps(_ items: [CalendarItem], day: Date, now: Date) -> [CalendarLookup.Gap] {
-        let open = day.addingTimeInterval(CalendarLookup.workStart * 3600), close = day.addingTimeInterval(CalendarLookup.workEnd * 3600)
+    public static func gaps(_ items: [CalendarItem], day: Date, now: Date,
+                            settings: CalendarSettings = .standard, calendar: Calendar = .current) -> [CalendarLookup.Gap] {
+        let workStart: Double
+        let workEnd: Double
+        if settings.workingHours.isEmpty {
+            workStart = CalendarLookup.workStart
+            workEnd = CalendarLookup.workEnd
+        } else {
+            let weekday = calendar.component(.weekday, from: day)
+            guard let work = settings.workingHours[weekday], work.end > work.start else { return [] }
+            workStart = work.start
+            workEnd = work.end
+        }
+        let open = day.addingTimeInterval(workStart * 3600), close = day.addingTimeInterval(workEnd * 3600)
         var cursor = max(open, now), before: CalendarItem?, out: [CalendarLookup.Gap] = []
         for i in items.sorted(by: { $0.start < $1.start }) where i.end > cursor && i.start < close {
             if i.start.timeIntervalSince(cursor) >= 1800 {

@@ -35,6 +35,7 @@ extension MailStore {
             // higher than the one before (`SearchIndex.key`).
             for m in batch.sorted(by: { ($0.email.receivedAt ?? .distantFuture) < ($1.email.receivedAt ?? .distantFuture) }) {
                 threads.insert(try db.upsertEmail(m.email, index: m.body == nil))
+                if !m.attachments.isEmpty { try db.storeAttachments(m.email.id, m.attachments, html: nil) }
                 if let body = m.body {
                     try db.execute(
                         sql: "INSERT OR REPLACE INTO body (email_id, format, data, fetched_at, parts) VALUES (?, ?, ?, ?, ?)",
@@ -42,7 +43,6 @@ extension MailStore {
                                     StoredBody.currentParts])
                     try db.indexForSearch(emailId: m.email.id)
                 }
-                if !m.attachments.isEmpty { try db.storeAttachments(m.email.id, m.attachments, html: nil) }
             }
             if rebuild { try db.rebuildThreads(threads) }
         }

@@ -8,7 +8,7 @@ import SwiftUI
 public struct RollupCard: View {
     let model: AccountModel
     let open: (String) -> Void
-    @State private var expandedGroups: Set<String> = []
+    @State private var showAllGroups: Set<String> = []
 
     public init(model: AccountModel, open: @escaping (String) -> Void) {
         self.model = model
@@ -32,31 +32,30 @@ public struct RollupCard: View {
     public var body: some View {
         if !model.rollups.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center, spacing: 8) {
-                    Image(systemName: "square.stack.3d.up")
-                        .scaledFont(Size.title - 0.5)
-                        .foregroundStyle(Theme.accent)
-                    Text("Roll-ups")
-                        .scaledFont(Size.title, weight: .semibold)
-                        .foregroundStyle(Theme.ink)
-                    Spacer(minLength: 8)
-                    Button(model.showRolledUpInCurrentLane ? "Hide in List" : "Show in List") {
-                        model.showRolledUpInCurrentLane.toggle()
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 8) {
+                        headerTitle
+                        Spacer(minLength: 8)
+                        headerControls
                     }
-                    .scaledFont(Size.button)
-                    .foregroundStyle(Theme.secondary)
-                    .frame(minHeight: Size.row).contentShape(Rectangle())
-                    .buttonStyle(.plain)
-                    deleteButton(allIds)
+                    VStack(alignment: .leading, spacing: 6) {
+                        headerTitle
+                        HStack(spacing: 8) {
+                            headerControls
+                            Spacer(minLength: 0)
+                        }
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(model.rollups) { group in
-                        let isOpen = expandedGroups.contains(group.id)
+                        let isOpen = model.expandedRollupGroups.contains(group.id)
+                        let showingAll = showAllGroups.contains(group.id)
+                        let visibleItems = showingAll ? group.items : Array(group.items.prefix(20))
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 Button {
-                                    if isOpen { expandedGroups.remove(group.id) } else { expandedGroups.insert(group.id) }
+                                    if isOpen { model.expandedRollupGroups.remove(group.id) } else { model.expandedRollupGroups.insert(group.id) }
                                 } label: {
                                     HStack(spacing: 6) {
                                         Image(systemName: isOpen ? "chevron.down" : "chevron.right")
@@ -87,12 +86,12 @@ public struct RollupCard: View {
 
                             if isOpen {
                                 VStack(alignment: .leading, spacing: 0) {
-                                    ForEach(group.items.prefix(20)) { item in
+                                    ForEach(visibleItems) { item in
                                         Button { open(item.threadId) } label: {
                                             HStack(spacing: 6) {
                                                 Circle()
-                                                    .fill(item.unread ? Theme.accent : Color.clear)
-                                                    .frame(width: 6, height: 6)
+                                                    .fill(item.unread ? Theme.unreadDot : Color.clear)
+                                                    .frame(width: 5, height: 5)
                                                 Text(item.subject.isEmpty ? "(no subject)" : item.subject)
                                                     .scaledFont(Size.item, weight: item.unread ? .medium : .regular)
                                                     .foregroundStyle(Theme.ink)
@@ -102,6 +101,19 @@ public struct RollupCard: View {
                                             .frame(minHeight: Size.row)
                                             .padding(.leading, 12)
                                             .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    if !showingAll && group.items.count > 20 {
+                                        Button {
+                                            showAllGroups.insert(group.id)
+                                        } label: {
+                                            Text("+ \(group.items.count - 20) more")
+                                                .scaledFont(Size.item, weight: .medium)
+                                                .foregroundStyle(Theme.accent)
+                                                .frame(minHeight: Size.row, alignment: .leading)
+                                                .padding(.leading, 23)
+                                                .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
                                     }
@@ -118,33 +130,62 @@ public struct RollupCard: View {
         }
     }
 
+    private var headerTitle: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "square.stack.3d.up")
+                .scaledFont(Size.title - 0.5)
+                .foregroundStyle(Theme.accent)
+            Text("Roll-ups")
+                .scaledFont(Size.title, weight: .semibold)
+                .foregroundStyle(Theme.ink)
+                .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder private var headerControls: some View {
+        Button(model.showRolledUpInCurrentLane ? "Hide in List" : "Show in List") {
+            model.showRolledUpInCurrentLane.toggle()
+        }
+        .scaledFont(Size.button)
+        .foregroundStyle(Theme.secondary)
+        .frame(minHeight: Size.row).contentShape(Rectangle())
+        .buttonStyle(.plain)
+        deleteButton(allIds)
+    }
+
     @ViewBuilder private func groupTitle(_ group: RollupGroup) -> some View {
         if !group.sender.isEmpty {
             Text(group.sender)
                 .scaledFont(Size.group, weight: .semibold)
                 .foregroundStyle(Theme.ink)
+                .lineLimit(1)
             Text("· \(group.label)")
                 .scaledFont(Size.group)
                 .foregroundStyle(Theme.secondary)
+                .lineLimit(1)
         } else {
             Text(group.label)
                 .scaledFont(Size.group, weight: .semibold)
                 .foregroundStyle(Theme.ink)
+                .lineLimit(1)
         }
     }
 
-    /// Delete names how many conversations it takes; the toast offers Undo for 15 s. Starred ones stay.
-    private func deleteButton(_ ids: [String]) -> some View {
-        Button { model.clearRollup(threadIds: ids) } label: {
-            Text("Delete \(ids.count)")
-                .scaledFont(Size.button, weight: .semibold)
-                .foregroundStyle(Theme.ink)
-                .padding(.horizontal, 10).padding(.vertical, 4)
-                .background(Theme.fill, in: Capsule())
-                .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: 0.75))
-                .frame(minHeight: Size.row).contentShape(Rectangle())
+    /// Delete names how many non-starred conversations it takes; the toast offers Undo for 15 s. Starred ones stay.
+    @ViewBuilder private func deleteButton(_ ids: [String]) -> some View {
+        let count = model.clearableRollupCount(for: ids)
+        if count > 0 {
+            Button { model.clearRollup(threadIds: ids) } label: {
+                Text("Delete \(count)")
+                    .scaledFont(Size.button, weight: .semibold)
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Theme.fill, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.edge, lineWidth: 0.75))
+                    .frame(minHeight: Size.row).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
     }
 }
 

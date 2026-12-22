@@ -7,12 +7,33 @@ import SwiftUI
 struct MailboxPicker: View {
     enum Kind: Equatable { case label, move, go }
 
+    enum Choice: Identifiable {
+        case mailbox(MailboxInfo)
+        case snoozed(Int)
+        case scheduled(Int)
+
+        var id: String {
+            switch self {
+            case .mailbox(let m): m.id
+            case .snoozed: "__courier_snoozed__"
+            case .scheduled: "__courier_scheduled__"
+            }
+        }
+
+        var unread: Int {
+            switch self {
+            case .mailbox(let m): m.unread
+            case .snoozed(let n), .scheduled(let n): n
+            }
+        }
+    }
+
     let kind: Kind
     let model: AccountModel
     /// The labels every target thread already has, marked and offered as Remove. Nil while they are read, when a
     /// label can't be picked yet: Add and Remove aren't known.
     let current: Set<String>?
-    let pick: (MailboxInfo, Bool) -> Void
+    let pick: (Choice, Bool) -> Void
     let close: () -> Void
     @State private var query = ""
     /// The highlighted mailbox, by id, so a mailbox added or renamed meanwhile can't shift the choice.
@@ -27,11 +48,19 @@ struct MailboxPicker: View {
         }
     }
 
-    private var shown: [MailboxInfo] {
-        let all: [MailboxInfo] = switch kind {
-        case .go: model.mailboxes.sorted { a, b in (a.role == nil ? 1 : 0, a.name) < (b.role == nil ? 1 : 0, b.name) }
-        case .label: model.mailboxes.filter { $0.role == nil }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        case .move: Self.moveTargets(model)
+    private var shown: [Choice] {
+        var all: [Choice] = switch kind {
+        case .go: model.mailboxes.sorted { a, b in (a.role == nil ? 1 : 0, a.name) < (b.role == nil ? 1 : 0, b.name) }.map(Choice.mailbox)
+        case .label: model.mailboxes.filter { $0.role == nil }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }.map(Choice.mailbox)
+        case .move: Self.moveTargets(model).map(Choice.mailbox)
+        }
+        if kind == .go {
+            if model.canSnooze {
+                all.insert(.snoozed(model.snoozeCount), at: 0)
+            }
+            if !model.scheduledSends.isEmpty {
+                all.insert(.scheduled(model.scheduledSends.count), at: model.canSnooze ? 1 : 0)
+            }
         }
         let q = query.lowercased().trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return all }
@@ -51,8 +80,13 @@ struct MailboxPicker: View {
             .sorted { a, b in (a.role == nil ? 1 : 0, a.name.lowercased()) < (b.role == nil ? 1 : 0, b.name.lowercased()) }
     }
 
-    private func name(_ m: MailboxInfo) -> String {
-        m.role.flatMap { r in PrimaryMailbox.all.first { $0.role == r }?.title } ?? m.displayName(among: model.mailboxes)
+    private func name(_ c: Choice) -> String {
+        switch c {
+        case .snoozed: return "Snoozed"
+        case .scheduled: return "Scheduled"
+        case .mailbox(let m):
+            return m.role.flatMap { r in PrimaryMailbox.all.first { $0.role == r }?.title } ?? m.displayName(among: model.mailboxes)
+        }
     }
 
     var body: some View {
@@ -67,6 +101,11 @@ struct MailboxPicker: View {
                     .onChange(of: query) { chosen = self.shown.first?.id }
                     .onKeyPress(.downArrow) { step(1, shown); return .handled }
                     .onKeyPress(.upArrow) { step(-1, shown); return .handled }
+                    .onKeyPress(characters: CharacterSet(charactersIn: "nNpP")) { press in
+                        guard press.modifiers.contains(.control) else { return .ignored }
+                        step(press.characters.lowercased() == "n" ? 1 : -1, shown)
+                        return .handled
+                    }
                     .onKeyPress(.escape) { close(); return .handled }
             }
             .padding(14)
@@ -74,24 +113,24 @@ struct MailboxPicker: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(shown.enumerated()), id: \.element.id) { i, m in
+                        ForEach(Array(shown.enumerated()), id: \.element.id) { _, c in
                             HStack(spacing: 10) {
-                                Image(systemName: icon(m)).frame(width: 18).foregroundStyle(Theme.secondary)
-                                Text(name(m))
+                                Image(systemName: icon(c)).frame(width: 18).foregroundStyle(Theme.secondary)
+                                Text(name(c))
                                 Spacer()
-                                if kind == .label, current?.contains(m.id) == true {
+                                if kind == .label, current?.contains(c.id) == true {
                                     Text("Remove").font(.system(size: 12)).foregroundStyle(Theme.secondary)
                                     Image(systemName: "checkmark").foregroundStyle(Theme.accent)
-                                } else if kind == .go, m.unread > 0 {
-                                    Text("\(m.unread)").font(.system(size: 12)).foregroundStyle(Theme.secondary).monospacedDigit()
+                                } else if kind == .go, c.unread > 0 {
+                                    Text("\(c.unread)").font(.system(size: 12)).foregroundStyle(Theme.secondary).monospacedDigit()
                                 }
                             }
                             .font(.system(size: 13.5))
                             .padding(.horizontal, 14).frame(height: 30)
-                            .background(m.id == current(shown)?.id ? Theme.tabOn : .clear)
+                            .background(c.id == current(shown)?.id ? Theme.tabOn : .clear)
                             .contentShape(Rectangle())
-                            .onTapGesture { chosen = m.id; choose(shown) }
-                            .id(m.id)
+                            .onTapGesture { chosen = c.id; choose(shown) }
+                            .id(c.id)
                         }
                     }
                 }
@@ -108,26 +147,31 @@ struct MailboxPicker: View {
         .onAppear { focused = true; chosen = shown.first?.id }
     }
 
-    private func icon(_ m: MailboxInfo) -> String {
-        m.role.flatMap { r in PrimaryMailbox.all.first { $0.role == r }?.icon } ?? (kind == .go ? "folder" : "tag")
+    private func icon(_ c: Choice) -> String {
+        switch c {
+        case .snoozed: return "clock"
+        case .scheduled: return "calendar.badge.clock"
+        case .mailbox(let m):
+            return m.role.flatMap { r in PrimaryMailbox.all.first { $0.role == r }?.icon } ?? (kind == .go ? "folder" : "tag")
+        }
     }
 
     /// The highlighted mailbox: the one chosen while it is still shown, else the first.
-    private func current(_ shown: [MailboxInfo]) -> MailboxInfo? {
+    private func current(_ shown: [Choice]) -> Choice? {
         chosen.flatMap { id in shown.first { $0.id == id } } ?? shown.first
     }
 
-    private func step(_ delta: Int, _ shown: [MailboxInfo]) {
+    private func step(_ delta: Int, _ shown: [Choice]) {
         guard !shown.isEmpty else { return }
-        let i = current(shown).flatMap { m in shown.firstIndex { $0.id == m.id } } ?? 0
+        let i = current(shown).flatMap { c in shown.firstIndex { $0.id == c.id } } ?? 0
         chosen = shown[max(0, min(shown.count - 1, i + delta))].id
     }
 
-    private func choose(_ shown: [MailboxInfo]) {
+    private func choose(_ shown: [Choice]) {
         if kind == .label, current == nil { return }
         // A highlighted mailbox that has gone is not swapped for another.
         if let chosen, !shown.contains(where: { $0.id == chosen }) { self.chosen = nil; return }
-        guard let m = current(shown) else { return }
-        pick(m, !(kind == .label && current?.contains(m.id) == true))
+        guard let c = current(shown) else { return }
+        pick(c, !(kind == .label && current?.contains(c.id) == true))
     }
 }

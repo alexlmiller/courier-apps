@@ -569,6 +569,12 @@ public enum FormatCommand: Equatable, Sendable {
     }
 }
 
+/// What typing a markdown prefix at the start of a paragraph converts that paragraph into.
+public enum AutoformatBlock: Sendable, Equatable {
+    case list(ListKind)
+    case quote
+}
+
 /// How lists, quotes and indentation change, paragraph by paragraph (an editor applies what these return).
 public enum ListRules {
     /// "1. ", "1) ", "- " or "* " typed at the start of a paragraph that is not in a list: the list it starts.
@@ -578,6 +584,17 @@ public enum ListRules {
         case "- ", "* ": .bullet
         default: nil
         }
+    }
+
+    /// "> " typed at the start of a paragraph that is not yet in a quote.
+    public static func autoformatQuote(_ typed: String) -> Bool {
+        typed == "> "
+    }
+
+    /// "1. ", "1) ", "- ", "* " or "> " typed at the start of a paragraph.
+    public static func autoformatBlock(_ typed: String) -> AutoformatBlock? {
+        if autoformatQuote(typed) { return .quote }
+        return autoformat(typed).map(AutoformatBlock.list)
     }
 
     /// Every paragraph a list of that kind (a list keeps its level); when all of them are one already, none is.

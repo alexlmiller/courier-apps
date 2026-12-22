@@ -70,7 +70,7 @@ public struct QuickAdd {
         public var tokens: [Token]
         /// Ranges the user turned back into title text.
         public var keptAsTitle: [Range<String.Index>]
-        /// nil with a problem.
+        /// Populated even for `.past` so editors can accept earlier dates; nil when unreadable.
         public var start: Date?
         /// Exclusive. For an all-day event, the first moment of the day after the last one.
         public var end: Date?
@@ -160,6 +160,7 @@ public struct QuickAdd {
         case daysAhead([TimeText.Span])
         case startsIn(TimeInterval)
         case clock(TimeText.Clock, TimeText.Clock?)
+        case allDay
         case length([TimeText.Span])
         case zone(TimeZone)
         case place(String)
@@ -183,11 +184,21 @@ public struct QuickAdd {
     private static let ordinals = ["first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "last": -1]
     private static let cities = ["london": "Europe/London", "paris": "Europe/Paris", "berlin": "Europe/Berlin", "amsterdam": "Europe/Amsterdam",
                                  "lisbon": "Europe/Lisbon", "dublin": "Europe/Dublin", "madrid": "Europe/Madrid", "rome": "Europe/Rome",
-                                 "zurich": "Europe/Zurich", "tokyo": "Asia/Tokyo", "singapore": "Asia/Singapore", "sydney": "Australia/Sydney",
-                                 "nyc": "America/New_York", "new york": "America/New_York", "boston": "America/New_York", "chicago": "America/Chicago",
-                                 "austin": "America/Chicago", "denver": "America/Denver", "sf": "America/Los_Angeles", "san francisco": "America/Los_Angeles",
+                                 "zurich": "Europe/Zurich", "stockholm": "Europe/Stockholm", "warsaw": "Europe/Warsaw",
+                                 "athens": "Europe/Athens", "helsinki": "Europe/Helsinki", "dubai": "Asia/Dubai",
+                                 "tokyo": "Asia/Tokyo", "seoul": "Asia/Seoul", "taipei": "Asia/Taipei",
+                                 "shanghai": "Asia/Shanghai", "beijing": "Asia/Shanghai", "singapore": "Asia/Singapore",
+                                 "sydney": "Australia/Sydney", "melbourne": "Australia/Sydney",
+                                 "auckland": "Pacific/Auckland", "wellington": "Pacific/Auckland",
+                                 "honolulu": "Pacific/Honolulu", "anchorage": "America/Anchorage",
+                                 "nyc": "America/New_York", "new york": "America/New_York", "boston": "America/New_York",
+                                 "chicago": "America/Chicago", "austin": "America/Chicago", "denver": "America/Denver",
+                                 "sf": "America/Los_Angeles", "san francisco": "America/Los_Angeles",
                                  "la": "America/Los_Angeles", "los angeles": "America/Los_Angeles", "seattle": "America/Los_Angeles",
-                                 "toronto": "America/Toronto", "hong kong": "Asia/Hong_Kong", "bangalore": "Asia/Kolkata", "india": "Asia/Kolkata"]
+                                 "vancouver": "America/Vancouver", "toronto": "America/Toronto", "montreal": "America/Toronto",
+                                 "mexico city": "America/Mexico_City", "sao paulo": "America/Sao_Paulo",
+                                 "hong kong": "Asia/Hong_Kong", "bangalore": "Asia/Kolkata", "bengaluru": "Asia/Kolkata",
+                                 "mumbai": "Asia/Kolkata", "delhi": "Asia/Kolkata", "india": "Asia/Kolkata"]
     private static let joining: Set<String> = ["with", "w/", "at", "@", "in", "on", "and", "&", "for", "from", "-", "by"]
     private static let emailRe = try! NSRegularExpression(pattern: #"^[^@\s]+@[^@\s]+\.[a-z]{2,}$"#)
 
@@ -223,6 +234,7 @@ public struct QuickAdd {
         let firstFree = w.firstIndex { !$0.kept && $0.range.lowerBound >= (prefix?.upperBound ?? text.startIndex) }
         var day: TimeText.Day?, lastDay: TimeText.Day?, daysAhead: [TimeText.Span]?, startsIn: TimeInterval?
         var start: TimeText.Clock?, end: TimeText.Clock?, spans: [TimeText.Span] = [], zone: TimeZone?
+        var explicitAllDay = false
         var place: String?, guests: [Guest] = [], rep: Repeat?, until: TimeText.Day?, count: Int?
         var video: String?, calendarName: String?, alert: TimeInterval?
         var tokens: [Token] = [], titleWords: [Int] = []
@@ -341,13 +353,21 @@ public struct QuickAdd {
             return Match(kind: .time, count: j - i + used, effect: .clock(c, e))
         }
 
-        // A zone right after a time ("3pm ET", "9am london", "10am new york"), or an abbreviation anywhere after one.
+        // A zone right after a time ("3pm ET", "9am london", "10am new york", "3pm UTC+5:30"), or an abbreviation/offset anywhere after one.
         func matchZone(_ i: Int, after: Kind?) -> Match? {
             guard zone == nil, start != nil || startsIn != nil, let t = key(i) else { return nil }
-            if let z = TimeText.zones[t].flatMap(TimeZone.init(identifier:)) { return Match(kind: .zone, count: 1, effect: .zone(z)) }
+            if let z = TimeText.timeZone(t) { return Match(kind: .zone, count: 1, effect: .zone(z)) }
             guard after == .time else { return nil }
             if let n = key(i + 1), let z = Self.cities[t + " " + n].flatMap(TimeZone.init(identifier:)) { return Match(kind: .zone, count: 2, effect: .zone(z)) }
             if let z = Self.cities[t].flatMap(TimeZone.init(identifier:)) { return Match(kind: .zone, count: 1, effect: .zone(z)) }
+            return nil
+        }
+
+        // "all day" or "all-day": forces an all-day event and keeps those words out of the title.
+        func matchAllDay(_ i: Int) -> Match? {
+            guard !explicitAllDay, let t = key(i) else { return nil }
+            if t == "all-day" || t == "allday" { return Match(kind: .time, count: 1, effect: .allDay) }
+            if t == "all", key(i + 1) == "day" { return Match(kind: .time, count: 2, effect: .allDay) }
             return nil
         }
 
@@ -488,7 +508,7 @@ public struct QuickAdd {
         // Everything but places and guests, which stop at any of these.
         func matchOther(_ i: Int, after: Kind?) -> Match? {
             let tries: [() -> Match?] = [{ matchEmail(i) }, { matchCalendar(i) }, { matchAlert(i) }, { matchRepeat(i) }, { matchRepeatEnd(i) },
-                                         { matchRelative(i) }, { matchDay(i) }, { matchTime(i, after: after) }, { matchZone(i, after: after) },
+                                         { matchAllDay(i) }, { matchRelative(i) }, { matchDay(i) }, { matchTime(i, after: after) }, { matchZone(i, after: after) },
                                          { matchLength(i) }, { matchVideo(i) }]
             for t in tries { if let m = t() { return m } }
             return nil
@@ -557,6 +577,7 @@ public struct QuickAdd {
             case let .daysAhead(s): daysAhead = s; tokens.append(Token(kind: .day, range: r))
             case let .startsIn(s): startsIn = s; tokens.append(Token(kind: .time, range: r))
             case let .clock(s, e): start = s; end = e; tokens.append(Token(kind: .time, range: r))
+            case .allDay: explicitAllDay = true; tokens.append(Token(kind: .time, range: r))
             case let .length(s): spans += s; tokens.append(Token(kind: .length, range: r))
             case let .zone(z): zone = z; tokens.append(Token(kind: .zone, range: r))
             case let .place(p): place = p; tokens.append(Token(kind: .place, range: r))
@@ -610,18 +631,25 @@ public struct QuickAdd {
         }
 
         if let drawnRange, prefix != nil, zone == nil {
-            result.start = drawnRange.lowerBound
-            result.end = drawnRange.upperBound
+            if explicitAllDay {
+                let d = cal.startOfDay(for: drawnRange.lowerBound)
+                result.isAllDay = true
+                result.start = d
+                result.end = cal.date(byAdding: .day, value: 1, to: d)
+            } else {
+                result.start = drawnRange.lowerBound
+                result.end = drawnRange.upperBound
+            }
         } else if let day, let lastDay {
             result.isAllDay = true
             guard let first = TimeText.resolve(day, today: today, cal),
                   let last = TimeText.resolve(lastDay, today: today, cal),
                   let end = cal.date(byAdding: .day, value: 1, to: last) else { result.problem = .unreadable; return result }
-            guard first <= last, start == nil, startsIn == nil, spans.isEmpty else { result.problem = .badDateRange; return result }
-            guard first >= today else { result.problem = .past(nextYear: nil); return result }
+            guard first <= last, (explicitAllDay || (start == nil && startsIn == nil)), spans.isEmpty else { result.problem = .badDateRange; return result }
             result.start = first
             result.end = end
-        } else if let startsIn {
+            if first < today { result.problem = .past(nextYear: nil) }
+        } else if let startsIn, !explicitAllDay {
             let s = now.addingTimeInterval(startsIn)
             result.start = s
             result.end = s.addingTimeInterval(TimeText.seconds(spans).flatMap { $0 > 0 ? $0 : nil } ?? lengthWord ?? settings.defaultLength)
@@ -635,8 +663,19 @@ public struct QuickAdd {
                 typed = d
                 if case let .date(_, _, year) = day, year == nil { nextYear = cal.date(byAdding: .year, value: 1, to: d) }
             }
-            let clock: (start: (Int, Int), end: (Int, Int)?)? = start.map { s in
-                if let end { let both = TimeText.settle(s, end); return (both.start, both.end) }
+            let effectiveStart: TimeText.Clock?
+            if explicitAllDay {
+                effectiveStart = nil
+            } else if let s = start {
+                effectiveStart = day == .tonight ? TimeText.eveningBias(s) : s
+            } else if day == .tonight {
+                effectiveStart = (TimeText.tonightHour, 0, true)
+            } else {
+                effectiveStart = nil
+            }
+            let effectiveEnd: TimeText.Clock? = explicitAllDay ? nil : end.map { day == .tonight ? TimeText.eveningBias($0) : $0 }
+            let clock: (start: (Int, Int), end: (Int, Int)?)? = effectiveStart.map { s in
+                if let effectiveEnd { let both = TimeText.settle(s, effectiveEnd); return (both.start, both.end) }
                 return (TimeText.settle(s), nil)
             }
             func at(_ d: Date) -> Date? { clock.flatMap { cal.date(bySettingHour: $0.start.0, minute: $0.start.1, second: 0, of: d) } ?? d }
@@ -646,8 +685,6 @@ public struct QuickAdd {
                 let passed = clock == nil ? typed < today : (begin ?? typed) <= now
                 if passed {
                     result.problem = .past(nextYear: nextYear.flatMap { at($0) })
-                    result.isAllDay = clock == nil
-                    return finish(&result, rep: rep, until: until, count: count, cal: cal, today: today)
                 }
                 first = begin
             } else {
@@ -664,12 +701,15 @@ public struct QuickAdd {
                     if stop <= begin { stop = cal.date(byAdding: .day, value: 1, to: stop) ?? stop }
                     result.end = stop
                 } else if !spans.isEmpty {
-                    guard let secs = TimeText.seconds(spans), !spans.contains(where: { TimeText.isCalendarUnit($0.unit) }) else { result.problem = .badLength; return result }
+                    guard let secs = TimeText.seconds(spans), !spans.contains(where: { TimeText.isCalendarUnit($0.unit) }) else {
+                        if result.problem == nil { result.problem = .badLength }
+                        return finish(&result, rep: rep, until: until, count: count, cal: cal, today: today)
+                    }
                     result.end = begin.addingTimeInterval(secs)
                 } else {
                     result.end = begin.addingTimeInterval(lengthWord ?? settings.defaultLength)
                 }
-                if let stop = result.end, case .failure = TimeText.checked(begin, stop) { result.problem = .badLength }
+                if let stop = result.end, case .failure = TimeText.checked(begin, stop), result.problem == nil { result.problem = .badLength }
             } else {
                 // All day; a length in days or weeks spans that many days, a length in minutes or hours is left out.
                 result.isAllDay = true

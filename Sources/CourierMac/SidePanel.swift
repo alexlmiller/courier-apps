@@ -14,12 +14,19 @@ struct SidePanel: View {
     var body: some View {
         Group {
             if window.place == .thread {
-                if let a = window.panelAddress {
-                    ContactView(model: model, address: a, inPanel: true) {}
-                        .id(a.email)
-                        .padding(.top, 40)
-                } else {
-                    Color.clear
+                VStack(spacing: 0) {
+                    if window.owner.hasCalendar {
+                        threadTabs.padding(.horizontal, 16).padding(.top, 52).padding(.bottom, 8)
+                    }
+                    if window.threadPanelTab == .today, window.owner.hasCalendar {
+                        DayPanel(model: window.owner, screen: window.calendar) { window.showInCalendar($0) }
+                    } else if let a = window.panelAddress {
+                        ContactView(model: model, address: a, inPanel: true) {}
+                            .id(a.email)
+                            .padding(.top, window.owner.hasCalendar ? 0 : 40)
+                    } else {
+                        Color.clear
+                    }
                 }
             } else {
                 VStack(spacing: 0) {
@@ -42,6 +49,30 @@ struct SidePanel: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .background { MacMailPaper(panel: true, showsLandscape: true) }
         .background(Theme.panel)
+    }
+
+    /// Contact | Today while reading a thread.
+    private var threadTabs: some View {
+        HStack(spacing: 2) {
+            threadSegment("Contact", .contact)
+            threadSegment("Today", .today)
+        }
+        .padding(2)
+        .background(Theme.fill, in: Capsule())
+    }
+
+    private func threadSegment(_ title: String, _ tab: MacWindow.ThreadPanelTab) -> some View {
+        let on = window.threadPanelTab == tab
+        return Button { window.threadPanelTab = tab } label: {
+            Text(title).font(.system(size: 12.5, weight: on ? .semibold : .regular))
+                .foregroundStyle(on ? Theme.ink : Theme.secondary)
+                .frame(maxWidth: .infinity, minHeight: 24)
+                .background(on ? Theme.ground : .clear, in: Capsule())
+                .shadow(color: on ? .black.opacity(0.08) : .clear, radius: 1, y: 0.5)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 
     /// Opens | Today, as a segmented control.
@@ -79,10 +110,7 @@ struct OpensList: View {
         Group {
             if model.recentSends.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("No tracked sends yet").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.ink)
-                    Text("Messages sent with tracking on show here, with how often they were opened.")
-                        .font(.system(size: 12)).foregroundStyle(Theme.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text("No tracked sends yet").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 18).padding(.top, 14)

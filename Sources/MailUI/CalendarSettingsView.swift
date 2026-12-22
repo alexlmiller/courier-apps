@@ -187,23 +187,37 @@ public struct CalendarSettingsView: View {
     /// Sunday first, as the week is drawn.
     static let weekdays = Array(1...7)
 
-    private func workDay(_ day: Int) -> some View {
+    @ViewBuilder private func workDay(_ day: Int) -> some View {
         let hours = s.workingHours[day]
         let name = Calendar.current.standaloneWeekdaySymbols[day - 1]
-        // Every row the same columns: switch and day, then start, dash, end in fixed widths, so the times line up.
-        return HStack(spacing: 8) {
-            Toggle(name, isOn: Binding(get: { hours != nil }, set: { on in
-                change { $0.workingHours[day] = on ? (CalendarSettings.standard.workingHours[2] ?? .init(start: 9, end: 17.5)) : nil }
-            }))
-            .fixedSize()
-            Spacer(minLength: 8)
-            if let hours {
-                timePicker(hours.start, range: 0..<hours.end) { v in change { $0.workingHours[day]?.start = v } }
-                    .frame(width: Self.timeWidth, alignment: .trailing)
-                Text("–").foregroundStyle(.secondary)
-                timePicker(hours.end, range: hours.start + 0.5..<24.5) { v in change { $0.workingHours[day]?.end = v } }
-                    .frame(width: Self.timeWidth, alignment: .trailing)
-            } else {
+        let toggleBinding = Binding(get: { hours != nil }, set: { on in
+            change { $0.workingHours[day] = on ? (CalendarSettings.standard.workingHours[2] ?? .init(start: 9, end: 17.5)) : nil }
+        })
+        if let hours {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Toggle(name, isOn: toggleBinding).fixedSize()
+                    Spacer(minLength: 8)
+                    timePicker(hours.start, range: 0..<hours.end) { v in change { $0.workingHours[day]?.start = v } }
+                        .frame(minWidth: Self.timeWidth, alignment: .trailing)
+                    Text("–").foregroundStyle(.secondary)
+                    timePicker(hours.end, range: hours.start + 0.5..<24.5) { v in change { $0.workingHours[day]?.end = v } }
+                        .frame(minWidth: Self.timeWidth, alignment: .trailing)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(name, isOn: toggleBinding)
+                    HStack(spacing: 8) {
+                        timePicker(hours.start, range: 0..<hours.end) { v in change { $0.workingHours[day]?.start = v } }
+                        Text("–").foregroundStyle(.secondary)
+                        timePicker(hours.end, range: hours.start + 0.5..<24.5) { v in change { $0.workingHours[day]?.end = v } }
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+        } else {
+            HStack(spacing: 8) {
+                Toggle(name, isOn: toggleBinding).fixedSize()
+                Spacer(minLength: 8)
                 Text("Off").foregroundStyle(Theme.secondary)
             }
         }

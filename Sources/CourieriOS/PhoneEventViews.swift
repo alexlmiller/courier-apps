@@ -24,15 +24,22 @@ struct PhoneEventDetails: View {
         Group {
             if panel {
                 VStack(spacing: 0) {
-                    HStack(spacing: 18) {
-                        Button { cal.open = nil } label: { Image(systemName: "xmark").scaledFont(16, weight: .medium) }
-                            .accessibilityLabel("Close")
+                    HStack(spacing: 8) {
+                        Button { cal.open = nil } label: {
+                            Image(systemName: "xmark").scaledFont(16, weight: .medium)
+                                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Close")
                         Spacer()
-                        if let d = details, !d.readOnly { Button("Edit") { cal.edit(item, d) } }
+                        if let d = details, !d.readOnly {
+                            Button("Edit") { cal.edit(item, d) }
+                                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                        }
                         more(item)
                     }
                     .foregroundStyle(Theme.ink)
-                    .padding(.horizontal, 20).frame(minHeight: 48)
+                    .padding(.horizontal, 12).frame(minHeight: 48)
                     content(item)
                 }
             } else {
@@ -50,7 +57,10 @@ struct PhoneEventDetails: View {
         .background(Theme.ground)
         .modifier(CalendarAskDialog(cal: cal, onDetails: true))
         .confirmationDialog("Delete this event?", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Delete", role: .destructive) { if let d = details { cal.delete(item, d) } }
+            Button("Delete", role: .destructive) {
+                Haptics.rigid()
+                if let d = details { cal.delete(item, d) }
+            }
         }
         .task(id: item) { details = await cal.model.eventDetails(item) }
         // An answer or an edit read again.
@@ -85,13 +95,24 @@ struct PhoneEventDetails: View {
         Menu {
             if let d = details {
                 Button { cal.duplicate(item, d) } label: { Label("Duplicate", systemImage: "plus.square.on.square") }
-                if let url = item.joinURL { Button { Pasteboard.copy(url.absoluteString) } label: { Label("Copy Join Link", systemImage: "link") } }
-                Button { Pasteboard.copy(Self.oneLine(item)) } label: { Label("Copy Event", systemImage: "doc.on.doc") }
+                if let url = item.joinURL {
+                    Button {
+                        Pasteboard.copy(url.absoluteString)
+                        Haptics.success()
+                    } label: { Label("Copy Join Link", systemImage: "link") }
+                }
+                Button {
+                    Pasteboard.copy(Self.oneLine(item))
+                    Haptics.success()
+                } label: { Label("Copy Event", systemImage: "doc.on.doc") }
                 if !cal.readOnly(item) {
                     Button(role: .destructive) { confirmDelete = true } label: { Label("Delete", systemImage: "trash") }
                 }
             }
-        } label: { Image(systemName: "ellipsis") }
+        } label: {
+            Image(systemName: "ellipsis")
+                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }
         .accessibilityLabel("More")
     }
 
@@ -125,13 +146,19 @@ struct PhoneEventDetails: View {
             }
             if let url = item.joinURL, !item.cancelled {
                 HStack(spacing: 10) {
-                    Button { MeetingLink.open(url) } label: {
+                    Button {
+                        Haptics.light()
+                        MeetingLink.open(url)
+                    } label: {
                         Text("Join \(CalendarText.host(url))").scaledFont(16, weight: .semibold).foregroundStyle(Theme.onPrimary)
                             .padding(.vertical, 8).frame(maxWidth: .infinity).frame(minHeight: 48)
                             .background(Theme.primary, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    Button { Pasteboard.copy(url.absoluteString) } label: {
+                    Button {
+                        Pasteboard.copy(url.absoluteString)
+                        Haptics.success()
+                    } label: {
                         Image(systemName: "doc.on.doc").scaledFont(16).foregroundStyle(Theme.ink)
                             .frame(width: 48, height: 48).overlay(Circle().strokeBorder(Theme.chipEdge))
                     }
@@ -152,7 +179,10 @@ struct PhoneEventDetails: View {
             HStack(spacing: 8) {
                 ForEach([("Yes", "ACCEPTED"), ("Maybe", "TENTATIVE"), ("No", "DECLINED")], id: \.1) { label, p in
                     let on = d.myAnswer == p
-                    Button { cal.answer(item, p) } label: {
+                    Button {
+                        Haptics.light()
+                        cal.answer(item, p)
+                    } label: {
                         Text(label).scaledFont(16, weight: .semibold).foregroundStyle(on ? Theme.onPrimary : Theme.ink)
                             .padding(.vertical, 6).frame(maxWidth: .infinity).frame(minHeight: 44)
                             .background(on ? Theme.primary : Theme.ground, in: RoundedRectangle(cornerRadius: 12))
@@ -231,11 +261,14 @@ struct PhoneEventDetails: View {
 
 // MARK: - Quick add
 
-/// PhoneQuickAdd: the typed line with the words read tinted, a preview card, whether the user is free then, fix-up chips,
-/// and Add event above the keyboard.
+/// PhoneQuickAdd: the typed line with the words read tinted, clickable token chips to keep words as title text,
+/// a preview card with human-readable alert & repeat text, whether the user is free then, fix-up chips,
+/// proposed-time choices from email, and Add / Add & reply above the keyboard.
 struct PhoneQuickAdd: View {
     @Bindable var cal: PhoneCalendar
+    var addAndReply: (() -> Void)? = nil
     @FocusState private var typing: Bool
+    @State private var userFocused = false
 
     var body: some View {
         let q = cal.quickAdd ?? QuickAddState()
@@ -247,7 +280,9 @@ struct PhoneQuickAdd: View {
             HStack {
                 Text("New event").scaledFont(13).foregroundStyle(Theme.secondary)
                 Spacer()
-                Button("Cancel") { cal.quickAdd = nil }.scaledFont(16).foregroundStyle(Theme.accent).frame(minHeight: 44)
+                Button("Cancel") { cal.quickAdd = nil }
+                    .scaledFont(16).foregroundStyle(Theme.accent)
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
             .padding(.top, 6)
             ScrollView {
@@ -261,7 +296,18 @@ struct PhoneQuickAdd: View {
                             .scaledFont(22)
                             .focused($typing)
                             .submitLabel(.done)
-                            .onSubmit { if canAdd { cal.addQuickAdd() } }
+                            .onSubmit {
+                                if canAdd {
+                                    Haptics.success()
+                                    cal.addQuickAdd()
+                                }
+                            }
+                    }
+                    if let r = q.result, r.text == q.text, !r.tokens.isEmpty {
+                        tokenChips(r)
+                    }
+                    if let src = q.source, src.found.count > 1 {
+                        foundTimesPicker(src)
                     }
                     if let r = q.result {
                         if !choices.isEmpty { calendarChooser(choices) }
@@ -271,33 +317,116 @@ struct PhoneQuickAdd: View {
                     }
                 }
             }
-            .scrollDismissesKeyboard(.never)
-            HStack {
-                Button("More details") { cal.quickAddDetails() }.scaledFont(16).foregroundStyle(pending ? Theme.tertiary : Theme.accent)
+            .scrollDismissesKeyboard(.interactively)
+            HStack(spacing: 10) {
+                Button("More details") { cal.quickAddDetails() }
+                    .scaledFont(15).foregroundStyle(pending ? Theme.tertiary : Theme.accent)
+                    .frame(minHeight: 44).contentShape(Rectangle())
                     .disabled(pending)
                 Spacer()
-                Button { cal.addQuickAdd() } label: {
+                if q.source != nil, let addAndReply, cal.model.canReply {
+                    Button {
+                        Haptics.success()
+                        addAndReply()
+                    } label: {
+                        Text("Add & reply").scaledFont(15, weight: .semibold).foregroundStyle(canAdd ? Theme.ink : Theme.tertiary)
+                            .padding(.horizontal, 16).padding(.vertical, 8).frame(minHeight: 46)
+                            .background(Theme.fill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(Theme.chipEdge, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canAdd)
+                    .opacity(canAdd ? 1 : 0.45)
+                }
+                Button {
+                    Haptics.success()
+                    cal.addQuickAdd()
+                } label: {
                     Text("Add event").scaledFont(16, weight: .semibold).foregroundStyle(canAdd ? Theme.onPrimary : Theme.tertiary)
-                        .padding(.horizontal, 26).padding(.vertical, 8).frame(minHeight: 46)
+                        .padding(.horizontal, 22).padding(.vertical, 8).frame(minHeight: 46)
                         .background(canAdd ? Theme.primary : Theme.fill, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canAdd)
+                .opacity(canAdd ? 1 : 0.5)
             }
             .padding(.bottom, 10)
         }
         .padding(.horizontal, 20)
         .background(Theme.ground)
-        // Focused at once and again once the sheet has settled: focus set mid-presentation can be dropped.
+        .onChange(of: typing) { _, on in if on { userFocused = true } }
         .onAppear { typing = true }
         .task {
             try? await Task.sleep(for: .milliseconds(450))
-            typing = true
+            if !userFocused && !typing { typing = true }
+        }
+    }
+
+    private func tokenChips(_ r: QuickAdd.Result) -> some View {
+        FlowRow(spacing: 6) {
+            ForEach(Array(r.tokens.enumerated()), id: \.offset) { _, token in
+                let word = String(r.text[token.range])
+                Button {
+                    Haptics.selection()
+                    cal.quickAdd?.restore(token, using: cal.model.quickAddParser())
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(word)
+                            .scaledFont(13, weight: .medium)
+                            .foregroundStyle(Theme.ink)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 34)
+                    .background(CalendarText.tint(token.kind), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Keep \(word) as title text")
+            }
+        }
+    }
+
+    private func foundTimesPicker(_ src: EmailSource) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Times in this email").scaledFont(12.5, weight: .semibold).foregroundStyle(Theme.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(src.found.prefix(6).enumerated()), id: \.offset) { i, f in
+                        let selected = src.picked == i
+                        let note = src.notes.indices.contains(i) ? src.notes[i] : nil
+                        Button {
+                            Haptics.selection()
+                            cal.quickAdd?.pickFound(i)
+                            cal.readQuickAdd()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(FoundTimeStrip.when(f))
+                                    .scaledFont(13.5, weight: .semibold)
+                                    .foregroundStyle(selected ? Theme.onPrimary : Theme.ink)
+                                if let note {
+                                    Text(FoundTimeStrip.note(note))
+                                        .scaledFont(11.5)
+                                        .foregroundStyle(selected ? Theme.onPrimary.opacity(0.85) : (note.free ? Theme.free : Theme.warning))
+                                }
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .frame(minHeight: 44)
+                            .background(selected ? Theme.primary : Theme.fill, in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(selected ? .clear : Theme.chipEdge, lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
         }
     }
 
     private func card(_ r: QuickAdd.Result, target: CalendarInfo?) -> some View {
         let model = cal.model
+        let alertMinutes: Int? = r.alert.map { Int($0 / 60) } ?? (r.isAllDay ? nil : model.calendarSettings.defaultAlertMinutes)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(r.title.isEmpty ? "New event" : r.title).scaledFont(17, weight: .semibold).foregroundStyle(Theme.ink)
@@ -320,11 +449,18 @@ struct PhoneQuickAdd: View {
             }
             cardRow(nil) {
                 QuickAddCalendarMenu(calendars: model.calendars, selected: target) { cal.quickAdd?.chooseCalendar($0) }
-                if let a = r.alert { Text("· alert \(Int(a / 60)) min before").scaledFont(13).foregroundStyle(Theme.secondary) }
-                if r.recurrence != nil { Text("· repeats").scaledFont(13).foregroundStyle(Theme.secondary) }
+                if let m = alertMinutes {
+                    Text("· \(CalendarText.alertLabel(m))").scaledFont(13).foregroundStyle(Theme.secondary)
+                }
+            }
+            if let rule = r.recurrence {
+                cardRow("repeat") {
+                    Text(AccountContext.repeatWords(rule).prefix(1).uppercased() + AccountContext.repeatWords(rule).dropFirst())
+                        .scaledFont(14).foregroundStyle(Theme.secondary)
+                }
             }
             if r.problem == nil, let s = r.start, let e = r.end, !r.isAllDay {
-                let busy = cal.model.busy(s, e)
+                let busy = cal.conflicts(start: s, end: e, excluding: nil)
                 Divider()
                 HStack(spacing: 8) {
                     Image(systemName: busy.isEmpty ? "checkmark" : "exclamationmark.circle").scaledFont(13, weight: .semibold)
@@ -335,7 +471,7 @@ struct PhoneQuickAdd: View {
                 .padding(.horizontal, 14).padding(.vertical, 10)
             }
         }
-        .background(Theme.ground, in: RoundedRectangle(cornerRadius: 14))
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.hairline))
     }
 
@@ -381,18 +517,19 @@ struct PhoneQuickAdd: View {
                         if c.name != nil { Text(c.email).foregroundStyle(Theme.secondary) }
                         Spacer()
                     }
-                    .scaledFont(15).padding(.vertical, 8).contentShape(Rectangle())
+                    .scaledFont(15).frame(minHeight: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
             Button { cal.choose(nil) } label: {
-                Text("Keep “\(g.typed)” in the title, invite no one").scaledFont(15).foregroundStyle(Theme.secondary).padding(.vertical, 8)
+                Text("Keep “\(g.typed)” in the title, invite no one").scaledFont(15).foregroundStyle(Theme.secondary)
+                    .frame(minHeight: 44, alignment: .leading).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
     }
 
-    /// Fix-ups the line can't easily say: a repeat, and guests added without an invitation.
+    /// Fix-ups the line can't easily say: a repeat, guests without invitation, and all-day.
     private func chips(_ r: QuickAdd.Result) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
@@ -404,11 +541,17 @@ struct PhoneQuickAdd: View {
                     } label: { chip("Repeat") }
                 }
                 if !cal.model.context.isSample, !r.guests.isEmpty {
-                    Button { cal.quietQuickAdd.toggle() } label: { chip(cal.quietQuickAdd ? "Send invitation" : "No invitation") }
+                    Button {
+                        Haptics.selection()
+                        cal.quietQuickAdd.toggle()
+                    } label: { chip(cal.quietQuickAdd ? "Send invitation" : "No invitation") }
                         .buttonStyle(.plain)
                 }
                 if !r.isAllDay, r.start != nil {
-                    Button { append("all day") } label: { chip("All day") }.buttonStyle(.plain)
+                    Button {
+                        Haptics.selection()
+                        append("all day")
+                    } label: { chip("All day") }.buttonStyle(.plain)
                 }
             }
         }
@@ -422,8 +565,9 @@ struct PhoneQuickAdd: View {
 
     private func chip(_ title: String) -> some View {
         Text(title).scaledFont(15).foregroundStyle(Theme.ink)
-            .padding(.horizontal, 14).padding(.vertical, 6).frame(minHeight: 38)
+            .padding(.horizontal, 14).padding(.vertical, 6).frame(minHeight: 44)
             .overlay(Capsule().strokeBorder(Theme.chipEdge))
+            .contentShape(Capsule())
     }
 }
 
@@ -435,6 +579,17 @@ struct PhoneEventEditor: View {
     @State private var confirmDelete = false
     @State private var discarding = false
 
+    private func repeatChoices(for e: EditorState) -> [(String, String?)] {
+        var choices = CalendarText.repeats
+        let extraRules = [e.original.recurrence, e.fields.recurrence].compactMap { $0 }
+        for rule in extraRules where !choices.contains(where: { $0.1 == rule }) {
+            let words = AccountContext.repeatWords(rule)
+            let label = words.prefix(1).uppercased() + words.dropFirst()
+            choices.append((label, rule))
+        }
+        return choices
+    }
+
     var body: some View {
         if let e = cal.editor {
             NavigationStack {
@@ -443,13 +598,14 @@ struct PhoneEventEditor: View {
                         TextField("Title", text: bind(e, \.fields.summary)).scaledFont(20, weight: .semibold)
                             .disabled(e.guestOnly)
                     }
+                    .listRowBackground(Theme.card)
                     Section {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
                                 Text(CalendarText.whenLine(e.fields.start, e.fields.end, allDay: e.fields.allDay, zone: e.shownZone))
                                 Spacer()
                                 if !e.fields.allDay {
-                                    let busy = cal.model.busy(e.fields.start, e.fields.end).filter { $0 != e.original.summary }
+                                    let busy = cal.conflicts(start: e.fields.start, end: e.fields.end, excluding: e.item)
                                     Text(busy.isEmpty ? "Free" : "Overlaps \(busy[0])").scaledFont(13, weight: .semibold)
                                         .foregroundStyle(busy.isEmpty ? Theme.good : Theme.danger).lineLimit(1)
                                 }
@@ -471,10 +627,11 @@ struct PhoneEventEditor: View {
                                    displayedComponents: e.fields.allDay ? [.date] : [.date, .hourAndMinute])
                         Toggle("All day", isOn: Binding(get: { (cal.editor ?? e).fields.allDay }, set: { cal.editor?.setAllDay($0) }))
                         Picker("Repeat", selection: bind(e, \.fields.recurrence)) {
-                            ForEach(CalendarText.repeats, id: \.0) { Text($0.0).tag($0.1) }
+                            ForEach(repeatChoices(for: e), id: \.0) { Text($0.0).tag($0.1) }
                         }
                     }
                     .disabled(e.guestOnly)
+                    .listRowBackground(Theme.card)
                     Section("Guests") {
                         ForEach(e.fields.guests, id: \.email) { g in Text(g.name ?? g.email) }
                             .onDelete { cal.editor?.fields.guests.remove(atOffsets: $0) }
@@ -491,6 +648,7 @@ struct PhoneEventEditor: View {
                         if !cal.model.context.isSample, !e.fields.guests.isEmpty { Toggle("Send invitation", isOn: bind(e, \.notify)) }
                     }
                     .disabled(e.guestOnly)
+                    .listRowBackground(Theme.card)
                     Section {
                         // Someone else's meeting: only the alert is the user's own.
                         Group {
@@ -506,34 +664,46 @@ struct PhoneEventEditor: View {
                             ForEach(CalendarText.alertChoices(including: e.alertMinutes), id: \.0) { Text($0.0).tag($0.1) }
                         }
                     }
+                    .listRowBackground(Theme.card)
                     Section("Notes") {
                         TextField("Notes", text: optional(\.notes), axis: .vertical).lineLimit(3...12)
                     }
                     .disabled(e.guestOnly)
+                    .listRowBackground(Theme.card)
                     if e.item != nil {
                         Section {
                             HStack(spacing: 12) {
-                                Button("Duplicate") { cal.editor?.duplicate() }.frame(maxWidth: .infinity)
+                                Button("Duplicate") { cal.editor?.duplicate() }.frame(maxWidth: .infinity, minHeight: 36)
                                 Divider()
-                                Button("Delete", role: .destructive) { confirmDelete = true }.frame(maxWidth: .infinity)
+                                Button("Delete", role: .destructive) { confirmDelete = true }.frame(maxWidth: .infinity, minHeight: 36)
                             }
                             .buttonStyle(.borderless)
                         }
+                        .listRowBackground(Theme.card)
                     }
                 }
+                .scrollContentBackground(.hidden)
+                .background(Theme.ground)
                 .navigationTitle(e.item == nil ? "New event" : "")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("Cancel") { if e.dirty { discarding = true } else { cal.editor = nil } }
                     }
-                    ToolbarItem(placement: .confirmationAction) { Button("Save") { cal.saveEditor() }.fontWeight(.semibold).disabled(!e.canSave) }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save") {
+                            Haptics.success()
+                            cal.saveEditor()
+                        }
+                        .fontWeight(.semibold).disabled(!e.canSave)
+                    }
                 }
                 .confirmationDialog("Discard changes?", isPresented: $discarding, titleVisibility: .visible) {
                     Button("Discard", role: .destructive) { cal.editor = nil }
                 }
                 .confirmationDialog("Delete this event?", isPresented: $confirmDelete, titleVisibility: .visible) {
                     Button("Delete", role: .destructive) {
+                        Haptics.rigid()
                         guard let item = e.item, let d = cal.detailsCache else { return }
                         cal.deleteFromEditor(item, d)
                     }
@@ -551,7 +721,6 @@ struct PhoneEventEditor: View {
         var s = ed.fields.start, e = ed.fields.end
         if let start {
             s = ed.fields.allDay ? day.startOfDay(for: start) : start
-            // All day keeps its days by the calendar, so a DST change inside it moves nothing.
             if ed.fields.allDay, let days = day.dateComponents([.day], from: ed.fields.start, to: ed.fields.end).day {
                 e = day.date(byAdding: .day, value: days, to: s)!
             } else {
@@ -565,7 +734,6 @@ struct PhoneEventEditor: View {
         cal.editor = ed
     }
 
-    /// Falls back to the editor as drawn: the sheet still reads its fields while it closes after Save.
     private func bind<T>(_ e: EditorState, _ k: WritableKeyPath<EditorState, T>) -> Binding<T> {
         Binding(get: { (cal.editor ?? e)[keyPath: k] }, set: { cal.editor?[keyPath: k] = $0 })
     }
@@ -575,46 +743,110 @@ struct PhoneEventEditor: View {
     }
 }
 
-/// Offer the same draft as tapping the proposed time in its message.
+/// Offers proposed meeting times found in the open conversation, with cycling when multiple times are detected
+/// and direct "Add" or "Add & reply" actions.
 struct FoundTimeStrip: View {
     let model: AccountModel
-    let add: (EmailSource, String) -> Void
+    let add: (EmailSource, String, Int) -> Void
+    var addAndReply: ((EmailSource, String, Int) -> Void)? = nil
     @State private var found: (source: EmailSource, title: String)?
+    @State private var index = 0
 
     var body: some View {
-        // Not a Group: a Group's modifiers go to its children, so with nothing found yet the task would never run.
         VStack(spacing: 0) {
-            if let found, let first = found.source.found.first, let note = found.source.notes.first {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("From this email · " + Self.note(note))
-                            .scaledFont(12).foregroundStyle(Theme.stripSecondary)
-                        Text(Self.when(first)).scaledFont(15, weight: .semibold).foregroundStyle(Theme.onStrip)
+            if let found, found.source.found.indices.contains(index) {
+                let item = found.source.found[index]
+                let note = found.source.notes.indices.contains(index) ? found.source.notes[index] : ("free", true)
+                let count = found.source.found.count
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("From this email · " + Self.note(note))
+                                .scaledFont(12).foregroundStyle(Theme.stripSecondary)
+                            Text(Self.when(item)).scaledFont(15, weight: .semibold).foregroundStyle(Theme.onStrip)
+                        }
+                        Spacer(minLength: 8)
+                        if count > 1 {
+                            HStack(spacing: 0) {
+                                Button {
+                                    Haptics.selection()
+                                    index = (index - 1 + count) % count
+                                } label: {
+                                    Image(systemName: "chevron.left").scaledFont(12, weight: .semibold)
+                                        .foregroundStyle(Theme.onStrip)
+                                        .frame(width: 34, height: 44).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Previous proposed time")
+                                Text("\(index + 1)/\(count)")
+                                    .scaledFont(12, weight: .medium).monospacedDigit()
+                                    .foregroundStyle(Theme.stripSecondary)
+                                Button {
+                                    Haptics.selection()
+                                    index = (index + 1) % count
+                                } label: {
+                                    Image(systemName: "chevron.right").scaledFont(12, weight: .semibold)
+                                        .foregroundStyle(Theme.onStrip)
+                                        .frame(width: 34, height: 44).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Next proposed time")
+                            }
+                        }
                     }
-                    Spacer(minLength: 8)
-                    Button { add(found.source, found.title) } label: {
-                        Text("Add event").scaledFont(14, weight: .semibold).foregroundStyle(Theme.onStripButton)
-                            .padding(.horizontal, 14).padding(.vertical, 6).frame(minHeight: 34)
-                            .background(Capsule().fill(Theme.onStrip))
+                    HStack(spacing: 8) {
+                        Button {
+                            Haptics.light()
+                            add(found.source, found.title, index)
+                        } label: {
+                            Text("Add event").scaledFont(14, weight: .semibold).foregroundStyle(Theme.onStripButton)
+                                .padding(.horizontal, 14).padding(.vertical, 6).frame(minHeight: 38)
+                                .background(Capsule().fill(Theme.onStrip))
+                        }
+                        .buttonStyle(.plain)
+                        if let addAndReply, model.canReply {
+                            Button {
+                                Haptics.success()
+                                addAndReply(found.source, found.title, index)
+                            } label: {
+                                Text("Add & reply").scaledFont(14, weight: .semibold).foregroundStyle(Theme.onStrip)
+                                    .padding(.horizontal, 14).padding(.vertical, 6).frame(minHeight: 38)
+                                    .overlay(Capsule().strokeBorder(Theme.stripSecondary.opacity(0.6), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12)
                 .background(RoundedRectangle(cornerRadius: 14).fill(Theme.strip))
                 .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.stripEdge, lineWidth: 1))
                 .padding(.horizontal, 16)
-                .accessibilityElement(children: .combine)
             }
         }
         .task(id: Self.key(model)) { read() }
     }
 
-    /// Read again when the thread or a body changes.
     static func key(_ model: AccountModel) -> String {
         "\(model.messages.last?.id ?? "")-\(model.messages.count { model.bodies[$0.id] != nil })"
     }
 
     private func read() {
+        index = 0
+        if let thread = model.threadForEvent(), !thread.found.isEmpty {
+            let checked = model.checkFound(thread.found, length: model.calendarSettings.quickAdd.defaultLength)
+            let title = thread.title.isEmpty ? "Appointment" : thread.title
+            let source = EmailSource(
+                found: checked.map(\.found),
+                notes: checked.map { ($0.note, $0.free) },
+                picked: 0,
+                guests: thread.guests,
+                messageId: thread.messageId,
+                literalTitle: title
+            )
+            found = (source, title)
+            return
+        }
         found = model.firstAppointment()
     }
 

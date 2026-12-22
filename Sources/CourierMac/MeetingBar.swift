@@ -42,6 +42,7 @@ import SwiftUI
     func start() {
         popover.behavior = .transient
         popover.animates = false
+        popover.appearance = nil
         refresh()
     }
 
@@ -86,6 +87,7 @@ import SwiftUI
         if popover.isShown, !typing { popover.close(); return }
         guard let model = calendarOwner, let button = item?.button else { return }
         if !popover.isShown {
+            popover.appearance = NSApp.appearance
             popover.contentViewController = NSHostingController(rootView: MeetingBarPanel(model: model, clock: clock, typing: typing))
             NSApp.activate()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -133,9 +135,9 @@ struct MeetingBarPanel: View {
     }
     private let startTyping: Bool
 
-    /// The account's agenda, one entry per event.
+    /// The account's agenda, one entry per event, respecting hidden calendars.
     static func items(_ model: AccountModel) -> [CalendarItem] {
-        CalendarGrid.merge(model.agenda, calendars: model.calendars).map(\.item)
+        CalendarGrid.merge(model.agenda, calendars: model.calendars, hidden: model.hiddenCalendars).map(\.item)
     }
 
     var body: some View {
@@ -158,7 +160,9 @@ struct MeetingBarPanel: View {
             .padding(.horizontal, 14).padding(.vertical, 9)
         }
         .frame(width: 340)
-        .onAppear { model.reloadAgenda(); clock.now = Date(); if startTyping { typing = true } }
+        .foregroundStyle(Theme.ink)
+        .background(Theme.ground)
+        .onAppear { model.syncHiddenCalendarsFromDefaults(); model.reloadAgenda(); clock.now = Date(); if startTyping { typing = true } }
         .onReceive(NotificationCenter.default.publisher(for: MeetingHotKey.pressed)) { _ in typing = true }
     }
 
@@ -225,7 +229,7 @@ struct MeetingBarPanel: View {
                 .lineLimit(1)
             Spacer(minLength: 6)
             if answer {
-                Text("RSVP").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accent)
+                Text("RSVP").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.emphasis)
             } else if let url = item.joinURL, !past {
                 Button(EventDetailsCard.host(url).replacingOccurrences(of: "Google ", with: "")) { MeetingLink.open(url); MeetingBar.shared.close() }
                     .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.secondary)

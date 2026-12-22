@@ -42,9 +42,14 @@ public struct ContactView: View {
                         }
                     }
                 }
-                if let card, !card.upcoming.isEmpty {
-                    section("Coming up")
-                    ForEach(card.upcoming) { e in event(e) }
+                if let card {
+                    let upcoming = card.upcoming.filter {
+                        !$0.declined && !$0.cancelled && !model.hiddenCalendars.contains($0.calendarHref)
+                    }
+                    if !upcoming.isEmpty {
+                        section("Coming up")
+                        ForEach(upcoming) { e in event(e) }
+                    }
                 }
                 if let card, !card.recent.isEmpty {
                     section("Mail")
@@ -67,6 +72,29 @@ public struct ContactView: View {
                         #endif
                 }
                 .padding(.vertical, 10)
+                if !model.context.isSample {
+                    HStack {
+                        Text("Alerts").scaledFont(Self.body)
+                        Spacer(minLength: 8)
+                        Picker("Alerts", selection: Binding<String>(
+                            get: { model.senderAlertMode(for: address.email)?.rawValue ?? "default" },
+                            set: { next in
+                                let mode: SenderAlertMode? = next == "default" ? nil : SenderAlertMode(rawValue: next)
+                                Task { try? await model.setSenderAlertOverride(address: address.email, mode: mode) }
+                            }
+                        )) {
+                            Text("Default").tag("default")
+                            Text("VIP (Always Alert)").tag(SenderAlertMode.alert.rawValue)
+                            Text("Muted").tag(SenderAlertMode.quiet.rawValue)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        #if os(macOS)
+                        .controlSize(.small)
+                        #endif
+                    }
+                    .padding(.vertical, 6)
+                }
             }
             .padding(.horizontal, Self.inset).padding(.top, Self.top).padding(.bottom, 24)
         }

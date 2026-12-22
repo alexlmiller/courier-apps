@@ -6,7 +6,7 @@ import GRDB
 /// fails: a term still being typed (`from:`, `before:2024/0`) is left out until it reads as one.
 public struct SearchQuery: Sendable, Hashable {
     public enum Field: String, Sendable, Hashable { case from, to, cc, bcc, subject }
-    public enum Flag: String, Sendable, Hashable { case unread, read, starred, important, draft }
+    public enum Flag: String, Sendable, Hashable { case unread, read, starred, important, draft, snoozed }
 
     public indirect enum Node: Sendable, Hashable {
         case and([Node]), or([Node]), not(Node)
@@ -16,6 +16,9 @@ public struct SearchQuery: Sendable, Hashable {
         /// `from:me`, `to:me` (any recipient field), `cc:me` or `bcc:me`: this account's identities.
         case me(Field)
         case attachment
+        case filename(String)
+        case invite
+        case link
         case flag(Flag)
         /// `in:` or `label:`, lowercased: a role (`inbox`, `sent`, `spam`) or a mailbox's name.
         case mailbox(String)
@@ -43,7 +46,7 @@ public struct SearchQuery: Sendable, Hashable {
         func walk(_ n: Node) {
             switch n {
             case .and(let xs), .or(let xs): xs.forEach(walk)
-            case .text(let w, _), .field(.subject, let w): if !out.contains(w) { out.append(w) }
+            case .text(let w, _), .field(.subject, let w), .filename(let w): if !out.contains(w) { out.append(w) }
             default: break
             }
         }
@@ -63,7 +66,7 @@ public struct SearchQuery: Sendable, Hashable {
     }
 
     static let keys: Set<String> = [
-        "from", "to", "cc", "bcc", "subject", "has", "is", "in", "label", "before", "after", "older", "newer",
+        "from", "to", "cc", "bcc", "subject", "has", "is", "in", "label", "filename", "before", "after", "older", "newer",
         "older_than", "newer_than", "larger", "smaller", "list",
     ]
 
@@ -161,7 +164,7 @@ public struct SearchQuery: Sendable, Hashable {
 
         static func hasWord(_ s: String) -> Bool { s.contains { $0.isLetter || $0.isNumber } }
 
-        private func term(_ key: String?, _ value: String) -> Node? {
+        private mutating func term(_ key: String?, _ value: String) -> Node? {
             guard let key else { return Self.hasWord(value) ? .text(value, phrase: false) : nil }
             let v = value.lowercased()
             guard !v.isEmpty else { return nil }
@@ -171,10 +174,13 @@ public struct SearchQuery: Sendable, Hashable {
             case "to", "cc", "bcc":
                 return v == "me" ? .me(Field(rawValue: key)!) : Self.hasWord(value) ? .field(Field(rawValue: key)!, value) : nil
             case "subject": return Self.hasWord(value) ? .field(.subject, value) : nil
+            case "filename": return Self.hasWord(value) ? .filename(value) : nil
             case "has":
                 switch v {
                 case "attachment", "attachments": return .attachment
                 case "star", "stars": return .flag(.starred)
+                case "invite", "calendar": return .invite
+                case "link", "links": return .link
                 default: return nil
                 }
             case "is":
@@ -184,6 +190,7 @@ public struct SearchQuery: Sendable, Hashable {
                 case "starred", "flagged": return .flag(.starred)
                 case "important": return .flag(.important)
                 case "draft", "drafts": return .flag(.draft)
+                case "snoozed": return .flag(.snoozed)
                 default: return nil
                 }
             case "in", "label":
@@ -192,8 +199,8 @@ public struct SearchQuery: Sendable, Hashable {
                 case "starred": return .flag(.starred)
                 default: return .mailbox(v)
                 }
-            case "before", "older": return SearchQuery.day(v, calendar).map { .before($0) }
-            case "after", "newer": return SearchQuery.day(v, calendar).map { .after($0) }
+            case "before", "older": return dateValue(value).map { .before($0) }
+            case "after", "newer": return dateValue(value).map { .after($0) }
             case "older_than": return SearchQuery.ago(v, now, calendar).map { .before($0) }
             case "newer_than": return SearchQuery.ago(v, now, calendar).map { .after($0) }
             case "larger": return SearchQuery.bytes(v).map { .larger($0) }
@@ -202,6 +209,148 @@ public struct SearchQuery: Sendable, Hashable {
             default: return nil
             }
         }
+
+        private mutating func dateValue(_ raw: String) -> Date? {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            guard !trimmed.isEmpty else { return nil }
+            if let numeric = SearchQuery.day(trimmed, calendar) { return numeric }
+            if trimmed.contains(where: \.isWhitespace) {
+                let words = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+                return SearchQuery.naturalDate(words, now: now, calendar: calendar)
+            }
+            if SearchQuery.monthNumber(trimmed) != nil, !atEnd,
+               case .term(nil, let next) = tokens[i], SearchQuery.ordinalDay(next) != nil {
+                var words = [trimmed, next.lowercased()]
+                var advance = 1
+                if i + 1 < tokens.count, ends.last != tokens[i + 1],
+                   case .term(nil, let maybeYear) = tokens[i + 1],
+                   maybeYear.count == 4, let y = Int(maybeYear), (1900...2100).contains(y) {
+                    words.append(maybeYear)
+                    advance = 2
+                }
+                if let full = SearchQuery.naturalDate(words, now: now, calendar: calendar) {
+                    i += advance
+                    return full
+                }
+                return nil
+            }
+            if let single = SearchQuery.naturalDate([trimmed], now: now, calendar: calendar) {
+                return single
+            }
+            if trimmed == "last", !atEnd, case .term(nil, let next) = tokens[i] {
+                if let relative = SearchQuery.naturalDate(["last", next.lowercased()], now: now, calendar: calendar) {
+                    i += 1
+                    return relative
+                }
+            }
+            return nil
+        }
+    }
+
+    /// Natural-language date values for `before:` / `after:` (`yesterday`, `today`, `tomorrow`, `last week`,
+    /// `last month`, `last year`, `last monday`, `jan 5`, `jan 5 2025`, `1/5`, `1/5/2025`).
+    static func naturalDate(_ words: [String], now: Date, calendar: Calendar) -> Date? {
+        guard !words.isEmpty else { return nil }
+        let today = calendar.startOfDay(for: now)
+        if words.count == 1 {
+            let w = words[0]
+            switch w {
+            case "today": return today
+            case "yesterday": return calendar.date(byAdding: .day, value: -1, to: today)
+            case "tomorrow": return calendar.date(byAdding: .day, value: 1, to: today)
+            default: break
+            }
+            if let md = monthSlashDay(w, today: today, calendar: calendar) { return md }
+            if let wd = weekdayNumber(w) { return mostRecentWeekday(wd, onOrBefore: today, strictlyBefore: false, calendar: calendar) }
+            if let m = monthNumber(w) { return recentMonthDay(month: m, day: 1, year: nil, today: today, calendar: calendar) }
+            return nil
+        }
+        if words.count == 2, words[0] == "last" {
+            switch words[1] {
+            case "week": return calendar.date(byAdding: .day, value: -7, to: today)
+            case "month": return calendar.date(byAdding: .month, value: -1, to: today)
+            case "year": return calendar.date(byAdding: .year, value: -1, to: today)
+            default:
+                if let wd = weekdayNumber(words[1]) {
+                    return mostRecentWeekday(wd, onOrBefore: today, strictlyBefore: true, calendar: calendar)
+                }
+                return nil
+            }
+        }
+        if let m = monthNumber(words[0]), words.count == 2 || words.count == 3, let d = ordinalDay(words[1]) {
+            let explicitYear: Int?
+            if words.count == 3 {
+                guard words[2].count == 4, let y = Int(words[2]), (1900...2100).contains(y) else { return nil }
+                explicitYear = y
+            } else {
+                explicitYear = nil
+            }
+            return recentMonthDay(month: m, day: d, year: explicitYear, today: today, calendar: calendar)
+        }
+        return nil
+    }
+
+    static func monthNumber(_ w: String) -> Int? {
+        let map: [String: Int] = [
+            "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+            "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+            "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10,
+            "nov": 11, "november": 11, "dec": 12, "december": 12,
+        ]
+        return map[w.lowercased()]
+    }
+
+    static func weekdayNumber(_ w: String) -> Int? {
+        let map: [String: Int] = [
+            "sun": 1, "sunday": 1, "mon": 2, "monday": 2, "tue": 3, "tues": 3, "tuesday": 3,
+            "wed": 4, "wednesday": 4, "thu": 5, "thur": 5, "thurs": 5, "thursday": 5,
+            "fri": 6, "friday": 6, "sat": 7, "saturday": 7,
+        ]
+        return map[w.lowercased()]
+    }
+
+    static func ordinalDay(_ raw: String) -> Int? {
+        var s = raw.lowercased()
+        for suffix in ["st", "nd", "rd", "th"] where s.hasSuffix(suffix) {
+            s = String(s.dropLast(2))
+            break
+        }
+        guard let d = Int(s), (1...31).contains(d) else { return nil }
+        return d
+    }
+
+    private static func monthSlashDay(_ w: String, today: Date, calendar: Calendar) -> Date? {
+        let parts = w.split(whereSeparator: { $0 == "/" || $0 == "-" }).map(String.init)
+        guard (parts.count == 2 || parts.count == 3), parts[0].count <= 2,
+              let m = Int(parts[0]), (1...12).contains(m),
+              let d = Int(parts[1]), (1...31).contains(d) else { return nil }
+        let year: Int?
+        if parts.count == 3 {
+            guard parts[2].count == 4, let y = Int(parts[2]), (1900...2100).contains(y) else { return nil }
+            year = y
+        } else {
+            year = nil
+        }
+        return recentMonthDay(month: m, day: d, year: year, today: today, calendar: calendar)
+    }
+
+    private static func recentMonthDay(month: Int, day: Int, year: Int?, today: Date, calendar: Calendar) -> Date? {
+        func exact(_ y: Int) -> Date? {
+            guard let date = calendar.date(from: DateComponents(year: y, month: month, day: day)) else { return nil }
+            let check = calendar.dateComponents([.year, .month, .day], from: date)
+            return check.year == y && check.month == month && check.day == day ? date : nil
+        }
+        if let year { return exact(year) }
+        let currentYear = calendar.component(.year, from: today)
+        if let thisYear = exact(currentYear), thisYear <= today { return thisYear }
+        return exact(currentYear - 1) ?? exact(currentYear)
+    }
+
+    private static func mostRecentWeekday(_ target: Int, onOrBefore today: Date, strictlyBefore: Bool, calendar: Calendar) -> Date? {
+        let current = calendar.component(.weekday, from: today)
+        var delta = (current - target + 7) % 7
+        if strictlyBefore && delta == 0 { delta = 7 }
+        return calendar.date(byAdding: .day, value: -delta, to: today)
     }
 
     /// `2024`, `2024/03` or `2024/03/15` (dashes or dots work too), as the start of that period in local time.
@@ -242,12 +391,14 @@ public struct SearchQuery: Sendable, Hashable {
     /// section 1.3), since the server filter for `larger:` adds one.
     static let maxBytes = Double(1 << 53) - 2
 
-    /// `500`, `10k`, `5m` or `5mb`, in bytes. Nil for a size that is not a finite number in range.
+    /// `500`, `10k`, `5m`, `5mb`, `1g` or `1gb`, in bytes. Nil for a size that is not a finite number in range.
     static func bytes(_ v: String) -> Int? {
         var s = v
         if s.hasSuffix("b") { s.removeLast() }
         var scale = 1.0
-        if s.hasSuffix("k") { scale = 1024; s.removeLast() } else if s.hasSuffix("m") { scale = 1024 * 1024; s.removeLast() }
+        if s.hasSuffix("k") { scale = 1024; s.removeLast() }
+        else if s.hasSuffix("m") { scale = 1024 * 1024; s.removeLast() }
+        else if s.hasSuffix("g") { scale = 1024 * 1024 * 1024; s.removeLast() }
         guard let n = Double(s), n.isFinite, n >= 0 else { return nil }
         let total = (n * scale).rounded(.down)
         guard total <= maxBytes else { return nil }
@@ -447,6 +598,26 @@ extension SearchQuery {
             return SQLPart(sql: "(e.from_email IS NOT NULL AND e.from_email IN (SELECT lower(email) FROM identity))")
         case .me: return SQLPart(sql: "0")
         case .attachment: return SQLPart(sql: "e.has_attachment = 1")
+        case .filename(let v):
+            guard let f = ftsString(v, prefix: true) else { return SQLPart(sql: "0") }
+            return SQLPart(
+                sql: "e.rowid IN (SELECT rowid & \(SearchIndex.rowidMask) FROM email_attachment_fts WHERE email_attachment_fts MATCH ?)",
+                args: [f.databaseValue])
+        case .invite:
+            return SQLPart(sql: """
+                (e.calendar_uid IS NOT NULL
+                 OR EXISTS (SELECT 1 FROM attachment a WHERE a.email_id = e.id
+                            AND (lower(a.type) = 'text/calendar' OR lower(a.name) LIKE '%.ics')))
+                """)
+        case .link:
+            return SQLPart(sql: """
+                (e.login_link IS NOT NULL
+                 OR lower(e.preview) LIKE '%http://%'
+                 OR lower(e.preview) LIKE '%https://%'
+                 OR lower(e.preview) LIKE '%www.%'
+                 OR e.rowid IN (SELECT rowid & \(SearchIndex.rowidMask) FROM email_fts
+                                WHERE email_fts MATCH 'body : ("http" OR "https" OR "www")'))
+                """)
         case .flag(let f):
             switch f {
             case .unread: return SQLPart(sql: "e.seen = 0")
@@ -455,6 +626,12 @@ extension SearchQuery {
             case .draft: return SQLPart(sql: "e.draft = 1")
             // `$important` (RFC 8457): the server's triage and the user's corrections.
             case .important: return SQLPart(sql: "e.keywords LIKE '%\"$important\"%'")
+            case .snoozed:
+                return SQLPart(sql: """
+                    (EXISTS (SELECT 1 FROM snooze sn WHERE sn.thread_id = e.thread_id)
+                     OR EXISTS (SELECT 1 FROM email_mailbox sm JOIN mailbox mb ON mb.id = sm.mailbox_id
+                                WHERE sm.email_id = e.id AND mb.role = 'snoozed'))
+                    """)
             }
         case .mailbox(let v):
             let ids = env.mailboxIds(v)
@@ -506,7 +683,7 @@ extension SearchQuery {
     /// device doesn't hold: 0 only for a message the node can't match whatever its text.
     static func possible(_ n: Node, _ env: SearchEnv) -> SQLPart {
         switch n {
-        case .text, .field, .me(.to), .me(.cc), .me(.bcc): return SQLPart(sql: "NULL")
+        case .text, .field, .me(.to), .me(.cc), .me(.bcc), .filename, .invite, .link: return SQLPart(sql: "NULL")
         case .and(let xs), .or(let xs):
             guard !xs.isEmpty else { return SQLPart(sql: "1") }
             if case .and = n { return SQLPart.joined(xs.map { possible($0, env) }, "AND") }
@@ -795,6 +972,16 @@ enum SearchIndex {
 
     static func remove(_ db: Database, key: Int64) throws {
         try db.cachedStatement(sql: "DELETE FROM email_fts WHERE rowid = ?").execute(arguments: [key])
+        try db.cachedStatement(sql: "DELETE FROM email_attachment_fts WHERE rowid = ?").execute(arguments: [key])
+    }
+
+    static func putAttachments(_ db: Database, key: Int64, filenames: String) throws {
+        try db.cachedStatement(sql: "INSERT OR REPLACE INTO email_attachment_fts (rowid, filename) VALUES (?, ?)")
+            .execute(arguments: [key, filenames])
+    }
+
+    static func removeAttachments(_ db: Database, key: Int64) throws {
+        try db.cachedStatement(sql: "DELETE FROM email_attachment_fts WHERE rowid = ?").execute(arguments: [key])
     }
 
     static func people(_ list: [EmailAddress]) -> String {
@@ -819,18 +1006,29 @@ enum SearchIndex {
     }
 
     static let rowColumns = """
-        e.rowid AS rowid, e.received_at, e.subject, e.from_name, e.from_email, e.to_json, e.cc_json, e.bcc_json, e.preview,
+        e.id AS email_id, e.rowid AS rowid, e.received_at, e.subject, e.from_name, e.from_email, e.to_json, e.cc_json, e.bcc_json, e.preview,
         b.format, b.data
         """
 
-    /// Indexes a stored message from its row: its body text if the body is stored, else its first lines.
+    /// Indexes a stored message from its row: its body text if the body is stored, else its first lines, plus its
+    /// attachment filenames in both `email_fts` (for bare matches) and `email_attachment_fts` (for `filename:`).
     static func put(_ db: Database, row r: Row) throws {
-        let body: String
-        if let format: String = r["format"], let data: Data = r["data"] { body = text(format: format, data: data) } else { body = r["preview"] ?? "" }
+        let baseBody: String
+        if let format: String = r["format"], let data: Data = r["data"] { baseBody = text(format: format, data: data) } else { baseBody = r["preview"] ?? "" }
+        let emailId: String = r["email_id"]
+        let names = try String.fetchOne(
+            db.cachedStatement(sql: "SELECT group_concat(name, ' ') FROM attachment WHERE email_id = ?"),
+            arguments: [emailId]) ?? ""
+        let body = names.isEmpty ? baseBody : (baseBody.isEmpty ? names : "\(baseBody)\n\(names)")
         let from = [r["from_name"] as String? ?? "", r["from_email"] as String? ?? ""].filter { !$0.isEmpty }.joined(separator: " ")
         let to = people(addresses(r["to_json"]) + addresses(r["cc_json"]) + addresses(r["bcc_json"]))
-        try put(db, key: key(rowid: r["rowid"], receivedAt: r["received_at"]), subject: r["subject"] ?? "", sender: from,
-                recipients: to, body: body)
+        let k = key(rowid: r["rowid"], receivedAt: r["received_at"])
+        try put(db, key: k, subject: r["subject"] ?? "", sender: from, recipients: to, body: body)
+        if names.isEmpty {
+            try removeAttachments(db, key: k)
+        } else {
+            try putAttachments(db, key: k, filenames: names)
+        }
     }
 }
 
@@ -879,6 +1077,7 @@ extension MailStore {
     public func rebuildSearchIndex() throws {
         try write { db in
             try db.execute(sql: "INSERT INTO email_fts(email_fts) VALUES('delete-all')")
+            try db.execute(sql: "INSERT INTO email_attachment_fts(email_attachment_fts) VALUES('delete-all')")
             try db.setMeta(MetaKey.searchBackfill, "0")
         }
         while try indexBacklogBatch() {}
@@ -930,6 +1129,7 @@ extension SearchQuery {
                 let keys = f == .to ? ["to", "cc", "bcc"] : [f.rawValue]
                 return any(env.me.flatMap { a in keys.map { JSONValue.object([$0: .string(a)]) } })
             case .attachment: return .filter(["hasAttachment": true])
+            case .filename, .invite, .link: return nil
             case .flag(let f):
                 switch f {
                 case .unread: return .filter(["notKeyword": "$seen"])
@@ -937,6 +1137,10 @@ extension SearchQuery {
                 case .starred: return .filter(["hasKeyword": "$flagged"])
                 case .draft: return .filter(["hasKeyword": "$draft"])
                 case .important: return .filter(["hasKeyword": "$important"])
+                case .snoozed:
+                    let ids = env.mailboxIds("snoozed")
+                    guard !ids.isEmpty else { return nil }
+                    return any(ids.map { JSONValue.object(["inMailbox": .string($0)]) })
                 }
             case .mailbox(let v):
                 let ids = env.mailboxIds(v)

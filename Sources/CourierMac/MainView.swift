@@ -1,4 +1,5 @@
 import AppKit
+import CoreSpotlight
 import MailCore
 import MailUI
 import SwiftUI
@@ -50,6 +51,8 @@ struct MainView: View {
     @State private var paneHeight: CGFloat = 800
     @State private var searchEvents: [CalendarItem] = []
     @State private var searchEventsGeneration = 0
+    @State private var seenSendClosures = 0
+    @State private var dismissedMeetingId: String?
     @SceneStorage("sidePanel.shown") private var storedPanelShown = true
     @SceneStorage("sidePanel.tab") private var storedPanelTab = MacWindow.PanelTab.opens.rawValue
 
@@ -67,9 +70,17 @@ struct MainView: View {
                 // `B` and `⇧B` in the mail: quick add over the thread, the day panel beside it.
                 if window.mailQuickAdd { QuickAddPanel(screen: window.calendar, addAndReply: model.record.isShared || model.selection == nil ? nil : { window.addAndReply() }).padding(.top, 96).transition(.opacity) }
             }
+            .overlay(alignment: .topTrailing) {
+                if !window.calendarOpen { upcomingMeetingPill }
+            }
+            .overlay(alignment: .bottom) {
+                if window.gPending { gChordHUD }
+            }
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { paneHeight = $0 }
             .overlay(alignment: .bottomTrailing) { composer }
             .animation(.snappy(duration: 0.22), value: app.composer?.id)
+            .animation(.snappy(duration: 0.18), value: app.composerMinimized)
+            .animation(.easeOut(duration: 0.14), value: window.gPending)
             .onChange(of: app.composer?.id) { _, id in
                 window.composerBlurred = false
                 // The keys go back to the page once the card closes, however it closed.
@@ -148,10 +159,13 @@ struct MainView: View {
         .sheet(isPresented: Binding(get: { window.overlay == .help }, set: { if !$0 { window.overlay = .none } })) {
             HelpSheet(place: window.place) { window.overlay = .none }
         }
+        .sheet(isPresented: $window.scheduledSheetOpen) {
+            ScheduledSendsSheet(model: model) { window.scheduledSheetOpen = false }
+        }
         .sheet(isPresented: Binding(get: { pickerKind != nil }, set: { if !$0 { window.overlay = .none } })) {
             if let kind = pickerKind {
-                MailboxPicker(kind: kind, model: model, current: pickerLabels) { m, on in
-                    window.pick(kind, mailbox: m, on: on)
+                MailboxPicker(kind: kind, model: model, current: pickerLabels) { choice, on in
+                    window.pick(kind, choice: choice, on: on)
                 } close: { window.overlay = .none }
                 .task(id: window.pickerToken) {
                     pickerLabels = nil
@@ -170,13 +184,19 @@ struct MainView: View {
         presentedLayout
         .onAppear {
             model.readsOnSelect = false
+            seenSendClosures = app.sendClosures
             window.openSettings = { openSettings() }
             window.install()
+            MailWebView.onHoverLink = { [window] url in window.hoveredLinkURL = url }
             if app.takeStackNavigation(for: model) { window.go(model.selectedMailbox) }
             else if case .role("inbox") = model.selectedMailbox { window.goInbox() }
             openAlert()
         }
-        .onDisappear { window.uninstall() }
+        .onDisappear {
+            MailWebView.onHoverLink = nil
+            window.hoveredLinkURL = nil
+            window.uninstall()
+        }
         .onChange(of: window.tabs.map(\.id)) { _, _ in
             // The lanes arrive after the first draw: Inbox then opens the first tab. A split deleted or hidden in
             // Settings while open does the same.
@@ -200,16 +220,37 @@ struct MainView: View {
             }
         }
         .onChange(of: model.selection) { _, id in
-            if id == nil { window.readerLost() }
+            window.hoveredLinkURL = nil
+            if id == nil {
+                if app.sendClosures != seenSendClosures {
+                    seenSendClosures = app.sendClosures
+                    window.readerClosedBySend()
+                } else {
+                    window.readerLost()
+                }
+            }
             // Done or Trash on the open thread opens the next one, which is then read.
             else if window.reading { model.markSelectionRead() }
         }
+        .onChange(of: model.rowsVersion) { _, _ in
+            if !model.rows.isEmpty { SpotlightIndexer.indexThreads(model.rows, accountId: model.id) }
+        }
+        .onChange(of: window.owner.agenda) { _, items in
+            if !items.isEmpty { SpotlightIndexer.indexEvents(items, accountId: window.owner.id) }
+        }
         // Only while something is picked: any change to which rows are shown drops picks that left.
         .onChange(of: window.picked.isEmpty ? [] : model.rows.map(\.id)) { window.reconcilePicks() }
-        .onChange(of: window.tabs.first(where: { $0.mailbox != nil })?.unread, initial: true) { _, unread in
-            // The Dock badge counts the first split's new conversations (design.md "Client niceties").
-            NSApp.dockTile.badgeLabel = (unread ?? 0) > 0 ? "\(unread!)" : nil
+        .userActivity(CourierActivityType.viewThread, isActive: window.place == .thread && model.selection != nil) { activity in
+            guard let id = model.selection else { return }
+            CourierHandoff.configureThread(activity, accountId: model.id, threadId: id, subject: model.selectedRow?.subject ?? "")
         }
+        .userActivity(CourierActivityType.viewCalendar, isActive: window.calendarOpen) { activity in
+            CourierHandoff.configureCalendar(activity, accountId: window.owner.id, day: window.calendar.span.start)
+        }
+        .onContinueUserActivity(CourierActivityType.viewThread) { app.handleUserActivity($0) }
+        .onContinueUserActivity(CourierActivityType.composeDraft) { app.handleUserActivity($0) }
+        .onContinueUserActivity(CourierActivityType.viewCalendar) { app.handleUserActivity($0) }
+        .onContinueUserActivity(CSSearchableItemActionType) { app.handleUserActivity($0) }
         .onChange(of: app.paletteOpen, initial: true) { _, open in window.paletteChanged(open: open) }
         .onChange(of: model.selectedMailbox) { old, now in
             // The window's first move to its split, landing after an alert opened its thread: the reader stays.
@@ -280,6 +321,19 @@ struct MainView: View {
                             .frame(height: 48)
                             .overlay(alignment: .bottom) { MailTabUnderline() }
                             .lineLimit(1)
+                        if (model.selectedMailbox == .role("sent") || model.selectedMailbox == .role("drafts")), !model.scheduledSends.isEmpty {
+                            Button { window.scheduledSheetOpen = true } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "calendar.badge.clock")
+                                    Text("\(model.scheduledSends.count) scheduled")
+                                }
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(Theme.accent)
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .background(Theme.accent.opacity(0.12), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
                         Spacer(minLength: 0)
                     }
                     RefreshMark(model: model)
@@ -300,6 +354,8 @@ struct MainView: View {
                     .font(.system(size: 15))
                     .focused($searchFocused)
                     .onSubmit {
+                        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { model.recordRecentSearch(trimmed) }
                         // Return opens the top row: the calendar's first event, or mail's top hit.
                         if window.searchFromCalendar, let e = searchEvents.first { window.openSearchEvent(e) }
                         else if let e = searchTopHit { window.openSearchEvent(e) }
@@ -320,6 +376,13 @@ struct MainView: View {
             HStack(spacing: 16) {
                 SearchChipRow(text: $query, suggestion: model.searchStatus.suggestion, height: 26).font(.system(size: 12.5))
                 Spacer(minLength: 12)
+            }
+            if query.trimmingCharacters(in: .whitespaces).isEmpty, !model.recentSearches.isEmpty {
+                RecentSearchesRow(queries: model.recentSearches, height: 26,
+                                  onSelect: { query = $0 },
+                                  onRemove: { model.removeRecentSearch($0) },
+                                  onClear: { model.clearRecentSearches() })
+                    .font(.system(size: 12.5))
             }
             if model.searchStatus.asked {
                 SearchStatusLine(model: model, showsTime: true).font(.system(size: 12.5))
@@ -346,9 +409,10 @@ struct MainView: View {
         VStack(spacing: 0) {
             header
             SendIssuesView(model: model)
+                .padding(.leading, Metrics.gutter + 34).padding(.trailing, 48)
             if model.selectedMailbox.isLane, let b = model.beacon {
                 BeaconView(beacon: b, copy: window.copyCode, dismiss: model.dismissBeacon)
-                    .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 2)
+                    .padding(.leading, Metrics.gutter + 34).padding(.trailing, 48).padding(.top, 12).padding(.bottom, 2)
             }
             // Without highlights the card is only Delete: no card, and no margin, with nothing to delete.
             if model.selectedMailbox == .lane("marketing"), model.learnsTriage || model.marketingClearCount > 0 {
@@ -360,7 +424,8 @@ struct MainView: View {
                     .modifier(ReadingWidthCard())
             }
             if model.selectedMailbox == .role("drafts"), !model.localDrafts.isEmpty {
-                LocalDraftsList(model: model) { app.edit($0, in: model) }.padding(.leading, 28).padding(.trailing, 12)
+                LocalDraftsList(model: model) { app.edit($0, in: model) }
+                    .padding(.leading, Metrics.gutter + 34).padding(.trailing, 48)
             }
             if model.selectedMailbox.isSearch { searchEventsAbove }
             // The capsule floats at the window's bottom, under the events that follow mail's results.
@@ -416,10 +481,10 @@ struct MainView: View {
         searchEventsGeneration += 1
         let calendar = window.owner
         guard calendar.hasCalendar, !text.trimmingCharacters(in: .whitespaces).isEmpty else { searchEvents = []; return }
-        let generation = searchEventsGeneration, mail = calendar.context.mail, account = calendar.id
+        let generation = searchEventsGeneration, mail = calendar.context.mail, account = calendar.id, hidden = calendar.hiddenCalendars
         Task {
             let found = await Task.detached(priority: .userInitiated) {
-                (try? mail.read { try $0.searchEvents(EventQuery.parse(text), limit: 50) }) ?? []
+                (try? mail.read { try $0.searchEvents(EventQuery.parse(text), limit: 50, hidden: hidden) }) ?? []
             }.value
             guard generation == searchEventsGeneration else { return }
             searchEvents = EventResults.ranked(found, account: account)
@@ -438,6 +503,9 @@ struct MainView: View {
                 Text("\(window.picked.count) selected").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.onStrip)
                     .padding(.leading, 6).padding(.trailing, 8)
                 BarIcon("checkmark", model.doneLabel + "  E") { window.act(.done) }
+                if model.canSnooze, !model.snoozable(window.targets).isEmpty {
+                    BarIcon("clock", "Snooze  H") { window.openSnooze() }
+                }
                 BarIcon("star", "Star  S") { window.act(.star) }
                 BarIcon("envelope.badge", "Read or unread  U") { window.act(.read) }
                 BarIcon("tag", "Label  L") { window.openPicker(.label) }
@@ -493,15 +561,31 @@ struct MainView: View {
     }
 
     private var emptyList: some View {
-        VStack(spacing: 10) {
-            if Theme.current == .vellum, !model.selectedMailbox.isSearch {
+        let isInboxView = model.selectedMailbox.isLane || model.selectedMailbox == .role("inbox")
+        return VStack(spacing: 10) {
+            if Theme.current == .vellum, isInboxView {
                 Image(systemName: "checkmark.circle").font(.system(size: 25, weight: .light))
                     .foregroundStyle(Theme.emphasis).accessibilityHidden(true)
             }
-            Text(model.selectedMailbox.isSearch ? (query.isEmpty ? "" : "No results") : "All done")
+            Text(emptyListMessage)
                 .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.secondary)
         }
         .allowsHitTesting(false)
+    }
+
+    private var emptyListMessage: String {
+        switch model.selectedMailbox {
+        case .search: query.trimmingCharacters(in: .whitespaces).isEmpty ? "" : "No matching mail"
+        case .lane, .role("inbox"): "All done"
+        case .role("snoozed"): "No snoozed mail"
+        case .role("drafts"): "No drafts"
+        case .role("sent"): "No sent mail"
+        case .role("archive"): "No archived mail"
+        case .role("trash"): "No trash"
+        case .role("junk"): "No spam"
+        case .starred: "No starred mail"
+        default: "No messages"
+        }
     }
 
     static func title(_ model: AccountModel) -> String {
@@ -509,25 +593,133 @@ struct MainView: View {
         case .lane(let id): model.lanes.first { $0.id == id }?.lane.name ?? "Inbox"
         case .starred: "Starred"
         case .search: "Search"
+        case .role("snoozed"): "Snoozed"
         case .role(let r): PrimaryMailbox.all.first { $0.role == r }?.title ?? r.capitalized
         case .id(let id): model.mailboxes.first { $0.id == id }?.name ?? "Mailbox"
         }
     }
 
-    // MARK: Composer
+    // MARK: Composer, G-Chord HUD & Upcoming Meeting Banner
 
-    /// The open draft as a card over the thread or the list, in this account's window only.
+    /// Vertical clearance above the bottom capsule / thread action bar (accounting for the offline status line).
+    private var bottomChromeClearance: CGFloat {
+        if window.place == .thread && !window.calendarOpen { return 82 }
+        return (showsStatus && !window.calendarOpen ? 30 : 0) + 100
+    }
+
+    /// Visible chord hint while `G` waits for its second key.
+    private var gChordHUD: some View {
+        HStack(spacing: 12) {
+            Text("Go to").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.onStrip)
+            Group {
+                chordItem("I", "Inbox")
+                if model.canSnooze { chordItem("H", "Snoozed") }
+                chordItem("S", "Starred")
+                chordItem("D", "Drafts")
+                chordItem("T", "Sent")
+                chordItem("E", "Done")
+                if window.owner.hasCalendar {
+                    chordItem("C", "Calendar")
+                    chordItem("B", "Day")
+                }
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .stripSurface(Capsule())
+        .padding(.bottom, bottomChromeClearance)
+        .allowsHitTesting(false)
+        .transition(.opacity.combined(with: .move(edge: .bottom)))
+    }
+
+    private func chordItem(_ key: String, _ label: String) -> some View {
+        HStack(spacing: 4) {
+            ButtonKey(key, dark: true)
+            Text(label).font(.system(size: 12)).foregroundStyle(Theme.stripSecondary)
+        }
+    }
+
+    /// Floating Join banner when a meeting starts within 5 minutes or is live.
+    @ViewBuilder private var upcomingMeetingPill: some View {
+        if window.owner.hasCalendar {
+            TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                Group {
+                    let agenda = MeetingAgenda(window.owner.agenda, now: ctx.date,
+                                               calendars: window.owner.calendars, hidden: window.owner.hiddenCalendars)
+                    if let soon = agenda.upcomingStrip(at: ctx.date) ?? agenda.soon(at: ctx.date),
+                       soon.id != dismissedMeetingId, let join = soon.joinURL {
+                        HStack(spacing: 8) {
+                            Circle().fill(Theme.free).frame(width: 7, height: 7)
+                            Text(soon.shownTitle).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
+                            Text(soon.start <= ctx.date ? "Now" : soon.start.formatted(date: .omitted, time: .shortened))
+                                .font(.system(size: 12)).foregroundStyle(Theme.secondary).monospacedDigit()
+                            Button("Join") { MeetingLink.open(join) }
+                                .buttonStyle(PrimaryButtonStyle())
+                                .controlSize(.small)
+                                .help("Join  ⌘J")
+                            Button { dismissedMeetingId = soon.id } label: {
+                                Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss meeting banner")
+                        }
+                        .padding(.leading, 12).padding(.trailing, 10).padding(.vertical, 6)
+                        .modifier(MailCapsule(shadow: 0.08, radius: 10))
+                        .padding(.top, 58).padding(.trailing, 32)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The open draft as a card over the thread or the list (or compact minimized pill), in this account's window only.
     @ViewBuilder private var composer: some View {
-        if let open = app.composer, open.accountId == model.id, inlineReply == nil, let (m, draft) = app.openDraft() {
-            // About 330 pt of the card is its header, fields, footer and margin: the text gets what is left. Sized from
-            // the pane's height rather than a reader around the card, which would take clicks beside it.
-            ComposerCard(model: m, draft: draft, editorMax: max(80, min(320, paneHeight - 330))) { closeComposer(open.id) }
-                .id(open.id)
-                // Where it is, so Esc blurs it only from its own fields (MacWindow.inComposer).
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { window.composerFrame = $0 }
-                // Over the list or calendar it sits above the bottom capsule (46 pt plus its 32 pt margin), not on it.
-                .padding(.trailing, 24).padding(.bottom, window.place == .thread && !window.calendarOpen ? 20 : 90)
+        if let open = app.composer, inlineReply == nil, let (m, draft) = app.openDraft() {
+            if app.composerMinimized {
+                HStack(spacing: 8) {
+                    Button {
+                        if app.current !== m { _ = app.switchAccount(to: m.id) }
+                        app.composerMinimized = false
+                        window.composerBlurred = false
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.pencil").font(.system(size: 12)).foregroundStyle(Theme.accent)
+                            Text(draft.subject.isEmpty ? "Draft" : draft.subject)
+                                .font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.ink)
+                                .lineLimit(1).frame(maxWidth: 180, alignment: .leading)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Restore draft")
+                    Button { closeComposer(open.id) } label: {
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.secondary)
+                            .frame(width: 18, height: 18).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Save and close draft")
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .modifier(MailCapsule(shadow: 0.12, radius: 12))
+                .padding(.trailing, 24).padding(.bottom, bottomChromeClearance)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if open.accountId == model.id {
+                // About 330 pt of the card is its header, fields, footer and margin: the text gets what is left.
+                ComposerCard(model: m, draft: draft, editorMax: max(80, min(320, paneHeight - 360)),
+                             onMinimize: {
+                                 app.composerSession?.flush()
+                                 app.composerMinimized = true
+                                 window.composerBlurred = true
+                                 if window.place == .list { window.listFocus += 1 } else { window.pageFocus += 1 }
+                             }) {
+                    closeComposer(open.id)
+                }
+                    .id(open.id)
+                    // Where it is, so Esc blurs it only from its own fields (MacWindow.inComposer).
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { window.composerFrame = $0 }
+                    // Always lifted cleanly above the bottom capsule / thread action bar so it never overlaps them.
+                    .padding(.trailing, 24).padding(.bottom, bottomChromeClearance)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
     }
 
@@ -575,16 +767,34 @@ struct MainView: View {
             .padding(.leading, 30).padding(.trailing, 32).padding(.top, 58).frame(height: 98, alignment: .top)
             VStack(spacing: 0) {
                 if window.cursor.find != nil { FindBar(window: window, model: model) }
-                ThreadDetailView(model: model, cursor: window.cursor, footer: AnyView(threadFooter), scrollToFooter: replyScroll) { source, title in
-                    guard app.current === model, window.owner === model else { return }
-                    window.calendar.openQuickAdd(from: source, title: title)
+                ThreadDetailView(model: model, cursor: window.cursor, footer: AnyView(threadFooter), scrollToFooter: replyScroll,
+                                 appointment: { source, title in
+                                     guard app.current === model, window.owner === model else { return }
+                                     window.calendar.openQuickAdd(from: source, title: title)
+                                 },
+                                 onOpenCalendar: window.owner.hasCalendar ? { item in window.showInCalendar(item) } : nil)
+            }
+            // Instant URL hover preview pill in the bottom-left corner of the thread pane.
+            .overlay(alignment: .bottomLeading) {
+                if let url = window.hoveredLinkURL, !url.isEmpty {
+                    Text(url)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Theme.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.edge, lineWidth: 0.75))
+                        .frame(maxWidth: 460, alignment: .leading)
+                        .padding(.leading, 14).padding(.bottom, 8)
+                        .allowsHitTesting(false)
                 }
             }
-            // With a reply popped out at the lower right, the bar moves to the column's left edge (R2MacReply).
+            // With an expanded reply popped out at the lower right, the bar moves to the column's left edge (R2MacReply).
             .overlay(alignment: .bottom) {
+                let expandedComposer = app.composer?.accountId == model.id && !app.composerMinimized
                 HStack(spacing: 0) {
-                    actionBar.padding(.leading, app.composer?.accountId == model.id ? 4 : 0)
-                    if app.composer?.accountId == model.id { Spacer(minLength: 0) }
+                    actionBar.padding(.leading, expandedComposer ? 4 : 0)
+                    if expandedComposer { Spacer(minLength: 0) }
                 }
                 .frame(maxWidth: Metrics.sheet)
                 .padding(.bottom, 22)
@@ -607,6 +817,11 @@ struct MainView: View {
                     BarButton("checkmark", model.doneLabel, key: "E") { window.act(.done) }
                 } else if model.offers(.inbox) {
                     BarButton("tray.and.arrow.up", "Inbox", key: nil) { window.act(.inbox) }
+                }
+                if let selectedId = model.selection, model.activeSnooze(for: selectedId) != nil {
+                    BarButton("bell.slash", "Unsnooze", key: nil) { model.unsnooze([selectedId]) }
+                } else if model.canSnooze, !model.snoozable(window.targets).isEmpty {
+                    BarButton("clock", "Snooze", key: "H") { window.openSnooze() }
                 }
                 BarButton(starred ? "star.fill" : "star", starred ? "Unstar" : "Star", key: "S") { window.act(.star) }
                 BarButton("tag", "Label", key: "L") { window.openPicker(.label) }
@@ -648,8 +863,16 @@ struct MainView: View {
             if let id = model.selection, let teach = model.laneMoves(for: id) {
                 Menu("Move to Split  M") {
                     ForEach(teach.moves) { m in Button(m.title) { model.teach(m, target: teach.target, forSender: false) } }
+                    if !teach.sender.isEmpty {
+                        Divider()
+                        Menu("Always for \(teach.sender)") {
+                            ForEach(teach.moves) { m in Button(m.title) { model.teach(m, target: teach.target, forSender: true) } }
+                        }
+                    }
                 }
             }
+            Divider()
+            Button("Print…  ⌘P") { window.printCurrentThread() }
             Divider()
             Button("Reply  R") { window.reply(all: false) }
             Button("Reply All  ↩") { window.reply(all: true) }
@@ -863,18 +1086,69 @@ struct BottomCapsule: View {
     @Environment(AppState.self) private var app
     let model: AccountModel
     let window: MacWindow
+    @State private var accountsOpen = false
 
     var body: some View {
         let owner = window.owner
         let logins = app.loginModels
         HStack(spacing: 6) {
-            Button { window.cycleAccount(1) } label: {
+            Button {
+                accountsOpen.toggle()
+            } label: {
                 AccountAvatar(name: owner.record.name, color: app.color(of: owner), current: false, size: 32,
                               badge: logins.filter { $0 !== owner }.reduce(0) { $0 + $1.importantUnread })
             }
             .buttonStyle(.plain)
-            .help(logins.count > 1 ? "\(owner.record.name): next account  ⌃Tab" : owner.record.name)
+            .help(logins.count > 1 ? "\(owner.record.name): switch account  ⌃Tab" : owner.record.name)
             .accessibilityLabel(logins.count > 1 ? "\(owner.record.name), switch account" : owner.record.name)
+            .popover(isPresented: $accountsOpen, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(logins) { account in
+                        Button {
+                            accountsOpen = false
+                            _ = app.switchAccount(to: account.id)
+                        } label: {
+                            HStack(spacing: 10) {
+                                AccountAvatar(name: account.record.name, color: app.color(of: account),
+                                              current: account.id == owner.id, size: 26, badge: 0)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(account.record.name).font(.system(size: 13, weight: account.id == owner.id ? .semibold : .regular))
+                                        .foregroundStyle(Theme.ink)
+                                    Text(account.record.username).font(.system(size: 11)).foregroundStyle(Theme.secondary).lineLimit(1)
+                                }
+                                Spacer(minLength: 10)
+                                if account.importantUnread > 0 {
+                                    Text("\(account.importantUnread)")
+                                        .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Theme.secondary).monospacedDigit()
+                                }
+                                if account.id == owner.id {
+                                    Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accent)
+                                }
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Divider().padding(.vertical, 2)
+                    Button {
+                        accountsOpen = false
+                        window.openSettings()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "gearshape").font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                            Text("Settings…").font(.system(size: 13)).foregroundStyle(Theme.ink)
+                            Spacer()
+                            ButtonKey("⌘,")
+                        }
+                        .padding(.horizontal, 8).padding(.vertical, 5)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(8)
+                .frame(minWidth: 230)
+            }
             field("magnifyingglass", "Search", key: "/") { window.openSearch() }
             Rectangle().fill(Theme.raisedEdge).frame(width: 1, height: 20)
             field("command", "Commands", key: "⌘K") { app.paletteOpen = true }
@@ -970,7 +1244,7 @@ struct LaneTabs: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(window.leavesMailbox(tab) && window.app.composer != nil)
+        .disabled(window.leavesMailbox(tab) && window.app.composer != nil && !window.app.composerMinimized)
         .help(hint)
         .accessibilityLabel(spokenLabel(hint))
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -1130,6 +1404,53 @@ struct SearchSectionTitle: View {
         Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, Metrics.gutter + 34).padding(.top, 12).padding(.bottom, 4)
+    }
+}
+
+/// Lists pending scheduled sends (`HOLDUNTIL`) with exact delivery time and 1-click cancellation.
+struct ScheduledSendsSheet: View {
+    let model: AccountModel
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Scheduled Sends").font(.headline).foregroundStyle(Theme.ink)
+                Spacer()
+                Button("Done", action: close).keyboardShortcut(.cancelAction)
+            }
+            .padding(16)
+            Divider()
+            if model.scheduledSends.isEmpty {
+                Text("No scheduled sends")
+                    .foregroundStyle(Theme.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(model.scheduledSends) { item in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.subject.isEmpty ? "(no subject)" : item.subject)
+                                .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
+                            if !item.recipients.isEmpty {
+                                Text("To " + item.recipients.map(\.displayName).joined(separator: ", "))
+                                    .font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
+                            }
+                            Label("Sends \(RowDate.when(item.sendAt))", systemImage: "clock")
+                                .font(.caption).foregroundStyle(Theme.accent)
+                        }
+                        Spacer(minLength: 8)
+                        Button("Cancel") {
+                            model.cancelScheduledSend(item.submissionId)
+                        }
+                        .buttonStyle(OutlineButtonStyle())
+                    }
+                    .padding(.vertical, 4)
+                }
+                .listStyle(.inset)
+            }
+        }
+        .frame(width: 460, height: 340)
+        .onAppear { model.reloadScheduledSends() }
     }
 }
 

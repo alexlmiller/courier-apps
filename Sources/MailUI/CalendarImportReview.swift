@@ -9,6 +9,8 @@ struct CalendarImportReview: View {
     @State private var accountID: String?
     @State private var calendarHref: String?
     @State private var name = ""
+    @State private var selectedIndices: Set<Int>
+    @State private var useDefaultAlert = true
     @State private var saving = false
     @State private var failure: String?
 
@@ -19,6 +21,11 @@ struct CalendarImportReview: View {
         let first = app.loginModels.first { !$0.record.isMailOnly }
         _accountID = State(initialValue: owner?.record.isMailOnly == false ? owner?.id : first?.id)
         if case .subscription(let url) = item { _name = State(initialValue: url.host ?? "") }
+        if case .events(let events) = item {
+            _selectedIndices = State(initialValue: Set(events.indices))
+        } else {
+            _selectedIndices = State(initialValue: [])
+        }
     }
 
     private var accounts: [AccountModel] { app.loginModels.filter { !$0.record.isMailOnly } }
@@ -39,7 +46,8 @@ struct CalendarImportReview: View {
 
     private var action: String? {
         switch item {
-        case .events: "Import"
+        case .events(let events):
+            events.count > 1 ? "Import \(selectedIndices.count)" : "Import"
         case .subscription: "Subscribe"
         default: nil
         }
@@ -49,6 +57,7 @@ struct CalendarImportReview: View {
         guard let model else { return "Add an account with a calendar first." }
         switch item {
         case .events:
+            if selectedIndices.isEmpty { return "Select at least one event to import." }
             return destination == nil ? "Choose a writable calendar to import events." : nil
         case .subscription:
             guard let limits = model.feedLimits else { return "This account doesn’t support calendar subscriptions." }
@@ -90,9 +99,42 @@ struct CalendarImportReview: View {
                     switch item {
                     case .events(let events):
                         Section {
-                            ForEach(events.indices, id: \.self) { index in eventRow(events[index]) }
+                            let mins = model?.calendarSettings.defaultAlertMinutes ?? CalendarSettings.defaultAlertMinutesStandard
+                            Toggle("Add default \(mins)m alert", isOn: $useDefaultAlert)
+                                .tint(Theme.switchOn)
+                        }
+                        Section {
+                            if events.count > 1 {
+                                HStack {
+                                    Text("\(selectedIndices.count) of \(events.count) selected")
+                                        .font(.caption).foregroundStyle(Theme.secondary)
+                                    Spacer()
+                                    Button(selectedIndices.count == events.count ? "Deselect All" : "Select All") {
+                                        selectedIndices = selectedIndices.count == events.count ? [] : Set(events.indices)
+                                    }
+                                    .buttonStyle(.plain).font(.caption).foregroundStyle(Theme.accent)
+                                }
+                            }
+                            ForEach(events.indices, id: \.self) { index in
+                                if events.count > 1 {
+                                    Button {
+                                        if selectedIndices.contains(index) { selectedIndices.remove(index) } else { selectedIndices.insert(index) }
+                                    } label: {
+                                        HStack(alignment: .top, spacing: 10) {
+                                            Image(systemName: selectedIndices.contains(index) ? "checkmark.circle.fill" : "circle")
+                                                .foregroundStyle(selectedIndices.contains(index) ? Theme.accent : Theme.secondary)
+                                                .padding(.top, 2)
+                                            eventRow(events[index])
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    eventRow(events[index])
+                                }
+                            }
                         } footer: {
-                            Text("Adds personal copies without guests or alerts. No invitations will be sent.")
+                            Text("Adds personal copies without guests. No invitations will be sent.")
                         }
                     case .subscription(let url):
                         Section {
@@ -160,10 +202,11 @@ struct CalendarImportReview: View {
             do {
                 switch item {
                 case .events(let events):
-                    guard let calendar, let first = events.first else { return }
-                    try await model.context.importEvents(events, calendar: calendar.href)
+                    let chosen = events.enumerated().filter { selectedIndices.contains($0.offset) }.map(\.element)
+                    guard let calendar, let first = chosen.first else { return }
+                    try await model.context.importEvents(chosen, calendar: calendar.href, useDefaultAlert: useDefaultAlert)
                     if app.switchAccount(to: model.id) { model.importedEventDay = first.start }
-                    model.showCalendarToast("Imported to \(calendar.name)")
+                    model.showCalendarToast(chosen.count == 1 ? "Imported to \(calendar.name)" : "Imported \(chosen.count) events to \(calendar.name)")
                 case .subscription(let url):
                     let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
                     try await model.context.addCalendarFeed(url: url.absoluteString, name: label.isEmpty ? url.host ?? "Calendar" : label,

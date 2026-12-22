@@ -33,7 +33,7 @@ struct CalendarView: View {
                         EventDetailsCard(screen: screen, item: item)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxHeight: geo.size.height - 24, alignment: .top)
-                            .offset(x: x, y: min(max(r.minY - 20, 12), geo.size.height - 420))
+                            .offset(x: x, y: max(12, min(r.minY - 20, max(12, geo.size.height - 420))))
                             .transition(.opacity)
                     }
                 }
@@ -604,11 +604,22 @@ struct DayColumns: View {
                 ForEach(layout.blocks) { b in
                     let w = col / CGFloat(b.columns)
                     let moving = screen.drag.flatMap { $0.id == b.item.id ? $0 : nil }
-                    let dy = CGFloat(moving?.kind == .move ? moving!.quarters : 0) * hh / 4
-                    let dh = CGFloat(moving?.kind == .resize ? moving!.quarters : 0) * hh / 4
+                    let baseHeight = CGFloat(b.bottom - b.top) * hh - 2
+                    let dy: CGFloat = {
+                        guard let moving else { return 0 }
+                        if moving.kind == .move { return CGFloat(moving.quarters) * hh / 4 }
+                        if moving.kind == .resizeTop { return min(CGFloat(moving.quarters) * hh / 4, max(0, baseHeight - 10)) }
+                        return 0
+                    }()
+                    let dh: CGFloat = {
+                        guard let moving else { return 0 }
+                        if moving.kind == .resize { return CGFloat(moving.quarters) * hh / 4 }
+                        if moving.kind == .resizeTop { return -dy }
+                        return 0
+                    }()
                     let dx = CGFloat(moving?.kind == .move ? moving!.day : 0) * col
                     EventBlock(screen: screen, block: b, now: now, next: b.item.id == next, hourHeight: hh, column: col)
-                        .frame(width: max(moving?.kind == .move ? col - 3 : w - 3, 8), height: max(CGFloat(b.bottom - b.top) * hh - 2 + dh, 10))
+                        .frame(width: max(moving?.kind == .move ? col - 3 : w - 3, 8), height: max(baseHeight + dh, 10))
                         .offset(x: CGFloat(b.day) * col + (moving?.kind == .move ? 0 : CGFloat(b.column) * w) + 2 + dx, y: 8 + CGFloat(b.top) * hh + 1 + dy)
                         .zIndex(moving == nil ? 0 : 1)
                 }
@@ -665,6 +676,13 @@ struct EventBlock: View {
     let next: Bool
     let hourHeight: CGFloat
     let column: CGFloat
+    @State private var resizeCursor = false
+
+    private func setResizeCursor(_ inside: Bool) {
+        guard inside != resizeCursor else { return }
+        resizeCursor = inside
+        if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+    }
 
     var body: some View {
         let g = block.item, i = g.item, color = CalendarStyle.color(i.color), on = screen.selected == i.id
@@ -705,11 +723,24 @@ struct EventBlock: View {
                 .padding(5)
             }
         }
+        .overlay(alignment: .top) {
+            // The top edge: drag to change the start time.
+            if editable, !block.fromBefore {
+                Color.clear.frame(height: 6).contentShape(Rectangle())
+                    .onHover { setResizeCursor($0) }
+                    .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global).onChanged { d in
+                        screen.drag = GridDrag(kind: .resizeTop, id: i.id, day: 0, quarters: Int((d.translation.height / hourHeight * 4).rounded()))
+                    }.onEnded { d in
+                        guard screen.drag?.kind == .resizeTop else { return }
+                        screen.drop(i, days: 0, quarters: Int((d.translation.height / hourHeight * 4).rounded()), resize: false, resizeTop: true)
+                    })
+            }
+        }
         .overlay(alignment: .bottom) {
-            // The bottom edge: drag to change the end.
+            // The bottom edge: drag to change the end time.
             if editable, !block.untilAfter {
                 Color.clear.frame(height: 6).contentShape(Rectangle())
-                    .onHover { inside in if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() } }
+                    .onHover { setResizeCursor($0) }
                     .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global).onChanged { d in
                         screen.drag = GridDrag(kind: .resize, id: i.id, day: 0, quarters: Int((d.translation.height / hourHeight * 4).rounded()))
                     }.onEnded { d in
@@ -719,6 +750,7 @@ struct EventBlock: View {
                     })
             }
         }
+        .onDisappear { setResizeCursor(false) }
         .shadow(color: on ? .black.opacity(0.12) : .clear, radius: 4, y: 1)
         .opacity(i.end <= now && !on ? 0.55 : 1)
         .contentShape(Rectangle())
@@ -728,7 +760,7 @@ struct EventBlock: View {
             else { screen.selected = i.id }
         })
         .simultaneousGesture(DragGesture(minimumDistance: 4, coordinateSpace: .global).onChanged { d in
-            guard editable, screen.drag?.kind != .resize else { return }
+            guard editable, screen.drag?.kind != .resize, screen.drag?.kind != .resizeTop else { return }
             let q = Int((d.translation.height / hourHeight * 4).rounded()), days = Int((d.translation.width / column).rounded())
             screen.drag = GridDrag(kind: .move, id: i.id, day: days, quarters: q)
         }.onEnded { d in

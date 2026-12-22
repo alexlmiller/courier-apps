@@ -12,6 +12,7 @@ struct CourierApp: App {
         _app = State(initialValue: app)
         AlertCenter.shared.attach(app)
         MeetingBar.shared.app = app
+        CourierIntentBridge.shared.app = app
     }
 
     var body: some Scene {
@@ -33,7 +34,12 @@ struct CourierApp: App {
                 Button("New Message") { app.compose(reply: false) }.keyboardShortcut("n")
                     .disabled(app.current?.access.canDraft != true)
                 Button("Import Calendar File…") { app.incoming.choosingFile = true }
-                    .disabled(app.current == nil || app.composer != nil)
+                    .disabled(app.current == nil || (app.composer != nil && !app.composerMinimized))
+            }
+            CommandGroup(replacing: .printItem) {
+                Button("Print Conversation…") { MacWindow.active?.printCurrentThread() }
+                    .keyboardShortcut("p")
+                    .disabled(MacWindow.active?.place != .thread)
             }
             CommandGroup(after: .toolbar) {
                 MeetingBarToggle()
@@ -53,7 +59,7 @@ struct CourierApp: App {
             }
             CommandMenu("Message") {
                 Button("Reply") { MacWindow.forMenu?.reply(all: false) }.keyboardShortcut("r")
-                Button("Reply All  ↩") { MacWindow.forMenu?.reply(all: true) }
+                Button("Reply All") { MacWindow.forMenu?.reply(all: true) }.keyboardShortcut("r", modifiers: [.command, .option])
                 Button("Forward") { MacWindow.forMenu?.forward() }.keyboardShortcut("f", modifiers: [.command, .shift])
                 Divider()
                 Button(app.composerSession?.primarySendLabel ?? "Send") {
@@ -86,6 +92,7 @@ struct CourierApp: App {
 private enum MacSettingsPane: String, CaseIterable, Identifiable, Hashable {
     case accounts
     case appearance
+    case compose
     case defaultApps
     case activity
     case splits
@@ -103,6 +110,7 @@ private enum MacSettingsPane: String, CaseIterable, Identifiable, Hashable {
         case .activity: "Activity"
         case .accounts: "Accounts"
         case .appearance: "Appearance"
+        case .compose: "Compose"
         case .defaultApps: "Default Apps"
         case .splits: "Splits"
         case .calendar: "Calendar"
@@ -119,6 +127,7 @@ private enum MacSettingsPane: String, CaseIterable, Identifiable, Hashable {
         case .activity: "clock"
         case .accounts: "person.crop.circle"
         case .appearance: "paintpalette"
+        case .compose: "square.and.pencil"
         case .defaultApps: "checkmark.app"
         case .splits: "rectangle.split.3x1"
         case .calendar: "calendar"
@@ -136,7 +145,11 @@ private struct MacSettingsView: View {
     @State private var selected: MacSettingsPane? = .accounts
 
     private var availablePanes: [MacSettingsPane] {
-        var panes: [MacSettingsPane] = [.accounts, .appearance, .defaultApps]
+        var panes: [MacSettingsPane] = [.accounts, .appearance]
+        if let model = app.current {
+            if model.access.canSend { panes.append(.compose) }
+        }
+        panes.append(.defaultApps)
         if let model = app.current {
             let owner = app.inboxOwner(for: model)
             panes.append(.splits)
@@ -173,24 +186,52 @@ private struct MacSettingsView: View {
     /// Settings have a row of tabs at the top and no sidebar (design.md "Layout", R3MacSettings).
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 26) {
-                    ForEach(availablePanes, id: \.self) { pane in
-                        let on = pane == activePane
-                        Button { selected = pane } label: {
-                            ZStack {
-                                Text(pane.title).font(.system(size: 14, weight: .semibold)).hidden()
-                                Text(pane.title).font(.system(size: 14, weight: on ? .semibold : .regular))
-                                    .foregroundStyle(on ? Theme.ink : Theme.secondary)
+            HStack(spacing: 12) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 26) {
+                        ForEach(availablePanes, id: \.self) { pane in
+                            let on = pane == activePane
+                            Button { selected = pane } label: {
+                                ZStack {
+                                    Text(pane.title).font(.system(size: 14, weight: .semibold)).hidden()
+                                    Text(pane.title).font(.system(size: 14, weight: on ? .semibold : .regular))
+                                        .foregroundStyle(on ? Theme.ink : Theme.secondary)
+                                }
+                                .frame(height: 40)
+                                .overlay(alignment: .bottom) { if on { Rectangle().fill(Theme.emphasis).frame(height: 2) } }
+                                .contentShape(Rectangle())
                             }
-                            .frame(height: 40)
-                            .overlay(alignment: .bottom) { if on { Rectangle().fill(Theme.emphasis).frame(height: 2) } }
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
+                    .padding(.leading, 28).padding(.trailing, 12)
                 }
-                .padding(.horizontal, 28)
+                if app.loginModels.count > 1, let current = app.current {
+                    let owner = app.inboxOwner(for: current)
+                    Menu {
+                        ForEach(app.loginModels) { m in
+                            Button {
+                                _ = app.switchAccount(to: m.id)
+                            } label: {
+                                if m.id == owner.id {
+                                    Label(m.record.name, systemImage: "checkmark")
+                                } else {
+                                    Text(m.record.name)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(owner.record.name).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.ink)
+                            Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundStyle(Theme.secondary)
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Theme.fill, in: Capsule())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .padding(.trailing, 18)
+                }
             }
             .padding(.top, 6)
             Rectangle().fill(Theme.hairline).frame(height: 1)
@@ -211,11 +252,22 @@ private struct MacSettingsView: View {
     @ViewBuilder private var detailView: some View {
         switch activePane {
         case .activity:
-            if let model = app.current { SharedActivityView(model: model).id(model.id) }
+            if let model = app.current {
+                SharedActivityView(model: model) { threadId in
+                    app.showThread(threadId, in: model)
+                    MacWindow.active?.window?.makeKeyAndOrderFront(nil)
+                }.id(model.id)
+            }
         case .accounts:
             AccountsList()
         case .appearance:
             AppearanceSettings()
+        case .compose:
+            if let model = app.current {
+                ComposeSettingsView(model: model).id(model.id)
+            } else {
+                AccountsList()
+            }
         case .defaultApps:
             DefaultAppsSettings()
         case .splits:

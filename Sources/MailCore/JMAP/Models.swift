@@ -235,6 +235,75 @@ public struct IdentityDTO: Sendable, Codable, Hashable {
     public var name: String?
     public var email: String
     public var textSignature: String?
+    public var htmlSignature: String?
+
+    public init(id: String, name: String? = nil, email: String, textSignature: String? = nil, htmlSignature: String? = nil) {
+        self.id = id
+        self.name = name
+        self.email = email
+        self.textSignature = textSignature
+        self.htmlSignature = htmlSignature
+    }
+}
+
+/// A pending delayed or scheduled send (`HOLDUNTIL` / `HOLDFOR`), with display metadata for listing and cancellation.
+public struct ScheduledSubmission: Sendable, Hashable, Identifiable {
+    public var id: String { submissionId }
+    public var submissionId: String
+    public var emailId: String
+    public var threadId: String?
+    public var subject: String
+    public var recipients: [EmailAddress]
+    public var sendAt: Date
+    public var undoStatus: String?
+    public var sendState: String?
+
+    public init(submissionId: String, emailId: String, threadId: String? = nil, subject: String = "",
+                recipients: [EmailAddress] = [], sendAt: Date, undoStatus: String? = nil, sendState: String? = nil) {
+        self.submissionId = submissionId
+        self.emailId = emailId
+        self.threadId = threadId
+        self.subject = subject
+        self.recipients = recipients
+        self.sendAt = sendAt
+        self.undoStatus = undoStatus
+        self.sendState = sendState
+    }
+}
+
+/// `Snooze` (`docs/extensions/snooze.md`).
+public struct SnoozeDTO: Sendable, Codable, Hashable {
+    public var id: String
+    public var threadId: String
+    public var until: Date
+    public var returnOnReply: Bool?
+    public var reminder: Bool?
+    public var followUp: Bool?
+
+    public init(id: String, threadId: String, until: Date, returnOnReply: Bool? = true, reminder: Bool? = false, followUp: Bool? = false) {
+        self.id = id
+        self.threadId = threadId
+        self.until = until
+        self.returnOnReply = returnOnReply
+        self.reminder = reminder
+        self.followUp = followUp
+    }
+}
+
+/// A snoozed thread or follow-up reminder, paired with its thread summary row for first-class Snoozed views.
+public struct SnoozedThread: Sendable, Hashable, Identifiable {
+    public var id: String { thread.id }
+    public var thread: ThreadSummary
+    public var until: Date
+    public var remindOnly: Bool
+    public var snoozeId: String?
+
+    public init(thread: ThreadSummary, until: Date, remindOnly: Bool, snoozeId: String? = nil) {
+        self.thread = thread
+        self.until = until
+        self.remindOnly = remindOnly
+        self.snoozeId = snoozeId
+    }
 }
 
 /// `EmailSubmission` (RFC 8621 section 7), the parts the client mirrors.
