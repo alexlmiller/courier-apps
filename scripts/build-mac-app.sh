@@ -11,10 +11,14 @@ BUNDLE=$(python3 scripts/apple_build.py validate)
 CONFIG=release
 FLAGS=()
 APP="$PWD/build/courier.app"
+BENCH_SCRATCH=".build/bench"
+if [[ -n "${DEV_BUILD_ROOT:-}" && -d "${DEV_BUILD_ROOT}" ]]; then
+  BENCH_SCRATCH="${DEV_BUILD_ROOT}/courier-apps/bench"
+fi
 case "${1:-}" in
   --archive) exec python3 -B scripts/archive.py mac ;;
   --debug) CONFIG=debug ;;
-  --bench) FLAGS=(-Xswiftc -DDEBUG --scratch-path .build/bench); APP="$PWD/build/courier-bench.app" ;;
+  --bench) FLAGS=(-Xswiftc -DDEBUG --scratch-path "$BENCH_SCRATCH"); APP="$PWD/build/courier-bench.app" ;;
   "") ;;
   *) echo "Expected --archive, --debug or --bench" >&2; exit 1 ;;
 esac
@@ -30,6 +34,7 @@ fi
 swift build -c "$CONFIG" "${FLAGS[@]}" --product CourierMac
 BIN="$(swift build -c "$CONFIG" "${FLAGS[@]}" --show-bin-path)/CourierMac"
 rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS"
+tmutil addexclusion .build build 2>/dev/null || true
 cp Resources/Info.plist "$APP/Contents/"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(git rev-list --count HEAD 2>/dev/null || echo 1)" "$APP/Contents/Info.plist"
 cp "$BIN" "$APP/Contents/MacOS/CourierMac"
