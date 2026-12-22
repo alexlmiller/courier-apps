@@ -170,6 +170,10 @@ struct QuickAddPanel: View {
                     let target = screen.model.quickAddCalendar(for: q)
                     let pending = q.hasCalendarRequest && target == nil
                     let choices = q.calendarChoices(in: screen.model.calendars)
+                    if !r.tokens.isEmpty, r.text == q.text {
+                        tokenChips(r)
+                        Divider()
+                    }
                     preview(q.previewed ?? r, source: q.source, target: target)
                     if let g = q.asking { Divider(); chooser(g, choice: q.choice) }
                     else if !choices.isEmpty { Divider(); calendarChooser(choices, row: q.calendarRow) }
@@ -191,6 +195,34 @@ struct QuickAddPanel: View {
     }
 
     static func tinted(_ r: QuickAdd.Result) -> AttributedString { CalendarText.tinted(r) }
+
+    private func tokenChips(_ r: QuickAdd.Result) -> some View {
+        FlowRow(spacing: 6) {
+            ForEach(Array(r.tokens.enumerated()), id: \.offset) { _, token in
+                let word = String(r.text[token.range])
+                Button {
+                    screen.quickAdd?.restore(token, using: screen.model.quickAddParser())
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(word)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Self.tint(token.kind))
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Theme.secondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Theme.fill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Keep “\(word)” as title text")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     /// "Times in this conversation": each with the sentence it came from, who wrote it, and whether the user is free.
     private func foundTimes(_ src: EmailSource) -> some View {
@@ -256,8 +288,16 @@ struct QuickAddPanel: View {
             row("Calendar") {
                 HStack(spacing: 6) {
                     QuickAddCalendarMenu(calendars: model.calendars, selected: target) { screen.quickAdd?.chooseCalendar($0) }
-                    if let a = r.alert { Text("· alert \(Int(a / 60)) min before").foregroundStyle(Theme.secondary) }
-                    if r.recurrence != nil { Text("· repeats").foregroundStyle(Theme.secondary) }
+                    if let a = r.alert {
+                        Text("· alert \(CalendarText.alertLabel(Int(a / 60)))").foregroundStyle(Theme.secondary)
+                    } else if !r.isAllDay, let def = model.calendarSettings.defaultAlertMinutes {
+                        Text("· default alert \(CalendarText.alertLabel(def))").foregroundStyle(Theme.secondary)
+                    }
+                    if let rule = r.recurrence {
+                        Text("· repeats \(AccountContext.repeatWords(rule))").foregroundStyle(Theme.secondary)
+                    } else if r.repeatNeedsEditor {
+                        Text("· custom repeat").foregroundStyle(Theme.secondary)
+                    }
                 }
             }
         }
@@ -734,7 +774,9 @@ struct DayPreview: View {
 
     var body: some View {
         let cal = Calendar.current, day = cal.startOfDay(for: fields.start)
-        let others = screen.model.calendarItems.filter { $0.id != editing && !$0.allDay && cal.isDate($0.start, inSameDayAs: day) }
+        let others = CalendarGrid.merge(screen.model.calendarItems, calendars: screen.model.calendars, hidden: screen.hidden)
+            .map(\.item)
+            .filter { $0.id != editing && !$0.allDay && cal.isDate($0.start, inSameDayAs: day) }
         let busy = others.contains { $0.start < fields.end && $0.end > fields.start && !$0.declined }
         let from = fields.allDay ? 8 : max(0, min(Int(CalendarGrid.clockHours(fields.start, on: day)) - 2, 17)), hh: CGFloat = 56
         VStack(alignment: .leading, spacing: 6) {

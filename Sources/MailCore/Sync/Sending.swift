@@ -15,6 +15,8 @@ public enum SendError: Error, Sendable, Equatable {
     case alreadySending
     /// The user took a waiting send back while it was starting to go out: nothing was sent.
     case withdrawn
+    /// The server does not support scheduled delivery for the requested time (`HOLDUNTIL`).
+    case scheduleUnsupported(String)
 }
 
 private extension JMAPSession {
@@ -484,10 +486,12 @@ extension AccountContext {
     /// Sends a draft once. The send intent is recorded before the request. A lost or timed-out
     /// response becomes `unknown` and is never retried (design.md "Sending"). When the server can't be reached before
     /// anything has gone out, the send waits (`queued`) and goes out at the next sync.
-    /// Pass `holdFor` (seconds) to request RFC 4865 `FUTURERELEASE` undo-send when the server advertises `maxDelayedSend`.
+    /// Pass `holdFor` (seconds) to request RFC 4865 `HOLDFOR` undo-send, or `sendAt` for RFC 4865 `HOLDUNTIL`
+    /// scheduled send, when the server advertises `maxDelayedSend`. When `remindIfNoReply` is set, a follow-up
+    /// reminder is armed automatically once the submission succeeds.
     @discardableResult
-    public func send(draftId: String, holdFor: Int? = nil) async throws -> SendIntent {
-        try await tracked { try await self.send(draftId: draftId, replacing: nil, holdFor: holdFor) }
+    public func send(draftId: String, holdFor: Int? = nil, sendAt: Date? = nil, remindIfNoReply: Date? = nil) async throws -> SendIntent {
+        try await tracked { try await self.send(draftId: draftId, replacing: nil, holdFor: holdFor, sendAt: sendAt, remindIfNoReply: remindIfNoReply) }
     }
 
     /// Cancel and reverse the filing in the same submission request. A server can accept
@@ -532,14 +536,43 @@ extension AccountContext {
 
     public func cancelSend(submissionId: String) async throws -> Bool {
         guard try await cancel(submissionId) != nil else { return false }
+        try mail.write { db in
+            try db.execute(sql: "UPDATE submission SET undo_status = 'canceled', send_state = 'canceled' WHERE id = ?",
+                           arguments: [submissionId])
+        }
         if let intent = try work.intents().first(where: { $0.submissionId == submissionId }) {
             try resolveSendDone(intent.id, restore: true)
             try work.deleteIntent(intent.id)
-            emit(.sendsChanged)
-            emit(.draftsChanged)
         }
+        emit(.sendsChanged)
+        emit(.draftsChanged)
         requestSync()
         return true
+    }
+
+    /// Pending scheduled/delayed submissions (`HOLDUNTIL` / `HOLDFOR`), earliest first, enriched with local draft
+    /// metadata when the submitted email has not yet synced into `mail.sqlite`.
+    public nonisolated func scheduledSubmissions() throws -> [ScheduledSubmission] {
+        var list = try mail.read { try $0.scheduledSubmissions() }
+        guard !list.isEmpty else { return list }
+        let intents = (try? work.intents()) ?? []
+        let draftsById = Dictionary(((try? work.drafts()) ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        for idx in list.indices {
+            guard list[idx].subject.isEmpty || list[idx].recipients.isEmpty else { continue }
+            let draft = intents.first(where: { $0.submissionId == list[idx].submissionId || (!list[idx].emailId.isEmpty && $0.emailId == list[idx].emailId) })
+                .flatMap { draftsById[$0.draftId] }
+                ?? draftsById.values.first(where: { !list[idx].emailId.isEmpty && $0.serverEmailId == list[idx].emailId })
+            guard let draft else { continue }
+            if list[idx].subject.isEmpty { list[idx].subject = draft.subject }
+            if list[idx].recipients.isEmpty { list[idx].recipients = draft.to + draft.cc + (draft.bcc ?? []) }
+        }
+        return list
+    }
+
+    /// Cancels a scheduled submission via `EmailSubmission/set` (`undoStatus: "canceled"`), returning false if the
+    /// submission has already been released or no longer exists.
+    public func cancelScheduledSend(submissionId: String) async throws -> Bool {
+        try await cancelSend(submissionId: submissionId)
     }
 
     /// Runs a send the user asked for as a task the account knows of, so `stopWork` and `close` can cancel it and wait
@@ -571,7 +604,7 @@ extension AccountContext {
             do {
                 // Back to waiting means the server went out of reach again: the rest would wait too, and the sync
                 // shows the account offline and tries again.
-                if try await send(draftId: i.draftId, replacing: i.id).state == .queued {
+                if try await send(draftId: i.draftId, replacing: i.id, sendAt: i.sendAt, remindIfNoReply: i.remindIfNoReply).state == .queued {
                     throw JMAPError.noConnection("The server could not be reached")
                 }
             } catch SendError.alreadySending, SendError.withdrawn {
@@ -606,6 +639,7 @@ extension AccountContext {
         case SendError.noDraft: "The draft is gone"
         case SendError.noMailbox(let role): "The account has no \(role) mailbox"
         case SendError.draftNotSaved(let why): why
+        case SendError.scheduleUnsupported(let why): why
         default: String(describing: error)
         }
     }
@@ -616,7 +650,7 @@ extension AccountContext {
         ["serverFail", "serverPartialFail", "serverUnavailable"].contains(methodError)
     }
 
-    private func send(draftId: String, replacing: String?, holdFor: Int? = nil) async throws -> SendIntent {
+    private func send(draftId: String, replacing: String?, holdFor: Int? = nil, sendAt: Date? = nil, remindIfNoReply: Date? = nil) async throws -> SendIntent {
         guard !closed else { throw CancellationError() }
         guard mailboxAccess().canSend else { throw SendError.permissionDenied }
         // One send per draft at a time: a second call while the first awaits the server would submit twice.
@@ -634,6 +668,8 @@ extension AccountContext {
         // A waiting send going out at a sync keeps its place in the queue and its id: an attempt that never left this
         // device does not move it behind sends queued after it.
         let waiting = replaced?.state == .queued ? replaced : nil
+        let effectiveSendAt = sendAt ?? waiting?.sendAt
+        let effectiveRemind = remindIfNoReply ?? waiting?.remindIfNoReply
         // Send Again on an unknown or held send is the user's decision over what another device may have done: the
         // draft's server copy is not checked. Every other send checks it first, since another client may have sent it.
         // A Send Now that found the server out of reach waits with that decision (`overrideRevision`), for the content
@@ -647,7 +683,8 @@ extension AccountContext {
             guard !closed else { throw CancellationError() }
             let held = SendIntent(id: waiting?.id ?? UUID().uuidString.lowercased(), draftId: draftId, emailId: emailId,
                                   state: .held, submissionId: nil, error: why, createdAt: waiting?.createdAt ?? Date(),
-                                  sentRevision: waiting?.sentRevision ?? local.revision)
+                                  sentRevision: waiting?.sentRevision ?? local.revision,
+                                  sendAt: effectiveSendAt, remindIfNoReply: effectiveRemind)
             guard try work.insert(held, replacing: replacing) else { throw SendError.withdrawn }
             emit(.sendsChanged)
             return held
@@ -717,7 +754,8 @@ extension AccountContext {
             // The revision it waits with: a restored copy of this device can tell its key carried the same content.
             let queued = SendIntent(id: UUID().uuidString.lowercased(), draftId: draftId, emailId: "", state: .queued,
                                     submissionId: nil, error: nil, createdAt: Date(),
-                                    sentRevision: (try? work.draft(draftId))?.revision ?? local.revision)
+                                    sentRevision: (try? work.draft(draftId))?.revision ?? local.revision,
+                                    sendAt: effectiveSendAt, remindIfNoReply: effectiveRemind)
             guard try work.insert(queued, replacing: replacing) else { throw SendError.withdrawn }
             if !checks { try work.mutate(draftId) { $0.overrideRevision = local.revision } }
             emit(.sendsChanged)
@@ -737,12 +775,24 @@ extension AccountContext {
             guard mailboxAccess().canSend else { throw SendError.permissionDenied }
             guard try mail.read({ try $0.identities().contains { $0.id == identityId } }) else { throw SendError.fromRemoved }
         }
+        let scheduledAt: Date?
+        if let target = effectiveSendAt, target > Date() {
+            guard session.maxDelayedSend > 0 else {
+                throw SendError.scheduleUnsupported("This server doesn't support scheduled sending.")
+            }
+            guard target.timeIntervalSinceNow <= TimeInterval(session.maxDelayedSend) else {
+                throw SendError.scheduleUnsupported("The scheduled time is further out than this server allows.")
+            }
+            scheduledAt = target
+        } else {
+            scheduledAt = nil
+        }
         // A server that takes one call a request gets the read-only `Email/get` in a request of its own: one that fails
         // then sent nothing, and the send waits rather than becoming unknown.
         let checkAlone = session.maxCallsInRequest < 2
         var intent = SendIntent(id: waiting?.id ?? UUID().uuidString.lowercased(), draftId: draftId, emailId: emailId,
                                 state: .sending, submissionId: nil, error: nil, createdAt: waiting?.createdAt ?? Date(),
-                                sentRevision: d.revision)
+                                sentRevision: d.revision, sendAt: scheduledAt, remindIfNoReply: effectiveRemind)
         // The account's removal started during the checks: nothing is recorded or sent.
         guard !closed else { throw CancellationError() }
         // A waiting send the user took back while its draft was being saved does not go out.
@@ -778,8 +828,20 @@ extension AccountContext {
             onSuccess["mailboxIds/\(sentId)"] = true
         }
         var create: [String: JSONValue] = ["identityId": .string(identityId), "emailId": .string(emailId)]
-        if let holdFor, holdFor > 0, session.maxDelayedSend >= holdFor,
+        if let scheduledAt,
            let fromEmail = (try? mail.read { try $0.identities().first { $0.id == identityId }?.email }) {
+            let rcpts = (d.to + d.cc + (d.bcc ?? [])).map(\.email).filter { !$0.isEmpty }
+            if !rcpts.isEmpty {
+                create["envelope"] = .object([
+                    "mailFrom": .object([
+                        "email": .string(fromEmail),
+                        "parameters": .object(["HOLDUNTIL": .string(JMAPDate.format(scheduledAt))]),
+                    ]),
+                    "rcptTo": .array(rcpts.map { .object(["email": .string($0)]) }),
+                ])
+            }
+        } else if let holdFor, holdFor > 0, session.maxDelayedSend >= holdFor,
+                  let fromEmail = (try? mail.read { try $0.identities().first { $0.id == identityId }?.email }) {
             let rcpts = (d.to + d.cc + (d.bcc ?? [])).map(\.email).filter { !$0.isEmpty }
             if !rcpts.isEmpty {
                 create["envelope"] = .object([
@@ -953,12 +1015,34 @@ extension AccountContext {
         if lostKeys?.isEmpty == false {
             try work.mutate(draftId) { $0.lostSendKeys = nil; $0.lostSendContent = nil }
         }
+        let serverSendAt = created["sendAt"]?.string.flatMap(JMAPDate.parse)
+            ?? scheduledAt
+            ?? (holdFor.flatMap { $0 > 0 && session.maxDelayedSend >= $0 ? Date().addingTimeInterval(TimeInterval($0)) : nil })
+        let createdThreadId = created["threadId"]?.string
         try mail.write { db in
             // A sync that ran while this answer was out may have stored a later state (accepted, failed): it stays.
-            guard try db.submission(subId) == nil else { return }
-            try db.upsertSubmission(SubmissionDTO(id: subId, emailId: emailId, threadId: created["threadId"]?.string,
-                                                  identityId: identityId, undoStatus: created["undoStatus"]?.string,
-                                                  sendState: created["sendState"]?.string ?? (outbound ? "queued" : nil)))
+            if try db.submission(subId) == nil {
+                try db.upsertSubmission(SubmissionDTO(id: subId, emailId: emailId, threadId: createdThreadId,
+                                                      identityId: identityId, undoStatus: created["undoStatus"]?.string,
+                                                      sendAt: serverSendAt,
+                                                      sendState: created["sendState"]?.string ?? (outbound ? "queued" : nil)))
+            }
+            if let remindAt = effectiveRemind, !isSample {
+                let targetThread: String?
+                if let createdThreadId {
+                    targetThread = createdThreadId
+                } else if let storedThread = try String.fetchOne(db, sql: "SELECT thread_id FROM email WHERE id = ?", arguments: [emailId]) {
+                    targetThread = storedThread
+                } else if let replyOf = d.replyOf {
+                    targetThread = try String.fetchOne(db, sql: "SELECT thread_id FROM email WHERE id = ?", arguments: [replyOf])
+                } else {
+                    targetThread = nil
+                }
+                if let targetThread {
+                    try db.addFollowUp("remind", FollowUpCommand(threadId: targetThread, until: remindAt))
+                    try db.upsertLocalSnooze(threadId: targetThread, until: remindAt, remindOnly: true)
+                }
+            }
         }
         if outbound {
             // The server has queued it, and says later whether it was sent. The draft stays, read-only, until then.

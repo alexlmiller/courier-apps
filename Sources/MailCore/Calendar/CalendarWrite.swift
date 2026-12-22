@@ -28,10 +28,12 @@ public struct EventFields: Sendable, Hashable {
     /// The Message-ID, without angle brackets, of the email the event came from: a `LINK;LINKREL=related` to a `mid:`
     /// URI (RFC 9253, RFC 2392). The server strips it from invitations, so guests never see it.
     public var emailLink: String?
+    /// Excluded instants (`EXDATE`) for a repeating event, preserved across `.ics` imports and edits.
+    public var exdates: [Date]
 
     public init(summary: String, start: Date, end: Date, allDay: Bool = false, timeZone: TimeZone? = nil, location: String? = nil,
                 notes: String? = nil, url: String? = nil, guests: [Guest] = [], recurrence: String? = nil, alerts: [TimeInterval]? = nil,
-                emailLink: String? = nil) {
+                emailLink: String? = nil, exdates: [Date] = []) {
         self.emailLink = emailLink
         self.summary = summary
         self.start = start
@@ -44,6 +46,7 @@ public struct EventFields: Sendable, Hashable {
         self.guests = guests
         self.recurrence = recurrence
         self.alerts = alerts
+        self.exdates = exdates
     }
 }
 
@@ -299,10 +302,17 @@ enum EventText {
             if t == "PT0S" || t == "-PT0S" { return 0 }
             return t.hasPrefix("-") ? ICal.duration(String(t.dropFirst())) : nil
         }
+        var exdates: Set<Date> = []
+        for p in c.all("EXDATE") {
+            for part in p.value.split(separator: ",") {
+                let single = ICal.Line(name: "EXDATE", params: p.params, value: String(part).trimmingCharacters(in: .whitespaces))
+                if let (d, _) = ICal.date(single, zones: zones, local: local) { exdates.insert(d) }
+            }
+        }
         return EventFields(summary: e.summary, start: e.start, end: e.end, allDay: e.allDay, timeZone: e.allDay ? nil : ICalWrite.zone(of: c.first("DTSTART")),
                            location: e.location, notes: e.description, url: c.first("URL")?.value,
                            guests: e.attendees.map { EventFields.Guest(email: $0.email, name: $0.name) }, recurrence: c.first("RRULE")?.value, alerts: alerts,
-                           emailLink: emailLink(c))
+                           emailLink: emailLink(c), exdates: exdates.sorted())
     }
 
     /// The first `mid:` LINK's Message-ID, without angle brackets.
@@ -345,6 +355,13 @@ enum EventText {
         }
         if isMaster, old?.recurrence != f.recurrence {
             if let r = f.recurrence, !r.isEmpty { c.set("RRULE", r) } else { c.remove("RRULE"); c.remove("RDATE"); c.remove("EXDATE") }
+            significant = true
+        }
+        if isMaster, (old?.exdates ?? []) != f.exdates {
+            c.remove("EXDATE")
+            for ex in f.exdates {
+                c.props.append(EventText.instanceProp("EXDATE", ex, like: c.first("DTSTART"), local: local))
+            }
             significant = true
         }
         if (old?.guests ?? []) != f.guests {
@@ -501,14 +518,16 @@ extension AccountContext {
     }
 
     /// Import reviewed copies as one local change and one Undo. Never replay the source's UID or invitees.
-    public func importEvents(_ events: [EventFields], calendar: String) throws {
+    /// When `useDefaultAlert` is true (default), timed events inherit the calendar/user default alert (`alerts = nil`)
+    /// rather than stamping `ACTION:NONE`.
+    public func importEvents(_ events: [EventFields], calendar: String, useDefaultAlert: Bool = true) throws {
         guard !events.isEmpty else { throw ICalImport.Failure.noEvents }
         guard events.count <= ICalImport.maxEvents else { throw ICalImport.Failure.tooMany }
         let cal = try writableCalendar(calendar), now = Date()
         let changes = try events.map { event in
             var copy = event
             copy.guests = []
-            copy.alerts = []
+            copy.alerts = useDefaultAlert ? nil : []
             copy.emailLink = nil
             return try newChange(copy, calendar: cal, notify: false, now: now)
         }
@@ -701,20 +720,65 @@ extension AccountContext {
     }
 
     /// Answers an invitation: Yes (ACCEPTED), Maybe (TENTATIVE) or No (DECLINED). The server sends the REPLY.
+    /// For recurring events with `scope == .following`, RFC 5545 attendees do not own the organizer's `RRULE` and
+    /// must not mutate past occurrences or split the UID; instead, overrides are updated/materialized for occurrences
+    /// at or after `item.start` (falling back to `.all` only when no earlier occurrence exists).
     public func respond(_ item: CalendarItem, scope: EventScope = .all, partstat: String, now: Date = Date()) throws {
         let (snap, original, zones) = try loadEvent(item.eventHref)
         let local = TimeZone.current
         guard let m = original.masterIndex, let ics = snap.ics else { throw CalendarWriteError.unreadable }
         let me = localCalendarMe()
         var doc = original
-        let one = Database.isRecurring(ics) && scope == .this
+        let recurring = Database.isRecurring(ics)
+        let occurrences = snap.occurrences ?? []
+        let instant = EventText.instant(item.recurrenceId, local: local) ?? item.start
+        var effectiveScope: EventScope = recurring ? scope : .all
+        if effectiveScope == .following, !occurrences.contains(where: { $0.start < instant.timeIntervalSince1970 }) {
+            effectiveScope = .all
+        }
+
         var found = false
-        if one {
-            let instant = EventText.instant(item.recurrenceId, local: local) ?? item.start
+        switch effectiveScope {
+        case .this:
             let i = EventText.override(&doc, master: m, instant: instant, item: item, zones: zones, local: local)
             found = EventText.setPartstat(&doc.root.children[i], partstat, me: me)
             doc.root.children[i].set("DTSTAMP", ICalWrite.utc(now))
-        } else {
+        case .following:
+            // Update existing overrides at or after `instant`, leaving the master and earlier overrides intact.
+            var handled = Set<Date>()
+            for i in doc.root.children.indices where doc.root.children[i].name == "VEVENT" {
+                guard let rid = doc.root.children[i].first("RECURRENCE-ID"),
+                      let at = ICal.date(rid.line, zones: zones, local: local)?.0,
+                      at >= instant else { continue }
+                handled.insert(at)
+                if EventText.setPartstat(&doc.root.children[i], partstat, me: me) {
+                    found = true
+                    doc.root.children[i].set("DTSTAMP", ICalWrite.utc(now))
+                }
+            }
+            // Materialize overrides for remaining known occurrences at or after `instant`.
+            let followingOccurrences = occurrences.filter { $0.start >= instant.timeIntervalSince1970 }
+            let targets: [(instant: Date, item: CalendarItem)] = followingOccurrences.isEmpty
+                ? [(instant, item)]
+                : followingOccurrences.map { o in
+                    let at = EventText.instant(o.recurrenceId, local: local) ?? Date(timeIntervalSince1970: o.start)
+                    let occItem = CalendarItem(
+                        eventHref: item.eventHref, recurrenceId: o.recurrenceId, calendarHref: item.calendarHref,
+                        calendarName: item.calendarName, color: item.color, uid: o.uid,
+                        start: Date(timeIntervalSince1970: o.start), end: Date(timeIntervalSince1970: o.end),
+                        allDay: o.allDay, summary: o.summary, location: o.location, status: o.status,
+                        joinURL: o.joinURL.flatMap(URL.init(string:)), myPartstat: o.myPartstat)
+                    return (at, occItem)
+                }
+            for target in targets where !handled.contains(target.instant) {
+                handled.insert(target.instant)
+                let i = EventText.override(&doc, master: m, instant: target.instant, item: target.item, zones: zones, local: local)
+                if EventText.setPartstat(&doc.root.children[i], partstat, me: me) {
+                    found = true
+                    doc.root.children[i].set("DTSTAMP", ICalWrite.utc(now))
+                }
+            }
+        case .all:
             for i in doc.root.children.indices where doc.root.children[i].name == "VEVENT" {
                 if EventText.setPartstat(&doc.root.children[i], partstat, me: me) {
                     found = true
@@ -723,9 +787,13 @@ extension AccountContext {
             }
         }
         guard found else { throw CalendarWriteError.notFound }
-        let list = (snap.occurrences ?? []).map { o -> EventSnapshot.Occurrence in
+        let list = occurrences.map { o -> EventSnapshot.Occurrence in
             var o = o
-            if !one || o.recurrenceId == item.recurrenceId { o.myPartstat = partstat }
+            switch effectiveScope {
+            case .all: o.myPartstat = partstat
+            case .this: if o.recurrenceId == item.recurrenceId { o.myPartstat = partstat }
+            case .following: if o.start >= instant.timeIntervalSince1970 { o.myPartstat = partstat }
+            }
             return o
         }
         try queue([put(snap, doc.serialized(), list, summary: item.summary)])

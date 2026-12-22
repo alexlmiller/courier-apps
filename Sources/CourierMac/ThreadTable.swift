@@ -259,10 +259,14 @@ struct ThreadTable: NSViewRepresentable {
         private func showsActions(_ row: Int) -> Bool { row == hovered || row == table?.selectedRow }
 
         private func actions(for id: String) -> RowButtons.Actions {
-            RowButtons.Actions(
+            let snoozed = model.selectedMailbox == .role("snoozed") || model.activeSnooze(for: id) != nil
+            return RowButtons.Actions(
                 inbox: !model.offers(.done) && model.offers(.inbox),
                 doneLabel: model.doneLabel,
                 done: { [weak self] in self?.window.act(self?.model.offers(.done) == true ? .done : .inbox, on: [id]) },
+                snooze: !snoozed && model.canSnooze && !model.snoozable([id]).isEmpty
+                    ? { [weak self] in self?.window.openSnooze(on: [id]) } : nil,
+                unsnooze: snoozed ? { [weak self] in self?.model.unsnooze([id]) } : nil,
                 star: { [weak self] in self?.window.act(.star, on: [id]) },
                 read: { [weak self] in self?.window.act(.read, on: [id]) },
                 label: { [weak self] in self?.window.openPicker(.label, on: [id]) },
@@ -362,6 +366,18 @@ struct ThreadTable: NSViewRepresentable {
                             self?.model.teach(move, target: teach.target, forSender: false)
                         }
                     }
+                    if !teach.sender.isEmpty {
+                        splitMenu.addItem(.separator())
+                        let alwaysMenu = NSMenu(title: "Always for \(teach.sender)")
+                        for move in teach.moves {
+                            addItem(move.title, to: alwaysMenu) { [weak self] in
+                                self?.model.teach(move, target: teach.target, forSender: true)
+                            }
+                        }
+                        let alwaysItem = NSMenuItem(title: "Always for \(teach.sender)", action: nil, keyEquivalent: "")
+                        alwaysItem.submenu = alwaysMenu
+                        splitMenu.addItem(alwaysItem)
+                    }
                 }
                 if !splitMenu.items.isEmpty {
                     let parent = NSMenuItem(title: isBulk ? "Move \(targetIds.count) to Split" : "Move to Split", action: nil, keyEquivalent: "")
@@ -376,6 +392,11 @@ struct ThreadTable: NSViewRepresentable {
                 addItem(isBulk ? "\(label) (\(targetIds.count))" : label) { [weak self] in self?.window.act(.done, on: targetIds) }
             } else if model.offers(.inbox) {
                 addItem(isBulk ? "Move \(targetIds.count) to Inbox" : "Move to Inbox") { [weak self] in self?.window.act(.inbox, on: targetIds) }
+            }
+            if model.selectedMailbox == .role("snoozed") {
+                addItem(isBulk ? "Unsnooze (\(targetIds.count))" : "Unsnooze") { [weak self] in self?.model.unsnooze(targetIds) }
+            } else if model.canSnooze, !model.snoozable(targetIds).isEmpty {
+                addItem("Snooze…") { [weak self] in self?.window.openSnooze(on: targetIds) }
             }
             addItem(thread.flagged && !isBulk ? "Unstar" : "Star") { [weak self] in self?.window.act(.star, on: targetIds) }
             addItem(thread.unreadCount > 0 && !isBulk ? "Mark as Read" : "Mark as Unread") { [weak self] in self?.window.act(.read, on: targetIds) }
@@ -533,6 +554,8 @@ struct RowButtons: View {
         var inbox = false
         var doneLabel = "Done"
         var done: () -> Void
+        var snooze: (() -> Void)?
+        var unsnooze: (() -> Void)?
         var star: () -> Void
         var read: () -> Void
         var label: () -> Void
@@ -544,8 +567,17 @@ struct RowButtons: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            RowIcon(actions.inbox ? "tray.and.arrow.up" : "checkmark", actions.inbox ? "Move to Inbox" : actions.doneLabel + "  E", action: actions.done)
+            if let unsnooze = actions.unsnooze {
+                RowIcon("bell.slash", "Unsnooze", action: unsnooze)
+            } else {
+                RowIcon(actions.inbox ? "tray.and.arrow.up" : "checkmark", actions.inbox ? "Move to Inbox" : actions.doneLabel + "  E", action: actions.done)
+                if let snooze = actions.snooze {
+                    RowIcon("clock", "Snooze  H", action: snooze)
+                }
+            }
             Menu {
+                if let snooze = actions.snooze { Button("Snooze…  H", action: snooze) }
+                if let unsnooze = actions.unsnooze { Button("Unsnooze", action: unsnooze) }
                 Button("Star  S", action: actions.star)
                 Button("Mark Read or Unread  U", action: actions.read)
                 Button("Label…  L", action: actions.label)

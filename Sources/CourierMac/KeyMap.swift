@@ -59,13 +59,13 @@ enum KeyMap {
         // Reading
         .init(section: "Reading", title: "Scroll Down", keys: "↓", match: ["down"], scope: .thread, repeats: true) { w, _ in w.cursor.send(.scroll(64)) },
         .init(section: "Reading", title: "Scroll Up", keys: "↑", match: ["up"], scope: .thread, repeats: true) { w, _ in w.cursor.send(.scroll(-64)) },
-        .init(section: "Reading", title: "Page Down", keys: "fn↓", match: ["pagedown"], scope: .thread, repeats: true) { w, _ in w.cursor.send(.scroll(.infinity)) },
+        .init(section: "Reading", title: "Page Down", keys: "Space / fn↓", match: ["space", "pagedown"], scope: .thread, repeats: true) { w, _ in w.cursor.send(.scroll(.infinity)) },
         .init(section: "Reading", title: "Page Up", keys: "⇧Space / fn↑", match: ["shift+space", "pageup"], scope: .thread, repeats: true) { w, _ in w.cursor.send(.scroll(-.infinity)) },
         .init(section: "Reading", title: "Scroll to Top", keys: "⌘↑", match: ["cmd+up"], scope: .thread) { w, _ in w.cursor.send(.ends(bottom: false)) },
         .init(section: "Reading", title: "Scroll to Bottom", keys: "⌘↓", match: ["cmd+down"], scope: .thread) { w, _ in w.cursor.send(.ends(bottom: true)) },
-        .init(section: "Reading", title: "Next Message", keys: "⇧N", match: ["shift+n"], scope: .thread) { w, _ in w.cursor.send(.message(1)) },
+        .init(section: "Reading", title: "Next Message", keys: "N / ⇧N", match: ["n", "shift+n"], scope: .thread) { w, _ in w.cursor.send(.message(1)) },
         .init(section: "Reading", title: "Previous Message", keys: "P", match: ["p"], scope: .thread) { w, _ in w.cursor.send(.message(-1)) },
-        .init(section: "Reading", title: "Open or Close Message", keys: "Space / O", match: ["space", "o"], scope: .thread, keywords: ["expand", "collapse"]) { w, _ in
+        .init(section: "Reading", title: "Open or Close Message", keys: "O", match: ["o"], scope: .thread, keywords: ["expand", "collapse"]) { w, _ in
             w.cursor.send(.toggle)
         },
         .init(section: "Reading", title: "Open or Close All Messages", keys: "⇧O", match: ["shift+o"], scope: .thread, keywords: ["expand", "collapse"]) { w, _ in
@@ -114,6 +114,9 @@ enum KeyMap {
 
         // Go to
         .init(section: "Go to", title: "Inbox", keys: "G I", match: ["g i"], scope: .everywhere) { w, _ in w.goInbox() },
+        .init(section: "Go to", title: "Snoozed", keys: "G H", match: ["g h"], scope: .everywhere, keywords: ["snooze", "later", "reminders"]) { w, _ in
+            if w.model.canSnooze { w.go(.role("snoozed")) }
+        },
         .init(section: "Go to", title: "Starred", keys: "G S", match: ["g s"], scope: .everywhere) { w, _ in w.go(.starred) },
         .init(section: "Go to", title: "Drafts", keys: "G D", match: ["g d"], scope: .everywhere) { w, _ in w.go(.role("drafts")) },
         .init(section: "Go to", title: "Sent", keys: "G T", match: ["g t"], scope: .everywhere) { w, _ in w.go(.role("sent")) },
@@ -175,6 +178,7 @@ enum KeyMap {
         .init(section: "Reading", title: "Find in Conversation", keys: "⌘F", match: ["cmd+f"], scope: .thread, keywords: ["search", "text"]) { w, _ in w.openFind() },
         .init(section: "Reading", title: "Find Next", keys: "⌘G", match: ["cmd+g"], scope: .thread) { w, _ in w.findStep(1) },
         .init(section: "Reading", title: "Find Previous", keys: "⇧⌘G", match: ["cmd+shift+g"], scope: .thread) { w, _ in w.findStep(-1) },
+        .init(section: "Reading", title: "Print Conversation", keys: "⌘P", match: ["cmd+p"], scope: .thread, keywords: ["print", "pdf"]) { w, _ in w.printCurrentThread() },
         .init(section: "App", title: "Search", keys: "/", match: ["/", "cmd+f"], scope: .everywhere, keywords: ["find"]) { w, _ in w.openSearch() },
         .init(section: "App", title: "Sync Now", keys: "⇧⌘R", match: [], scope: .everywhere, keywords: ["refresh", "reload", "fetch"]) { w, _ in w.app.refreshAll() },
         .init(section: "App", title: "Command Palette", keys: "⌘K", match: [], scope: .everywhere, keywords: ["commands"]) { w, _ in w.app.paletteOpen = true },

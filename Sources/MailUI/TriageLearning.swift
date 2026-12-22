@@ -34,6 +34,9 @@ extension AccountModel {
         let rescued = target.inTrash && effective.category != "newsletter" && !target.threadId.isEmpty
         let snapshot = target.threadId.isEmpty ? nil : (try? context.applyLocalTriage(threadId: target.threadId, emailId: target.emailId,
                                                                                       move: effective, restoreFromTrash: rescued))
+        if selectedMailbox.isLane, !target.threadId.isEmpty {
+            advanceSelectionPast([target.threadId])
+        }
         if move.lane.id == Lane.newslettersTraining.id {
             show(notice: forSender ? "Mail from \(target.sender) moved to Newsletters" : "Moved to Newsletters (trains sorting)")
         } else if rescued {
@@ -96,6 +99,9 @@ extension AccountModel {
         }
         let rescuedAny = plan.contains(where: \.rescued)
         let count = plan.count
+        if selectedMailbox.isLane {
+            advanceSelectionPast(Set(plan.map(\.target.threadId)))
+        }
         if move.lane.id == Lane.newslettersTraining.id {
             show(notice: count == 1 ? "Moved to Newsletters (trains sorting)" : "Moved \(count) conversations to Newsletters")
         } else if rescuedAny {
@@ -133,6 +139,7 @@ extension AccountModel {
             await context.syncCalendarSettingsFromServer()
             await context.syncQuickActionsFromServer()
             await checkLearnsTriage()
+            await checkServerParityCapabilities()
             await refreshMarketingDigest()
         }
     }
@@ -167,6 +174,14 @@ public struct LaneMoveMenu: View {
         Menu {
             ForEach(moves) { m in
                 Button(m.title) { model.teach(m, target: target, forSender: false) }
+            }
+            if !sender.isEmpty {
+                Divider()
+                Menu("Always for \(sender)") {
+                    ForEach(moves) { m in
+                        Button(m.title) { model.teach(m, target: target, forSender: true) }
+                    }
+                }
             }
         } label: {
             if compact {

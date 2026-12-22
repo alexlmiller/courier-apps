@@ -6,14 +6,13 @@ import UIKit
 
 enum Route: Hashable {
     case thread(String)
-    case stack(String)
     case agenda
     case search
 
     /// A route with its own list, which replaces the root list's rows while it is open.
     var hasList: Bool {
         switch self {
-        case .stack, .search: true
+        case .search: true
         case .thread, .agenda: false
         }
     }
@@ -27,43 +26,47 @@ enum Route: Hashable {
 }
 
 /// The iPhone shell (design.md "iPhone"). Personal and shared splits use the same bottom strip.
-/// The top bar holds the title and account switcher. Compose floats at the bottom.
+/// The top bar holds the title and account switcher. Compose floats at the bottom or on the Duo rail.
 struct InboxScreen: View {
-    /// Bars and buttons grow with the text size; targets never drop under 44 points. The top icons stop at 44 so the
-    /// title keeps the room.
     @ScaledMetric(relativeTo: .body) private var iconSide: CGFloat = 36
     @ScaledMetric(relativeTo: .body) private var barHeight: CGFloat = 50
     @Environment(AppState.self) private var app
     @Bindable var model: AccountModel
     @State private var path: [Route] = []
     @State private var managing = false
-    /// What the root list shows; a stack replaces it while open.
+    @State private var showingScheduled = false
+    /// What the root list shows.
     @State private var root: MailboxSelector = .lane("important")
     @State private var lastSharedSplit: MailboxSelector?
     @State private var started = false
+    /// Direction of the most recent split change (+1 next, -1 previous) for slide animation.
+    @State private var splitDirection = 0
     /// The thread read last, shown again on the way back to the list.
     @State private var lastRead: String?
     @State private var revealToken = 0
     /// Selection mode, and the rows picked in it.
     @State private var selecting = false
     @State private var picked: Set<String> = []
+    /// In 2-pane Duo layout, tracks whether the latest toast-producing action happened in the reader pane.
+    @State private var toastOnReader = false
+    /// Search term handed off when opening a conversation from SearchScreen.
+    @State private var handedOffSearchTerm: String?
     @AppStorage(SwipeSettings.leadingKey) private var leading = SwipeSettings.defaultLeading
     @AppStorage(SwipeSettings.trailingKey) private var trailing = SwipeSettings.defaultTrailing
     @AppStorage(SwipeSettings.leading2Key) private var leading2 = SwipeSettings.defaultLeading2
     @AppStorage(SwipeSettings.trailing2Key) private var trailing2 = SwipeSettings.defaultTrailing2
-    /// Regular width (iPhone Duo open, a large iPhone turned sideways): the list and the open thread side by side.
-    /// Compact (the Duo's outer screen, any iPhone upright): one column, a thread pushed over the list. The size
-    /// class decides, never the device or orientation (design.md "iPhone").
     @Environment(\.horizontalSizeClass) private var sizeClass
     private var wide: Bool { sizeClass == .regular }
     @Environment(\.colorSchemeContrast) private var contrast
-    /// Wide only: the open thread fills the screen, the list slid off to the left (`ThreadScreen.full`). Each
-    /// unfold starts beside the list.
+    /// Wide only: the open thread fills the screen, the list slid off to the left (`ThreadScreen.full`).
     @State private var full = false
     /// The rail runs down the trailing edge, taking the header's and the bottom bar's controls.
     @State private var railShown = false
-    /// The screen's size without the keyboard, so opening it (a search, a reply) doesn't flip the Duo to its rail.
+    /// The screen's size without the keyboard, so opening it doesn't flip the Duo to its rail.
     @State private var screenSize = CGSize.zero
+    /// Scroll edge state for the splits strip leading/trailing fade mask.
+    @State private var splitsCanScrollLeading = false
+    @State private var splitsCanScrollTrailing = false
     // Keep Quick Add above both thread layouts so folding the Duo preserves the draft.
     @State private var phoneCalendar: PhoneCalendar
 
@@ -74,6 +77,23 @@ struct InboxScreen: View {
 
     private var showingCalendar: Bool { path.last == .agenda }
     private var owner: AccountModel { app.inboxOwner(for: model) }
+    private var hasSplitsStrip: Bool { showingInbox && !mobileSplits.isEmpty }
+    private var hasExternalSheet: Bool {
+        app.composer != nil || app.paletteOpen || managing || showingScheduled
+            || model.sidePanel != nil || model.pendingReminder != nil
+            || phoneCalendar.quickAdd != nil || phoneCalendar.editor != nil
+    }
+    private var showToastOnListPane: Bool {
+        if selecting { return true }
+        if wide && full { return false }
+        if wide && model.selection != nil { return !toastOnReader }
+        return true
+    }
+    private var showToastOnReaderPane: Bool {
+        if !wide { return true }
+        if full { return true }
+        return !selecting && toastOnReader
+    }
 
     /// Calendar links can open mail, so open the calendar on its own login's navigation stack.
     private func openCalendar() {
@@ -83,6 +103,19 @@ struct InboxScreen: View {
         else if app.switchAccount(to: login.id) { login.dayPanel = true }
     }
 
+    private func openCalendarItem(_ item: CalendarItem) {
+        let login = owner
+        guard app.current === model, login.hasCalendar else { return }
+        if login === model {
+            phoneCalendar.go(item.start)
+            phoneCalendar.open = item
+            if !showingCalendar { path.append(.agenda) }
+        } else if app.switchAccount(to: login.id) {
+            login.agendaFocus = item.start
+            login.dayPanel = true
+        }
+    }
+
     private func showPendingCalendar() {
         guard model.dayPanel else { return }
         model.dayPanel = false
@@ -90,59 +123,61 @@ struct InboxScreen: View {
     }
 
     var body: some View {
-        // One structure for both widths, so the list keeps its identity (its navigation stack, scroll position and
-        // open thread) when the Duo folds or unfolds. The thread filling the screen moves the list off to the left
-        // instead of removing it, for the same reason.
         GeometryReader { geo in
-            // The rail down the trailing edge (design.md "Layout"): any screen held sideways, and the Duo's outer
-            // screen, whose status bar stands in a column at its trailing edge; there the rail shares that column.
-            let inColumn = geo.safeAreaInsets.trailing - geo.safeAreaInsets.leading > 30
-            let size = screenSize == .zero ? geo.size : screenSize
-            let sideways = size.width > size.height
-            let rail = inColumn || sideways
-            let railWidth: CGFloat = inColumn ? max(56, geo.safeAreaInsets.trailing) : 68
-            let marginH: CGFloat = rail && wide ? 20 : (wide ? 12 : 0)
-            let marginTop: CGFloat = rail && wide ? 12 : (wide ? 6 : 0)
-            let marginBottom: CGFloat = rail && wide ? 8 : (wide ? 6 : 0)
-            let width = max(0, geo.size.width - marginH * (rail ? 1 : 2) - (rail && !inColumn ? railWidth : 0))
-            // Calendar fills the list's stack. Keep the selection in the model and the
-            // reader out of the accessibility tree until the user returns to Mail.
+            let g = PhoneRailGeometry(
+                size: geo.size,
+                safeLeading: geo.safeAreaInsets.leading,
+                safeTrailing: geo.safeAreaInsets.trailing,
+                wide: wide,
+                screenSize: screenSize
+            )
             let calendar = wide && showingCalendar
-            let listWidth = calendar ? width : wide ? min(420, max(320, (width - 1) / 2)) : width
+            let listWidth = calendar ? g.contentWidth : wide ? min(420, max(320, (g.contentWidth - 1) / 2)) : g.contentWidth
             let filling = wide && full && !calendar
             HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                if wide, !rail {
-                    wideTopBar(calendar: calendar)
-                    Divider()
-                }
-                HStack(spacing: 0) {
-                    list.frame(width: listWidth).accessibilityHidden(filling)
-                    if wide && !calendar {
-                        Divider().ignoresSafeArea()
-                        reader.frame(width: filling ? width : width - listWidth - 1).clipped()
+                VStack(spacing: 0) {
+                    if wide, !g.showsRail {
+                        wideTopBar(calendar: calendar)
+                        Divider()
+                    }
+                    HStack(spacing: 0) {
+                        list.frame(width: listWidth).accessibilityHidden(filling)
+                        if wide && !calendar {
+                            Divider().ignoresSafeArea()
+                            reader.frame(width: filling ? g.contentWidth : max(0, g.contentWidth - listWidth - 1)).clipped()
+                        }
+                    }
+                    .offset(x: filling ? -(listWidth + 1) : 0)
+                    .frame(maxHeight: .infinity)
+                    .overlay(alignment: .bottom) {
+                        // Continuous Vellum mountain skyline spanning both list and reader panes on open Duo.
+                        if wide && !calendar {
+                            VellumLandscape(showsSun: false)
+                                .frame(height: 92)
+                                .opacity(0.78)
+                                .ignoresSafeArea(edges: .bottom)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    if showingCalendar && !g.showsRail {
+                        primaryButton(calendar: true, side: PhoneRailLayout.primary)
+                            .padding(.trailing, 16).padding(.vertical, 4)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                 }
-                .offset(x: filling ? -(listWidth + 1) : 0)
-                .frame(maxHeight: .infinity)
-                if showingCalendar && !rail {
-                    primaryButton(calendar: true, side: PhoneRailLayout.primary)
-                        .padding(.trailing, 16).padding(.vertical, 4)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-            }
-            .padding(.top, marginTop)
-            .padding(.bottom, marginBottom)
-            .padding(.leading, marginH)
-            .padding(.trailing, rail ? 0 : marginH)
-            .frame(width: rail ? width + marginH : nil)
-                if rail {
-                    let layout = PhoneRailLayout(statusColumn: inColumn, wide: wide, sideways: sideways,
+                .padding(.top, g.marginTop)
+                .padding(.bottom, g.marginBottom)
+                .padding(.leading, g.leadingMargin)
+                .padding(.trailing, g.trailingMargin)
+                .frame(width: g.showsRail ? g.contentWidth + g.leadingMargin : nil)
+                if g.showsRail {
+                    let layout = PhoneRailLayout(statusColumn: g.inColumn, wide: wide, sideways: g.sideways,
                                                  safeTop: geo.safeAreaInsets.top, height: geo.size.height, searching: path.last == .search)
                     railView
                         .padding(.top, layout.top)
                         .padding(.bottom, layout.bottom)
-                        .frame(width: railWidth)
+                        .frame(width: g.railWidth)
                         .background {
                             if Theme.current == .vellum {
                                 LinearGradient(colors: [Theme.panel, Theme.panel.opacity(0)], startPoint: .top, endPoint: .bottom)
@@ -150,45 +185,67 @@ struct InboxScreen: View {
                                     .ignoresSafeArea(edges: .vertical)
                             }
                         }
-                        .padding(.trailing, inColumn ? -geo.safeAreaInsets.trailing : 0)
+                        .padding(.trailing, -g.railTrailingOutset)
                 }
             }
-            .environment(\.hasRail, rail)
+            .environment(\.hasRail, g.showsRail)
             .background {
                 Color.clear
                     .onGeometryChange(for: CGSize.self) { $0.size } action: { screenSize = $0 }
                     .ignoresSafeArea(.keyboard)
             }
-            .onChange(of: rail, initial: true) { _, now in railShown = now }
+            .onChange(of: g.showsRail, initial: true) { _, now in railShown = now }
             .background(Theme.ground.ignoresSafeArea())
         }
-        // Folding or unfolding keeps the open thread open: pushed over the list when narrow, beside it when wide.
         .onChange(of: wide) { _, now in
             full = false
             if now {
                 path.removeAll { if case .thread = $0 { true } else { false } }
             } else if let id = model.selection, !path.contains(where: \.isThread) {
-                // Folding with Calendar in front keeps the selected conversation underneath it.
                 path.insert(.thread(id), at: path.firstIndex(of: .agenda) ?? path.endIndex)
             }
         }
-        // With no thread open there is nothing to fill the screen with.
         .onChange(of: model.selection == nil) { _, none in
             if none, full { withAnimation(.snappy) { full = false } }
         }
     }
 
-    private func openAppointment(_ source: EmailSource, _ title: String) {
+    private func openAppointment(_ source: EmailSource, _ title: String, _ pickedIndex: Int = 0) {
         guard app.current === model, owner === model, model.canLinkAppointments else { return }
-        phoneCalendar.openQuickAdd(from: source, title: title)
+        phoneCalendar.openQuickAdd(from: source, title: title, picked: pickedIndex)
+    }
+
+    private func addEventAndReplyFromQuickAdd() {
+        let target = phoneCalendar.quickAdd?.source?.replyEmailId
+        guard phoneCalendar.addQuickAdd(), var draft = model.replyDraft(messageId: target) else { return }
+        draft.body = "See you then.\n" + draft.body
+        model.save(draft)
+        app.edit(draft, in: model)
+    }
+
+    private func addEventAndReplyFromStrip(_ source: EmailSource, _ title: String, _ pickedIndex: Int) {
+        guard app.current === model, owner === model, model.canLinkAppointments else { return }
+        phoneCalendar.openQuickAdd(from: source, title: title, picked: pickedIndex)
+        addEventAndReplyFromQuickAdd()
     }
 
     /// The open thread beside the list, or a placeholder.
     @ViewBuilder private var reader: some View {
         if model.selection != nil {
-            NavigationStack { ThreadScreen(model: model, openAppointment: openAppointment, full: $full) {} }
+            NavigationStack {
+                ThreadScreen(
+                    model: model,
+                    openAppointment: openAppointment,
+                    addAndReply: addEventAndReplyFromStrip,
+                    openCalendar: openCalendarItem,
+                    initialFind: handedOffSearchTerm,
+                    full: $full,
+                    showToast: showToastOnReaderPane,
+                    suppressKeyboard: hasExternalSheet || path.contains(.search),
+                    onAction: { toastOnReader = true }
+                ) {}
+            }
         } else {
-            // Quiet, like the empty paper it stands for: the list beside it is what to look at.
             VStack(spacing: 10) {
                 Image(systemName: "envelope.open").scaledFont(30, weight: .light).accessibilityHidden(true)
                 Text("No conversation open").scaledFont(15)
@@ -199,64 +256,133 @@ struct InboxScreen: View {
         }
     }
 
-    /// A split with nothing left in it (and no recap or rollup card above the rows).
     private var splitIsEmpty: Bool {
         showingInbox && !selecting && model.rows.isEmpty && model.rollups.isEmpty && model.marketingDigest == nil
     }
 
-    /// What an empty split says, as on the Mac.
     private var emptySplit: some View {
         Text("All done").scaledFont(15, weight: .medium).foregroundStyle(Theme.secondary)
             .allowsHitTesting(false)
             .accessibilityAddTraits(.isStaticText)
     }
 
+    private var headerTopPadding: CGFloat { wide && !railShown ? 10 : 16 }
+    private var headerBottomPadding: CGFloat { wide && !railShown ? 6 : 10 }
+
+    private var rowMetaKey: Int {
+        var h = Hasher()
+        h.combine(model.snoozeCount)
+        h.combine(model.openedThreadIds.count)
+        return h.finalize()
+    }
+
     private var list: some View {
-        NavigationStack(path: $path) {
+        let showsChrome = PhoneTimelineLayout.showsBarGround(selecting: selecting, wide: wide, railShown: railShown, hasSplits: hasSplitsStrip)
+        let inset = PhoneTimelineLayout.listBottomInset(selecting: selecting, wide: wide, railShown: railShown, hasSplits: hasSplitsStrip)
+        return NavigationStack(path: $path) {
             VStack(spacing: 0) {
-                if selecting { SelectionHeader(model: model, picked: $picked, finish: endSelecting).padding(.top, 8).padding(.bottom, 6) } else { header }
-                // What needs the user stays above the list; routine sync state and a sign-in code scroll with it, so
-                // the rows keep the room on a short screen (the Duo's outer screen, an iPhone turned sideways).
+                if selecting {
+                    SelectionHeader(model: model, picked: $picked, finish: endSelecting)
+                        .padding(.top, headerTopPadding)
+                        .padding(.bottom, headerBottomPadding)
+                } else {
+                    header
+                }
+                if owner.hasCalendar {
+                    InboxMeetingPill(owner: owner, openEvent: openCalendarItem)
+                }
                 SendIssuesView(model: model)
                 if InboxListHeader.status(model) == .pinned { StatusLine(model: model).padding(.horizontal, 14) }
-                ThreadCollection(model: model, app: app, theme: Theme.current, selecting: selecting, picked: $picked, startSelecting: startSelecting,
-                                 leading: SwipeSettings.actions(leading, leading2), trailing: SwipeSettings.actions(trailing, trailing2),
-                                 header: AnyView(InboxListHeader(model: model, root: root, beacon: root == Self.inbox(model), copy: copyBeacon, open: openThread,
-                                                         edit: { app.edit($0, in: model) })),
-                                 headerKey: InboxListHeader.key(model, root: root, beacon: root == Self.inbox(model)), open: openThread,
-                                 bottomInset: wide ? 68 : (showingInbox ? 136 : 96), showsSelection: wide, list: root, reveal: lastRead, revealToken: revealToken,
-                                 pull: PullActions(search: { model.selectedMailbox = .search("") }, commands: { app.paletteOpen = true }),
-                                 onSplitSwipe: { stepSplit($0) })
+                ThreadCollection(
+                    model: model, app: app, theme: Theme.current,
+                    selecting: selecting, picked: $picked, startSelecting: startSelecting,
+                    leading: SwipeSettings.actions(leading, leading2),
+                    trailing: SwipeSettings.actions(trailing, trailing2),
+                    header: AnyView(InboxListHeader(
+                        model: model, root: root, beacon: root == Self.inbox(model),
+                        copy: copyBeacon, open: openThread,
+                        edit: { app.edit($0, in: model) },
+                        openScheduled: { showingScheduled = true }
+                    )),
+                    headerKey: InboxListHeader.key(model, root: root, beacon: root == Self.inbox(model)),
+                    rowMetaKey: rowMetaKey,
+                    open: { id in
+                        handedOffSearchTerm = nil
+                        openThread(id)
+                    },
+                    bottomInset: inset, showsSelection: wide, list: root,
+                    splitDirection: splitDirection,
+                    reveal: lastRead, revealToken: revealToken,
+                    pull: PullActions(search: { model.selectedMailbox = .search("") }, commands: { app.paletteOpen = true }),
+                    onSplitSwipe: { stepSplit($0) },
+                    onAction: { toastOnReader = false }
+                )
                 .ignoresSafeArea(edges: .bottom)
                 .overlay { if splitIsEmpty { emptySplit } }
             }
             .modifier(MailGround())
             .overlay(alignment: .bottom) {
-                Group {
-                    if selecting { SelectionBar(model: model, picked: $picked, finish: endSelecting) } else { bottomBar }
+                VStack(spacing: 0) {
+                    if showToastOnListPane {
+                        UndoToast(model: model)
+                    }
+                    if selecting {
+                        SelectionBar(model: model, picked: $picked, onAction: { toastOnReader = false }, finish: endSelecting)
+                    } else if showsChrome {
+                        bottomBar
+                    }
                 }
-                .modifier(BarGround())
+                .modifier(OptionalBarGround(enabled: showsChrome, landscape: !wide))
             }
             .stillUnderKeyboard()
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: Route.self) { route in
                 switch route {
-                case .thread: ThreadScreen(model: model, openAppointment: openAppointment) { path.removeLast(path.count - (path.firstIndex { if case .thread = $0 { true } else { false } } ?? path.count)) }
-                case .stack(let id): StackScreen(model: model, laneId: id, open: openThread, reveal: lastRead, revealToken: revealToken)
+                case .thread:
+                    ThreadScreen(
+                        model: model,
+                        openAppointment: openAppointment,
+                        addAndReply: addEventAndReplyFromStrip,
+                        openCalendar: openCalendarItem,
+                        initialFind: handedOffSearchTerm,
+                        showToast: true,
+                        suppressKeyboard: hasExternalSheet,
+                        onAction: { toastOnReader = true }
+                    ) {
+                        path.removeLast(path.count - (path.firstIndex { if case .thread = $0 { true } else { false } } ?? path.count))
+                    }
                 case .agenda:
                     PhoneCalendarScreen(cal: phoneCalendar, embeddedWide: wide, close: { path.removeAll { $0 == .agenda } }) { id in
                         path.removeAll { $0 == .agenda }
                         if !wide, path.last?.isThread == true { path.removeLast() }
+                        handedOffSearchTerm = nil
                         openThread(id)
                     }
-                case .search: SearchScreen(model: model, open: openThread, close: closeSearch, reveal: lastRead, revealToken: revealToken)
+                case .search:
+                    SearchScreen(
+                        model: model,
+                        open: { id in
+                            handedOffSearchTerm = model.searchTerms.first
+                            openThread(id)
+                        },
+                        openEvent: openCalendarItem,
+                        close: closeSearch,
+                        reveal: lastRead,
+                        revealToken: revealToken
+                    )
                 }
             }
             .sheet(isPresented: $managing) { SettingsSheet().toggleStyle(ThemedSwitch()) }
+            .sheet(isPresented: $showingScheduled) {
+                PhoneScheduledSendsSheet(model: model)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
         }
         .tint(Theme.ink)
         .sheet(isPresented: Binding(get: { phoneCalendar.quickAdd != nil }, set: { if !$0 { phoneCalendar.quickAdd = nil } })) {
-            PhoneQuickAdd(cal: phoneCalendar).presentationDetents([.large]).presentationDragIndicator(.visible)
+            PhoneQuickAdd(cal: phoneCalendar, addAndReply: addEventAndReplyFromQuickAdd)
+                .presentationDetents([.large]).presentationDragIndicator(.visible)
         }
         .sheet(isPresented: Binding(get: { phoneCalendar.editor != nil }, set: { if !$0 { phoneCalendar.editor = nil } }),
                onDismiss: { phoneCalendar.editorClosed() }) {
@@ -264,8 +390,9 @@ struct InboxScreen: View {
         }
         .selectionFollows(model, selecting: $selecting, picked: $picked)
         .onAppear {
-            // Once per screen: a list that reappears keeps the place it showed, and an account switched back to
-            // shows where it was left.
+            model.reloadSnoozed()
+            model.reloadScheduledSends()
+            if owner.hasCalendar { owner.reloadAgenda() }
             guard !started else { return }
             started = true
             if app.takeStackNavigation(for: model) {
@@ -282,17 +409,23 @@ struct InboxScreen: View {
             showSelection()
             showPendingCalendar()
         }
+        .onChange(of: model.rowsVersion) {
+            if !AppState.isSample(model.id), !model.rows.isEmpty {
+                SpotlightIndexer.indexThreads(model.rows, accountId: model.id)
+            }
+        }
         .onChange(of: model.lanes.map(\.id), initial: true) { _, ids in
             if case .lane(let id) = root, !ids.isEmpty, !ids.contains(id) { root = Self.inbox(model) }
         }
         .onChange(of: root) {
             if model.record.isShared, showingInbox { lastSharedSplit = root }
+            if root == .role("snoozed") { model.reloadSnoozed() }
+            if root == .role("sent") || root == .role("drafts") { model.reloadScheduledSends() }
         }
         .onChange(of: needsVisibleSplit, initial: true) { _, needed in
             if needed { openInbox() }
         }
         .onDisappear { LeftAt.places[model.id] = (path, root, lastSharedSplit) }
-        // ⌘K's calendar command or an event alert: the iPhone has no day panel, so it opens the agenda.
         .onChange(of: model.dayPanel) { showPendingCalendar() }
         .onChange(of: model.importedEventDay, initial: true) { _, day in
             guard let day else { return }
@@ -301,14 +434,11 @@ struct InboxScreen: View {
             phoneCalendar.go(day)
             openCalendar()
         }
-        // A command that changes the list changes the root, leaving a stack or search open over it for the list it
-        // picked. Search Mail opens search.
         .onChange(of: model.selectedMailbox) { _, now in
             if now.isSearch {
                 if !path.contains(.search) { path = [.search] }
                 return
             }
-            if path.contains(where: { if case .stack(let id) = $0 { now == .lane(id) } else { false } }) { return }
             root = now
             if path.contains(where: \.hasList) { path = [] }
         }
@@ -323,7 +453,6 @@ struct InboxScreen: View {
             }
             .tint(Theme.ink)
         }
-        // Recent opens and a contact, from the command menu or a name in a thread.
         .sheet(item: $model.sidePanel) { panel in
             Group {
                 switch panel {
@@ -337,17 +466,11 @@ struct InboxScreen: View {
             if let id { lastRead = id }
             showSelection()
         }
-        // Back from a stack shows the root list again.
         .onChange(of: path) { old, now in
             if old.contains(.agenda), !now.contains(.agenda) { phoneCalendar.open = nil }
-            // Something opened in the list (search, a stack, the agenda) while the thread filled the screen: the list
-            // comes back to show it.
             if wide, full { withAnimation(.snappy) { full = false } }
-            // Back from a thread, after maybe moving through others: the list shows the one read last.
             func threads(_ p: [Route]) -> Int { p.filter { if case .thread = $0 { true } else { false } }.count }
             if threads(now) < threads(old) { revealToken += 1 }
-            // Back from a thread: nothing stays selected, so ⌘K's thread commands don't act on it unseen. When wide,
-            // the thread beside the list is open, not behind it.
             if !wide, !now.contains(where: { if case .thread = $0 { true } else { false } }), model.selection != nil {
                 model.selection = nil
             }
@@ -357,9 +480,9 @@ struct InboxScreen: View {
         }
     }
 
-    /// Upright at regular width, the same service switch lives in the top bar.
+    /// Upright at regular width, compact top bar holding the service switch, search, compose, and accounts.
     private func wideTopBar(calendar: Bool) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             serviceSwitch(inRail: false)
             Spacer(minLength: 8)
             if OfflineMarker.shows(app, model) {
@@ -370,15 +493,14 @@ struct InboxScreen: View {
                     topIconButton("eye", label: "Recent Opens") { model.sidePanel = .opens }
                 }
                 topIconButton("magnifyingglass", label: "Search Mail") { model.selectedMailbox = .search("") }
-                primaryButton(calendar: false, side: min(iconSide, 44) + 4)
+                primaryButton(calendar: false, side: min(iconSide, 40) + 2)
             }
-            // The calendar has no title menu, so Settings needs its own way in here.
             if calendar { topIconButton("gearshape", label: "Settings") { managing = true } }
             accounts
         }
         .padding(.leading, 8)
         .padding(.trailing, 2)
-        .padding(.vertical, 6)
+        .padding(.vertical, 4)
     }
 
     @ViewBuilder private func serviceSwitch(inRail: Bool) -> some View {
@@ -386,6 +508,7 @@ struct InboxScreen: View {
             let title = showingCalendar ? "Mail" : "Calendar"
             let icon = showingCalendar ? "envelope" : "calendar"
             let flip: () -> Void = {
+                Haptics.light()
                 if showingCalendar { path.removeLast() }
                 else { openCalendar() }
             }
@@ -408,25 +531,25 @@ struct InboxScreen: View {
     private func topIconButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon).scaledFont(16, weight: .medium).foregroundStyle(Theme.ink)
-                .frame(width: min(iconSide, 44), height: min(iconSide, 44))
+                .frame(width: min(iconSide, 40), height: min(iconSide, 40))
                 .background { MailIconDisc() }
-                .frame(minWidth: 40, minHeight: 44).contentShape(Rectangle())
+                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
     }
 
-    /// The PhoneInbox top bar: the active split/mailbox title on the left, optional bulk Delete for bulk splits,
-    /// and on the Duo outer screen (compact), Calendar, Recent Opens and account switcher on the right.
-    /// Swiping horizontally on the header steps between splits.
     private var header: some View {
         HStack(spacing: 6) {
             mailboxMenu.layoutPriority(1)
             Spacer(minLength: 4)
             HStack(spacing: 2) {
                 if model.clears(root), !model.rows.isEmpty {
-                    Button { model.clearList(root) } label: {
-                        // The count says what it will do; its toast offers Undo for 15 s.
+                    Button {
+                        Haptics.rigid()
+                        toastOnReader = false
+                        model.clearList(root)
+                    } label: {
                         Text("Delete \(model.clearCount(root))")
                             .scaledFont(13.5, weight: .semibold)
                             .lineLimit(1).fixedSize()
@@ -456,9 +579,10 @@ struct InboxScreen: View {
             }
             .fixedSize(horizontal: true, vertical: false)
         }
+        .frame(minHeight: 44)
         .animation(.easeOut(duration: 0.2), value: OfflineMarker.shows(app, model))
-        // Headroom above the title and air below it, as the Mac header has (design.md "Layout").
-        .padding(.leading, 16).padding(.trailing, wide ? 14 : 10).padding(.top, 22).padding(.bottom, 10)
+        .padding(.leading, 16).padding(.trailing, wide ? 14 : 10)
+        .padding(.top, headerTopPadding).padding(.bottom, headerBottomPadding)
         .contentShape(Rectangle())
         .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { g in
             guard showingInbox, abs(g.translation.width) > 2 * abs(g.translation.height), abs(g.translation.width) > 48 else { return }
@@ -469,10 +593,12 @@ struct InboxScreen: View {
     private func copyBeacon() {
         guard let b = model.beacon, case .code(let code) = b.kind else { return }
         Pasteboard.copy(code)
+        Haptics.success()
         model.markCodeUsed(b.emailId)
     }
 
     private func startSelecting(_ id: String?) {
+        Haptics.selection()
         selecting = true
         if let id { picked = [id] }
     }
@@ -483,23 +609,19 @@ struct InboxScreen: View {
     }
 
     private func openThread(_ id: String) {
-        // A second tap before the first push lands pushes nothing more.
         guard wide || path.last?.isThread != true else { return }
         model.selection = id
         Frecency.shared.record(Frecency.thread(id, account: model.id))
         if !wide { path.append(.thread(id)) }
     }
 
-    /// Compact: a thread selected from outside the list, such as by tapping an alert, is pushed over it.
     private func showSelection() {
         guard !wide, let id = model.selection, !path.contains(where: \.isThread) else { return }
         path.append(.thread(id))
     }
 
-    /// Back from search to the list it was opened over, then the command picked there, once the list is back.
-    /// Beside the list (wide), a command runs first instead, on the thread open there while its result is still
-    /// listed; one that picks a list leaves search for that list.
     private func closeSearch(_ command: Command?) {
+        handedOffSearchTerm = nil
         if wide, model.selection != nil, let command {
             command.run()
             if model.selectedMailbox.isSearch { model.selectedMailbox = root } else { root = model.selectedMailbox }
@@ -531,7 +653,6 @@ struct InboxScreen: View {
         app.isSelected(tab, for: model, mailbox: root)
     }
 
-    /// Wait for a settings edit to finish. A notification may have opened a thread in a hidden split.
     private var needsVisibleSplit: Bool {
         guard started, app.current === model, showingInbox, path.isEmpty, !managing, !selecting,
               app.composer == nil, model.pinned == nil, model.record.isShared || !model.lanes.isEmpty else { return false }
@@ -540,8 +661,8 @@ struct InboxScreen: View {
     }
 
     private func openInbox() {
+        splitDirection = 0
         let tabs = mobileSplits
-        // Prefer the split the folder was opened from. If it was hidden, keep the same mailbox when possible.
         if model.record.isShared {
             let shared = tabs.filter { tab in
                 if case .stack(let pin) = tab { return pin.shareID == model.id }
@@ -562,9 +683,17 @@ struct InboxScreen: View {
 
     private func openSplit(_ tab: InboxTab) {
         guard app.current === model, !selecting, !selected(tab) else { return }
+        let tabs = mobileSplits
+        let oldIdx = tabs.firstIndex(where: { selected($0) })
+        let newIdx = tabs.firstIndex(where: { $0.id == tab.id })
+        if let oldIdx, let newIdx, oldIdx != newIdx {
+            splitDirection = newIdx > oldIdx ? 1 : -1
+        } else {
+            splitDirection = 0
+        }
         if let target = app.routeInboxTab(tab, from: model) { show(target) }
         else if app.current === model { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        Haptics.light()
     }
 
     private func stepSplit(_ delta: Int) {
@@ -585,6 +714,7 @@ struct InboxScreen: View {
 
     static func title(_ s: MailboxSelector, _ model: AccountModel) -> String {
         switch s {
+        case .role("snoozed"): "Snoozed"
         case .role(let r): PrimaryMailbox.all.first { $0.role == r }?.title ?? r.capitalized
         case .id(let id): model.mailboxes.first { $0.id == id }?.name ?? "Mailbox"
         case .lane(let id): model.lanes.first { $0.id == id }?.lane.name ?? (s == inbox(model) ? "Important" : "Split")
@@ -597,10 +727,31 @@ struct InboxScreen: View {
         Menu {
             ForEach(PrimaryMailbox.all, id: \.role) { item in
                 Button {
+                    splitDirection = 0
                     if item.role == "inbox" { openInbox() }
                     else { show(.role(item.role)) }
                 } label: { Label(item.title, systemImage: item.icon) }
-                if item.role == "inbox" { Button { show(.starred) } label: { Label("Starred", systemImage: "star") } }
+                if item.role == "inbox" {
+                    Button {
+                        splitDirection = 0
+                        show(.starred)
+                    } label: { Label("Starred", systemImage: "star") }
+                    if model.canSnooze {
+                        Button {
+                            splitDirection = 0
+                            show(.role("snoozed"))
+                        } label: {
+                            Label(model.snoozeCount > 0 ? "Snoozed (\(model.snoozeCount))" : "Snoozed", systemImage: "clock")
+                        }
+                    }
+                    if !model.scheduledSends.isEmpty {
+                        Button {
+                            showingScheduled = true
+                        } label: {
+                            Label("Scheduled (\(model.scheduledSends.count))", systemImage: "calendar.badge.clock")
+                        }
+                    }
+                }
             }
             if owner.hasCalendar {
                 Button(action: openCalendar) { Label("Calendar", systemImage: "calendar") }
@@ -615,24 +766,27 @@ struct InboxScreen: View {
             let others = model.mailboxes.filter { m in !PrimaryMailbox.all.contains { $0.role == m.role } }
             if !others.isEmpty {
                 Section("Mailboxes") {
-                    ForEach(others) { m in Button { show(.id(m.id)) } label: { Label(m.name, systemImage: "folder") } }
+                    ForEach(others) { m in
+                        Button {
+                            splitDirection = 0
+                            show(.id(m.id))
+                        } label: { Label(m.name, systemImage: "folder") }
+                    }
                 }
             }
         } label: {
-            // The chevron says the title opens something.
             HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(mailboxTitle).modifier(MailHeading(size: 26))
+                Text(mailboxTitle).modifier(MailHeading(size: wide && !railShown ? 22 : 26))
                     .foregroundStyle(Theme.ink).lineLimit(1).minimumScaleFactor(0.6).allowsTightening(true)
                     .layoutPriority(1)
                 Image(systemName: "chevron.down").scaledFont(13, weight: .bold).foregroundStyle(Theme.secondary)
             }
+            .frame(minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
         }
         .accessibilityHint("Shows the other places")
     }
 
-    /// The current account's avatar: a tap moves to the next account, a hold opens Settings to add or remove accounts
-    /// (design.md "Accounts"). New people mail in another account shows as a dot.
     private var accounts: some View {
         let login = owner
         let others = app.loginModels.filter { $0 !== login }
@@ -648,7 +802,6 @@ struct InboxScreen: View {
     }
 
     private func cycleAccount() {
-        // With one account there is nothing to cycle to: the tap opens Settings, where accounts are added.
         let logins = app.loginModels
         guard app.current === model else { return }
         guard logins.count > 1, let i = logins.firstIndex(where: { $0 === owner }) else {
@@ -656,31 +809,32 @@ struct InboxScreen: View {
             return
         }
         if app.switchAccount(to: logins[(i + 1) % logins.count].id) {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Haptics.light()
         }
     }
 
     private func primaryButton(calendar: Bool, side: CGFloat) -> some View {
-        Button {
+        let enabled = calendar || model.access.canDraft
+        return Button {
             guard app.current === model else { return }
+            Haptics.light()
             if calendar { phoneCalendar.openQuickAdd() }
             else { app.compose(reply: false) }
         } label: {
             Image(systemName: calendar ? "plus" : "pencil")
                 .scaledFont(side > 48 ? 20 : 17, weight: .medium)
-                .foregroundStyle(Theme.current == .vellum ? Theme.onPrimary : Theme.ground)
+                .foregroundStyle(Theme.onPrimary)
                 .frame(width: side, height: side)
-                .background(Theme.current == .vellum ? Theme.primary : Theme.ink, in: Circle())
+                .background(Theme.primary, in: Circle())
                 .shadow(color: .black.opacity(0.16), radius: 12, y: 6)
                 .frame(minWidth: 48, minHeight: 48).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!calendar && !model.access.canDraft)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.4)
         .accessibilityLabel(calendar ? "New event" : "New Message")
     }
 
-    /// Keep the account and service switch at the same height on every route. If a keyboard or
-    /// short window takes away the space between the two groups, the controls scroll together.
     private var railView: some View {
         GeometryReader { geo in
             let controls = VStack(spacing: PhoneRailLayout.spacing) {
@@ -723,12 +877,17 @@ struct InboxScreen: View {
         ForEach([-1, 1], id: \.self) { step in
             let title = step < 0 ? "Previous Conversation" : "Next Conversation"
             let icon = step < 0 ? "chevron.up" : "chevron.down"
-            Button { model.moveSelection(step) } label: {
+            let disabled = position.map { !model.rows.indices.contains($0 + step) } ?? true
+            Button {
+                Haptics.selection()
+                model.moveSelection(step)
+            } label: {
                 if inMenu { Label(step < 0 ? "Previous" : "Next", systemImage: icon) } else { railIcon(icon) }
             }
             .buttonStyle(.plain)
             .accessibilityLabel(title)
-            .disabled(position.map { !model.rows.indices.contains($0 + step) } ?? true)
+            .disabled(disabled)
+            .opacity(disabled ? 0.35 : 1)
         }
     }
 
@@ -745,16 +904,9 @@ struct InboxScreen: View {
         Button(action: action) { railIcon(icon) }.buttonStyle(.plain).accessibilityLabel(label)
     }
 
-    /// The floating bottom controls: undo toast, Search + Compose on compact screens (already in `wideTopBar`
-    /// when open), and Superhuman-style scrollable split names pinned along the bottom edge so splits are always
-    /// one tap or swipe away regardless of scroll position.
     private var bottomBar: some View {
         VStack(spacing: 8) {
-            // With a thread open beside the list, the toast shows there only.
-            if !(wide && model.selection != nil) {
-                UndoToast(model: model)
-            }
-            if showingInbox, !mobileSplits.isEmpty {
+            if hasSplitsStrip {
                 splitsStrip
             }
             if !wide, !railShown {
@@ -791,26 +943,25 @@ struct InboxScreen: View {
         let vellum = Theme.current == .vellum
         let edge = vellum && contrast != .increased ? Theme.emphasis.opacity(0.20) : Theme.edge
         return Button { openSplit(tab) } label: {
-            // Reserve the bold width so changes in unread state don't move the pills.
             ZStack {
                 Text(tab.name).scaledFont(14, weight: .bold).hidden()
                 Text(tab.name).scaledFont(14, weight: weight)
             }
-                .lineLimit(1).fixedSize()
-                .foregroundStyle(active ? Theme.emphasis : unread ? Theme.ink : Theme.secondary)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .frame(minHeight: 34)
-                .background(active ? (vellum ? Theme.tabOn : Theme.fill) : .clear, in: Capsule())
-                .overlay(Capsule().strokeBorder(active ? edge : .clear, lineWidth: 0.75))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+            .lineLimit(1).fixedSize()
+            .foregroundStyle(active ? Theme.emphasis : unread ? Theme.ink : Theme.secondary)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .frame(minHeight: 34)
+            .background(active ? (vellum ? Theme.tabOn : Theme.fill) : .clear, in: Capsule())
+            .overlay(Capsule().strokeBorder(active ? edge : .clear, lineWidth: 0.75))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(tab.label)
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 
-    /// Scrollable row of split names along the bottom (Superhuman-style). Active split auto-centers when changed.
+    /// Scrollable row of split names along the bottom with graceful leading AND trailing edge fades.
     private var splitsStrip: some View {
         let tabs = mobileSplits
         let activeId = tabs.first(where: { selected($0) })?.id
@@ -821,9 +972,26 @@ struct InboxScreen: View {
                 }
                 .padding(.horizontal, 14)
             }
-            // A fade at the trailing edge says more splits scroll in.
-            .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.88),
-                                         .init(color: .clear, location: 1)], startPoint: .leading, endPoint: .trailing))
+            .onScrollGeometryChange(for: [Bool].self) { geo in
+                let lead = geo.contentOffset.x + geo.contentInsets.leading > 4
+                let trail = geo.contentOffset.x + geo.containerSize.width < geo.contentSize.width - 4
+                return [lead, trail]
+            } action: { _, edges in
+                splitsCanScrollLeading = edges[0]
+                splitsCanScrollTrailing = edges[1]
+            }
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: splitsCanScrollLeading ? .clear : Theme.ink, location: 0),
+                        .init(color: Theme.ink, location: 0.08),
+                        .init(color: Theme.ink, location: 0.90),
+                        .init(color: splitsCanScrollTrailing ? .clear : Theme.ink, location: 1),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
             .onChange(of: activeId) { _, id in
                 guard let id else { return }
                 withAnimation(.snappy(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
@@ -836,8 +1004,99 @@ struct InboxScreen: View {
     }
 }
 
-/// What scrolls above the inbox's rows: a first sync's progress, sign-in code, marketing recap, and any
-/// configured split rollups. Hosted in the list, it updates itself from the model.
+/// Compact in-app Join pill in Mail Inbox appearing within 5 minutes of an upcoming meeting with a video link.
+private struct InboxMeetingPill: View {
+    let owner: AccountModel
+    let openEvent: (CalendarItem) -> Void
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            let now = context.date
+            let agenda = MeetingAgenda(owner.agenda, now: now, calendars: owner.calendars, hidden: owner.hiddenCalendars)
+            let upcoming = agenda.soon(at: now) ?? agenda.upcomingStrip(at: now, lead: 5 * 60).flatMap { $0.joinURL != nil ? $0 : nil }
+            if let meeting = upcoming, let url = meeting.joinURL {
+                let countdown = CalendarText.countdown(meeting, now: now).map { $0 == "now" ? "Now" : "In " + $0.dropFirst(3) } ?? "Starting"
+                HStack(spacing: 10) {
+                    Image(systemName: "video.fill").scaledFont(13).foregroundStyle(Theme.stripAction)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(meeting.shownTitle).scaledFont(14, weight: .semibold).foregroundStyle(Theme.onStrip).lineLimit(1)
+                        Text("\(countdown) · \(CalendarText.host(url))").scaledFont(12).foregroundStyle(Theme.stripSecondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    Button("Join") {
+                        Haptics.light()
+                        MeetingLink.open(url)
+                    }
+                    .scaledFont(13.5, weight: .semibold).foregroundStyle(Theme.onStripButton)
+                    .padding(.horizontal, 14).frame(minHeight: 34)
+                    .background(Theme.onStrip, in: Capsule())
+                    .buttonStyle(.plain)
+                }
+                .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 8)
+                .background(Theme.strip, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Theme.stripEdge, lineWidth: 1))
+                .padding(.horizontal, 16).padding(.bottom, 8)
+                .contentShape(Rectangle())
+                .onTapGesture { openEvent(meeting) }
+            }
+        }
+    }
+}
+
+/// Lists pending scheduled sends (`HOLDUNTIL`) with 1-tap cancellation.
+private struct PhoneScheduledSendsSheet: View {
+    let model: AccountModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if model.scheduledSends.isEmpty {
+                    Text("No scheduled sends")
+                        .foregroundStyle(Theme.secondary)
+                        .listRowBackground(Theme.card)
+                } else {
+                    ForEach(model.scheduledSends) { item in
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.subject.isEmpty ? "(no subject)" : item.subject)
+                                    .scaledFont(15.5, weight: .semibold).foregroundStyle(Theme.ink).lineLimit(1)
+                                if !item.recipients.isEmpty {
+                                    Text("To " + item.recipients.map(\.displayName).joined(separator: ", "))
+                                        .scaledFont(13).foregroundStyle(Theme.secondary).lineLimit(1)
+                                }
+                                Label("Sends \(RowDate.when(item.sendAt))", systemImage: "clock")
+                                    .scaledFont(12.5).foregroundStyle(Theme.accent)
+                            }
+                            Spacer(minLength: 8)
+                            Button("Cancel") {
+                                Haptics.rigid()
+                                model.cancelScheduledSend(item.submissionId)
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                            .tint(Theme.danger)
+                            .frame(minHeight: 44)
+                        }
+                        .padding(.vertical, 4)
+                        .listRowBackground(Theme.card)
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Theme.ground)
+            .navigationTitle("Scheduled Sends")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .onAppear { model.reloadScheduledSends() }
+        }
+        .tint(Theme.accent)
+    }
+}
+
+/// What scrolls above the inbox's rows: first sync progress, sign-in code, scheduled sends pill, marketing recap, and rollups.
 struct InboxListHeader: View {
     let model: AccountModel
     let root: MailboxSelector
@@ -845,13 +1104,10 @@ struct InboxListHeader: View {
     let copy: () -> Void
     let open: (String) -> Void
     let edit: (Draft) -> Void
+    var openScheduled: () -> Void = {}
 
     enum Placement { case hidden, scrolls, pinned }
 
-    /// Where the status line goes: above the list when it needs the user (signed out, a failure, an error, held
-    /// sends), with the rows while a first sync has nothing to list yet, and otherwise nowhere. Routine syncs show
-    /// nothing (pull to refresh shows its own), being offline shows as `OfflineMarker`, and a notice as a toast, so
-    /// none of them moves the rows.
     static func status(_ model: AccountModel) -> Placement {
         switch model.status {
         case .signedOut, .failed: return .pinned
@@ -862,7 +1118,6 @@ struct InboxListHeader: View {
         return .hidden
     }
 
-    /// Changes whenever what the header shows does, so the list hosts it again at its new height.
     static func key(_ model: AccountModel, root: MailboxSelector, beacon: Bool) -> Int {
         var h = Hasher()
         let placement = status(model)
@@ -878,6 +1133,9 @@ struct InboxListHeader: View {
         h.combine(model.rollups.map(\.id))
         h.combine(model.rollups.map(\.count))
         h.combine(model.showRolledUpInCurrentLane)
+        if root == .role("drafts") || root == .role("sent") {
+            h.combine(model.scheduledSends.count)
+        }
         if root == .role("drafts") { h.combine(model.localDrafts.map(\.id)); h.combine(model.localDrafts.map(\.updatedAt)) }
         return h.finalize()
     }
@@ -888,6 +1146,21 @@ struct InboxListHeader: View {
             if beacon, let b = model.beacon {
                 BeaconView(beacon: b, copy: copy, dismiss: model.dismissBeacon)
                     .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 8)
+            }
+            if (root == .role("sent") || root == .role("drafts")), !model.scheduledSends.isEmpty {
+                Button(action: openScheduled) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "calendar.badge.clock").foregroundStyle(Theme.accent)
+                        Text("\(model.scheduledSends.count) scheduled send\(model.scheduledSends.count == 1 ? "" : "s")")
+                            .scaledFont(14, weight: .medium).foregroundStyle(Theme.ink)
+                        Spacer()
+                        Text("Manage").scaledFont(13.5, weight: .semibold).foregroundStyle(Theme.accent)
+                    }
+                    .padding(.horizontal, 14).frame(minHeight: 44)
+                    .background(Theme.fill, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 8)
             }
             if root == .lane("marketing"), model.learnsTriage {
                 MarketingRecapCard(model: model, open: open)
@@ -903,22 +1176,17 @@ struct InboxListHeader: View {
     }
 }
 
-/// The one sign of being offline (design.md "iPhone"): a quiet mark in the top bar while the device has no network
-/// or the account's server is out of reach, steady while the app retries. It takes no room from the rows. A tap says
-/// why, when mail last came in, and that what is done here goes out once back online.
 struct OfflineMarker: View {
     @Environment(AppState.self) private var app
     let model: AccountModel
     @State private var explaining = false
 
-    /// Never for the sample account, which has no server to reach.
     static func shows(_ app: AppState, _ model: AccountModel) -> Bool {
         !AppState.isSample(model.id) && (app.networkDown || model.unreachableSince != nil)
     }
 
     var body: some View {
         Button { explaining = true } label: {
-            // The word when there is room for it, the mark alone beside a long title or several accounts.
             ViewThatFits(in: .horizontal) {
                 mark(words: true)
                 mark(words: false)
@@ -928,7 +1196,6 @@ struct OfflineMarker: View {
         .accessibilityLabel("Offline")
         .accessibilityHint("Says why, and what waits to go out")
         .popover(isPresented: $explaining) {
-            // On solid ground: over glass, the list's dark code card behind it would show through the small text.
             details.presentationCompactAdaptation(.popover).presentationBackground(Theme.raised)
         }
     }
@@ -972,17 +1239,15 @@ struct OfflineMarker: View {
 }
 
 extension View {
-    /// Nothing on the list or thread screens takes typing: a keyboard belongs to a sheet over them (the composer, ⌘K).
-    /// Beside an open Duo's sheet they stay as they were, rather than moving their floating bars up and showing the
-    /// window's black below them.
-    func stillUnderKeyboard() -> some View { ignoresSafeArea(.keyboard) }
+    func stillUnderKeyboard(_ active: Bool = true) -> some View {
+        ignoresSafeArea(active ? .keyboard : [])
+    }
 }
 
-/// Apply the texture behind the scrolling content. The list and thread keep their identity on a theme switch.
 private struct MailGround: ViewModifier {
     func body(content: Content) -> some View {
         content
-            .background { VellumPaper().ignoresSafeArea(edges: .vertical) }
+            .background { VellumPaper().ignoresSafeArea(edges: .vertical).accessibilityHidden(true) }
             .background(Theme.ground)
     }
 }
@@ -1008,7 +1273,6 @@ private struct MailIconDisc: View {
     }
 }
 
-/// The floating capsule of the mockups: a soft shadow and a hairline edge.
 struct FloatingPill: ViewModifier {
     @Environment(\.colorScheme) private var scheme
 
@@ -1023,10 +1287,20 @@ struct FloatingPill: ViewModifier {
     }
 }
 
-/// Solid ground behind the floating controls at the bottom of the list and the thread, fading in above them, so no
-/// row or message shows through the gaps between the controls.
+private struct OptionalBarGround: ViewModifier {
+    let enabled: Bool
+    var landscape = true
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.modifier(BarGround(landscape: landscape))
+        } else {
+            content
+        }
+    }
+}
+
 struct BarGround: ViewModifier {
-    /// An iPhone turned sideways: little height, so the fade stays short.
     @Environment(\.verticalSizeClass) private var heightClass
     @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(\.hasRail) private var hasRail
@@ -1047,6 +1321,7 @@ struct BarGround: ViewModifier {
                     VellumLandscape(showsSun: false)
                         .frame(height: compactFooter ? 90 : 110)
                         .opacity(compactFooter ? 0.78 : 1)
+                        .accessibilityHidden(true)
                 }
             }
             .ignoresSafeArea(edges: .bottom)
@@ -1055,109 +1330,270 @@ struct BarGround: ViewModifier {
     }
 }
 
-/// The open thread (PhoneThread): the shared conversation view, `2 of 6` with up and down in the bar, and Done,
-/// Star, Remind Me, Delete and More floating at the bottom with Reply beside them. Swiping left and right moves to the next and
-/// previous thread. Beside the list, a swipe left instead slides the thread over the list to fill the screen; there,
-/// swipes move between threads again, and a swipe right from the leading edge or Show List brings the list back.
+/// The open thread (PhoneThread): shared conversation view, in-thread Find bar, smart Reply / Reply All,
+/// Done, Star, Remind Me, Delete, and More floating at the bottom.
 struct ThreadScreen: View {
     @Environment(AppState.self) private var app
     @Bindable var model: AccountModel
-    let openAppointment: (EmailSource, String) -> Void
-    /// Beside the list (wide): whether this thread fills the screen. Nil when it is pushed over the list.
+    let openAppointment: (EmailSource, String, Int) -> Void
+    var addAndReply: ((EmailSource, String, Int) -> Void)? = nil
+    var openCalendar: ((CalendarItem) -> Void)? = nil
+    var initialFind: String? = nil
+    /// Beside the list (wide): whether this thread fills the screen. Nil when pushed over the list.
     var full: Binding<Bool>? = nil
+    var showToast = true
+    var suppressKeyboard = false
+    var onAction: () -> Void = {}
     let back: () -> Void
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.hasRail) private var hasRail
+    @State private var cursor = ThreadCursor()
+    @State private var finding = false
+    @State private var findQuery = ""
+    @FocusState private var findFocused: Bool
+    @State private var keyboardVisible = false
+    @State private var swipePreviewOffset: CGFloat = 0
     private var filling: Bool { full?.wrappedValue == true }
 
     private var position: Int? { model.selection.flatMap { id in model.rows.firstIndex { $0.id == id } } }
-    // The open thread as it is, in the list or opened outside it by an alert, as Star and Mark Unread act on it.
     private var starred: Bool { model.selectedRow?.flagged == true }
     private var unread: Bool { (model.selectedRow?.unreadCount ?? 0) > 0 }
     private var replyStarted: Bool { model.hasThreadDraft }
+    private var activeSnooze: SnoozedThread? { model.selection.flatMap { model.activeSnooze(for: $0) } }
+
+    /// Auto-defaults Reply pill to Reply All on multi-recipient threads (when >1 person besides me is on the message).
+    private var defaultsToReplyAll: Bool {
+        guard let target = model.replyTarget() else { return false }
+        let me = Set(model.identities.map { $0.email.lowercased() })
+        let others = Set((target.from + target.to + target.cc).map { $0.email.lowercased() }.filter { !me.contains($0) })
+        return others.count > 1
+    }
 
     var body: some View {
-        ThreadDetailView(model: model, footer: model.canLinkAppointments
-                         ? AnyView(FoundTimeStrip(model: model, add: openAppointment)) : nil, appointment: openAppointment)
-            .modifier(MailGround())
-            .contentShape(Rectangle())
-            .simultaneousGesture(DragGesture(minimumDistance: 40).onEnded { g in
-                let dx = g.translation.width
-                guard abs(dx) > 2 * abs(g.translation.height), abs(dx) > 80 else { return }
-                // A drag from the leading edge goes back to the list: the system's back swipe when the thread is
-                // pushed over it, the list sliding back when the thread fills the screen beside it.
-                let edge = g.startLocation.x <= 24
-                if let full, !full.wrappedValue {
-                    // Beside the list the list is the way between threads, so a swipe left is for room to read.
-                    if dx < 0 { setFull(true) }
-                    return
-                }
-                if edge {
-                    if full != nil, dx > 0 { setFull(false) }
-                    return
-                }
-                // A thread outside the list has no neighbors in it.
-                if position != nil { model.moveSelection(dx < 0 ? 1 : -1) }
-            })
-            .accessibilityActions {
-                if full != nil { Button(filling ? "Show List" : "Fill Screen") { setFull(!filling) } }
+        ThreadDetailView(
+            model: model,
+            cursor: cursor,
+            footer: model.canLinkAppointments
+                ? AnyView(FoundTimeStrip(model: model, add: openAppointment, addAndReply: addAndReply)) : nil,
+            appointment: { src, title in openAppointment(src, title, 0) },
+            onOpenCalendar: openCalendar
+        )
+        .offset(x: swipePreviewOffset)
+        .modifier(MailGround())
+        .contentShape(Rectangle())
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if finding {
+                findBar
             }
-            .overlay(alignment: .bottom) {
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 36)
+                .onChanged { g in
+                    let dx = g.translation.width
+                    guard abs(dx) > 1.8 * abs(g.translation.height) else {
+                        if swipePreviewOffset != 0 { swipePreviewOffset = 0 }
+                        return
+                    }
+                    // Subtle damped preview while dragging horizontally.
+                    let canPrev = position.map { $0 > 0 } ?? false
+                    let canNext = position.map { $0 + 1 < model.rows.count } ?? false
+                    let allowed = (full != nil && !filling && dx < 0)
+                        || (full != nil && filling && g.startLocation.x <= 24 && dx > 0)
+                        || (dx < 0 && canNext) || (dx > 0 && canPrev)
+                    if allowed {
+                        swipePreviewOffset = max(-36, min(36, dx * 0.22))
+                    }
+                }
+                .onEnded { g in
+                    withAnimation(.snappy(duration: 0.2)) { swipePreviewOffset = 0 }
+                    let dx = g.translation.width
+                    guard abs(dx) > 2 * abs(g.translation.height), abs(dx) > 80 else { return }
+                    let edge = g.startLocation.x <= 24
+                    if let full, !full.wrappedValue {
+                        if dx < 0 { setFull(true) }
+                        return
+                    }
+                    if edge {
+                        if full != nil, dx > 0 { setFull(false) }
+                        return
+                    }
+                    if position != nil {
+                        Haptics.selection()
+                        model.moveSelection(dx < 0 ? 1 : -1)
+                    }
+                }
+        )
+        .accessibilityActions {
+            if full != nil { Button(filling ? "Show List" : "Fill Screen") { setFull(!filling) } }
+            Button("Find in Conversation") { openFind() }
+        }
+        .overlay(alignment: .bottom) {
+            if !(keyboardVisible && !suppressKeyboard) {
                 VStack(spacing: 0) {
-                    UndoToast(model: model)
+                    if showToast {
+                        UndoToast(model: model)
+                    }
                     bar
                 }
-                // One skyline on a two-column screen. The list already shows it beside an open thread.
                 .modifier(BarGround(landscape: full == nil || filling))
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            .stillUnderKeyboard()
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarRole(.editor)
-            .onChange(of: model.selection) { _, id in if id == nil { back() } }
-            .toolbar {
-                // Filling the screen hides the list, so the way back is shown.
-                if filling {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button { setFull(false) } label: { Image(systemName: "sidebar.left") }.accessibilityLabel("Show List")
-                    }
+        }
+        .overlay {
+            // Hidden hardware-keyboard ⌘F trigger for in-thread find.
+            Button("") { openFind() }
+                .keyboardShortcut("f", modifiers: .command)
+                .frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+        }
+        // Only ignore keyboard when an external sheet or list search owns it; allow in-thread notes & Find to push above keyboard!
+        .stillUnderKeyboard(suppressKeyboard)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarRole(.editor)
+        .userActivity(CourierActivityType.viewThread, isActive: model.selection != nil) { activity in
+            guard let id = model.selection else { return }
+            let subject = model.messages.first?.subject ?? model.selectedRow?.subject ?? ""
+            CourierHandoff.configureThread(activity, accountId: model.id, threadId: id, subject: subject)
+        }
+        .onAppear { applyInitialFindIfNeeded() }
+        .onChange(of: model.selection) { _, id in
+            if id == nil {
+                back()
+            } else {
+                applyInitialFindIfNeeded()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            withAnimation(.easeOut(duration: 0.2)) { keyboardVisible = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            withAnimation(.easeOut(duration: 0.2)) { keyboardVisible = false }
+        }
+        .toolbar {
+            if filling {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { setFull(false) } label: { Image(systemName: "sidebar.left") }.accessibilityLabel("Show List")
                 }
-                // The position is a label, not a control: no glass behind it. Beside the list the highlighted row
-                // already says where this is, and on the Duo unfolded upright the status bar leaves so little of
-                // the bar that "3 of 123" would push up and down into an overflow menu.
-                if let i = position, sizeClass != .regular || filling {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Text("\(i + 1) of \(model.rows.count)").scaledFont(14).foregroundStyle(Theme.secondary).fixedSize()
-                    }
-                    .sharedBackgroundVisibility(.hidden)
-                }
-                // On the rail when one runs beside a pushed thread.
-                if !(hasRail && full == nil) {
+            }
+            // On the rail when one runs beside a pushed thread.
+            if !(hasRail && full == nil) {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button { model.moveSelection(-1) } label: { Image(systemName: "chevron.up") }
+                    Button {
+                        Haptics.selection()
+                        model.moveSelection(-1)
+                    } label: { Image(systemName: "chevron.up") }
                         .disabled(position.map { $0 == 0 } ?? true).accessibilityLabel("Previous Conversation")
-                    Button { model.moveSelection(1) } label: { Image(systemName: "chevron.down") }
+                    Button {
+                        Haptics.selection()
+                        model.moveSelection(1)
+                    } label: { Image(systemName: "chevron.down") }
                         .disabled(position.map { $0 + 1 >= model.rows.count } ?? true).accessibilityLabel("Next Conversation")
                 }
+            }
+        }
+    }
+
+    private func applyInitialFindIfNeeded() {
+        guard let term = initialFind?.trimmingCharacters(in: .whitespacesAndNewlines), !term.isEmpty else { return }
+        findQuery = term
+        cursor.find = term
+        cursor.send(.find(0))
+    }
+
+    private func openFind() {
+        withAnimation(.snappy(duration: 0.2)) { finding = true }
+        if !findQuery.isEmpty {
+            cursor.find = findQuery
+            cursor.send(.find(0))
+        }
+        DispatchQueue.main.async { findFocused = true }
+    }
+
+    private func closeFind() {
+        findFocused = false
+        withAnimation(.snappy(duration: 0.2)) { finding = false }
+        findQuery = ""
+        cursor.find = nil
+        cursor.found = nil
+        cursor.findOccurrence = 0
+        cursor.findCounts = [:]
+    }
+
+    private var findBar: some View {
+        let hits = ThreadDetailView.findMatches(model, cursor.find)
+        let total = cursor.totalFindMatches(in: hits)
+        let ordinal = cursor.currentFindOrdinal(in: hits)
+        return HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").scaledFont(14).foregroundStyle(Theme.secondary)
+                TextField("Find in conversation", text: $findQuery)
+                    .scaledFont(15)
+                    .focused($findFocused)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.search)
+                    .onSubmit {
+                        Haptics.selection()
+                        cursor.send(.find(1))
+                    }
+                    .onChange(of: findQuery) { _, next in
+                        let trimmed = next.trimmingCharacters(in: .whitespaces)
+                        cursor.find = trimmed.isEmpty ? nil : trimmed
+                        cursor.findCounts = [:]
+                        cursor.send(.find(0))
+                    }
+                if !findQuery.isEmpty {
+                    Text(hits.isEmpty ? "0" : "\(ordinal ?? 1)/\(total)")
+                        .scaledFont(12, weight: .medium).monospacedDigit()
+                        .foregroundStyle(Theme.secondary)
                 }
             }
+            .padding(.horizontal, 10).frame(minHeight: 38)
+            .background(Theme.fill, in: RoundedRectangle(cornerRadius: 10))
+            Button {
+                Haptics.selection()
+                cursor.send(.find(-1))
+            } label: {
+                Image(systemName: "chevron.up").scaledFont(15, weight: .medium).foregroundStyle(Theme.ink)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(hits.isEmpty)
+            .opacity(hits.isEmpty ? 0.35 : 1)
+            .accessibilityLabel("Previous match")
+            Button {
+                Haptics.selection()
+                cursor.send(.find(1))
+            } label: {
+                Image(systemName: "chevron.down").scaledFont(15, weight: .medium).foregroundStyle(Theme.ink)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(hits.isEmpty)
+            .opacity(hits.isEmpty ? 0.35 : 1)
+            .accessibilityLabel("Next match")
+            Button("Done", action: closeFind)
+                .scaledFont(15, weight: .semibold).foregroundStyle(Theme.accent)
+                .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                .keyboardShortcut(.escape, modifiers: [])
+        }
+        .padding(.horizontal, 12).padding(.vertical, 4)
+        .background(Theme.ground)
+        .overlay(alignment: .bottom) { Divider() }
     }
 
     private func setFull(_ on: Bool) {
         guard let full, full.wrappedValue != on else { return }
-        // A keyboard up for the list (its search field) would stay over the thread with nothing to type into.
+        Haptics.light()
         if on { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
         withAnimation(.snappy) { full.wrappedValue = on }
     }
 
-    /// Reply keeps its word at every width: an arrow alone in a black circle reads as Compose, which sits beside it
-    /// in the list. Beside the list on the open Duo held upright the column is about 334 points, so the buttons
-    /// tighten there before the word goes; the arrow alone is only a last resort.
     private var bar: some View {
         let reminder = model.offersOpen(.remind) ? model.selection : nil
         return ViewThatFits(in: .horizontal) {
-            barRow(slot: 50, replyPadding: 24, reminder: reminder)
-            barRow(slot: 44, replyPadding: 16, reminder: reminder)
-            barRow(slot: 44, replyPadding: 12, reminder: reminder, compact: true)
+            barRow(slot: 50, replyPadding: 20, reminder: reminder)
+            barRow(slot: 44, replyPadding: 14, reminder: reminder)
+            barRow(slot: 44, replyPadding: 10, reminder: reminder, compact: true)
             barRow(slot: 44, replyPadding: 0, reminder: reminder, compact: true)
         }
         .padding(.horizontal, 16)
@@ -1165,45 +1601,95 @@ struct ThreadScreen: View {
     }
 
     private func barRow(slot: CGFloat, replyPadding: CGFloat, reminder: String?, compact: Bool = false) -> some View {
-        HStack(spacing: 0) {
+        let primaryReplyAll = defaultsToReplyAll
+        let replyTitle = replyStarted ? "Draft" : (primaryReplyAll ? "Reply All" : "Reply")
+        let replyIcon = replyStarted ? "pencil.line" : (primaryReplyAll ? "arrowshape.turn.up.left.2" : "arrowshape.turn.up.left")
+        return HStack(spacing: 0) {
             HStack(spacing: 0) {
-                if model.offersOpen(.done) {
-                    Button { model.archiveSelection() } label: { icon("checkmark", slot) }.accessibilityLabel(model.doneLabel)
+                if let snooze = activeSnooze {
+                    Button {
+                        Haptics.light()
+                        onAction()
+                        model.unsnooze([snooze.id])
+                    } label: { icon("bell.slash", slot) }.accessibilityLabel("Unsnooze")
+                } else if model.offersOpen(.done) {
+                    Button {
+                        Haptics.medium()
+                        onAction()
+                        model.archiveSelection()
+                    } label: { icon("checkmark", slot) }.accessibilityLabel(model.doneLabel)
                 }
-                Button { model.toggleStar() } label: { icon(starred ? "star.fill" : "star", slot) }.accessibilityLabel(starred ? "Unstar" : "Star")
+                Button {
+                    Haptics.light()
+                    onAction()
+                    model.toggleStar()
+                } label: { icon(starred ? "star.fill" : "star", slot) }.accessibilityLabel(starred ? "Unstar" : "Star")
                 if let reminder {
-                    Button { model.run(.remind, on: [reminder]) } label: { icon(RowAction.remind.icon(), slot) }
+                    Button {
+                        Haptics.light()
+                        onAction()
+                        model.run(.remind, on: [reminder])
+                    } label: { icon(RowAction.remind.icon(), slot) }
                         .accessibilityLabel(RowAction.remind.title())
                 }
                 if model.offersOpen(.trash), !compact {
-                    Button { model.trashSelection() } label: { icon("trash", slot) }.accessibilityLabel("Delete")
+                    Button {
+                        Haptics.rigid()
+                        onAction()
+                        model.trashSelection()
+                    } label: { icon("trash", slot) }.accessibilityLabel("Delete")
                 }
                 Menu {
                     let quick = model.quickActions.filter(\.isRunnable)
                     if let id = model.selection, !quick.isEmpty {
-                        // As the menu opens: the message the thread shows, which the action is checked against.
                         let expected = model.shownSourceIds([id], reading: true)
                         Section {
                             ForEach(quick) { q in
-                                Button { app.run(q, on: [id], in: model, expected: expected) } label: {
-                                    Label(q.name, systemImage: q.icon)
-                                }
+                                Button {
+                                    Haptics.light()
+                                    onAction()
+                                    app.run(q, on: [id], in: model, expected: expected)
+                                } label: { Label(q.name, systemImage: q.icon) }
                             }
                         }
                     }
-                    Button { if app.current === model { app.forward() } } label: { Label("Forward", systemImage: "arrowshape.turn.up.right") }
+                    Section {
+                        Button { if app.current === model { app.compose(reply: true, all: false) } } label: {
+                            Label("Reply", systemImage: "arrowshape.turn.up.left")
+                        }
                         .disabled(!model.canReply)
-                    if model.offersOpen(.inbox) {
-                        Button { model.notDoneSelection() } label: { Label("Move to Inbox", systemImage: RowAction.inbox.icon()) }
+                        Button { if app.current === model { app.compose(reply: true, all: true) } } label: {
+                            Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
+                        }
+                        .disabled(!model.canReply)
+                        Button { if app.current === model { app.forward() } } label: {
+                            Label("Forward", systemImage: "arrowshape.turn.up.right")
+                        }
+                        .disabled(!model.canReply)
                     }
-                    Button { model.toggleUnread() } label: {
+                    Button { openFind() } label: { Label("Find in Conversation", systemImage: "magnifyingglass") }
+                    if model.offersOpen(.inbox) {
+                        Button {
+                            Haptics.medium()
+                            onAction()
+                            model.notDoneSelection()
+                        } label: { Label("Move to Inbox", systemImage: RowAction.inbox.icon()) }
+                    }
+                    Button {
+                        Haptics.light()
+                        onAction()
+                        model.toggleUnread()
+                    } label: {
                         unread ? Label("Mark as Read", systemImage: "envelope.open") : Label("Mark as Unread", systemImage: "envelope.badge")
                     }
                     if let reminder {
-                        Button(RowAction.remind.title(), systemImage: RowAction.remind.icon()) { model.run(.remind, on: [reminder]) }
+                        Button(RowAction.remind.title(), systemImage: RowAction.remind.icon()) {
+                            Haptics.light()
+                            onAction()
+                            model.run(.remind, on: [reminder])
+                        }
                     }
                     if model.canLoadImages {
-                        // The messages blocked as the menu was drawn: one arriving since isn't authorized unseen.
                         Button { [ids = model.imageBlockedIds] in model.loadImages(ids) } label: { Label("Load Images", systemImage: "photo") }
                     }
                     if let id = model.selection, let teach = model.laneMoves(for: id) {
@@ -1216,15 +1702,26 @@ struct ThreadScreen: View {
                         }
                     }
                     if model.offersOpen(.notSpam) {
-                        Button { model.notSpamSelection() } label: { Label("Not Spam", systemImage: RowAction.notSpam.icon()) }
+                        Button {
+                            Haptics.medium()
+                            onAction()
+                            model.notSpamSelection()
+                        } label: { Label("Not Spam", systemImage: RowAction.notSpam.icon()) }
                     }
                     if compact, model.offersOpen(.trash) {
-                        Button(role: .destructive) { model.trashSelection() } label: { Label("Delete", systemImage: "trash") }
+                        Button(role: .destructive) {
+                            Haptics.rigid()
+                            onAction()
+                            model.trashSelection()
+                        } label: { Label("Delete", systemImage: "trash") }
                     }
-                    // Last and apart: a drag through a long menu at large text mustn't end on it.
                     if model.offersOpen(.spam) {
                         Section {
-                            Button(role: .destructive) { model.spamSelection() } label: { Label("Mark as Spam", systemImage: "xmark.bin") }
+                            Button(role: .destructive) {
+                                Haptics.rigid()
+                                onAction()
+                                model.spamSelection()
+                            } label: { Label("Mark as Spam", systemImage: "xmark.bin") }
                         }
                     }
                 } label: { icon("ellipsis", slot) }
@@ -1234,155 +1731,50 @@ struct ThreadScreen: View {
             .fixedSize()
             .modifier(FloatingPill())
             Spacer(minLength: 10)
-            Button { if app.current === model { app.compose(reply: true, resume: replyStarted) } } label: {
-                // A reply already started here is named, since the button opens it again.
-                let icon = replyStarted ? "pencil.line" : "arrowshape.turn.up.left"
+            Button {
+                if app.current === model {
+                    Haptics.light()
+                    app.compose(reply: true, all: primaryReplyAll, resume: replyStarted)
+                }
+            } label: {
                 Group {
                     if compact && replyPadding > 0 {
-                        Text(replyStarted ? "Draft" : "Reply").padding(.horizontal, replyPadding)
+                        Text(replyTitle).padding(.horizontal, replyPadding)
                     } else if replyPadding > 0 {
-                        Label(replyStarted ? "Draft" : "Reply", systemImage: icon).padding(.horizontal, replyPadding)
+                        Label(replyTitle, systemImage: replyIcon).padding(.horizontal, replyPadding)
                     } else {
-                        Image(systemName: icon).frame(width: 52)
+                        Image(systemName: replyIcon).frame(width: 52)
                     }
                 }
                 .scaledFont(16, weight: .semibold)
-                .foregroundStyle(Theme.current == .vellum ? Theme.onPrimary : Theme.ground)
+                .foregroundStyle(Theme.onPrimary)
                 .lineLimit(1)
                 .fixedSize()
                 .frame(height: 52)
-                .background(Theme.current == .vellum ? Theme.primary : Theme.ink, in: Capsule())
+                .background(Theme.primary, in: Capsule())
                 .shadow(color: .black.opacity(0.16), radius: 12, y: 6)
             }
             .buttonStyle(.plain)
             .disabled(!model.canReply)
-            .accessibilityLabel(replyStarted ? "Continue Reply" : "Reply")
+            .opacity(model.canReply ? 1 : 0.4)
+            .contextMenu {
+                Button { if app.current === model { app.compose(reply: true, all: false) } } label: {
+                    Label("Reply", systemImage: "arrowshape.turn.up.left")
+                }
+                Button { if app.current === model { app.compose(reply: true, all: true) } } label: {
+                    Label("Reply All", systemImage: "arrowshape.turn.up.left.2")
+                }
+                Button { if app.current === model { app.forward() } } label: {
+                    Label("Forward", systemImage: "arrowshape.turn.up.right")
+                }
+            }
+            .accessibilityLabel(replyStarted ? "Continue Reply" : replyTitle)
         }
     }
 
     private func icon(_ name: String, _ slot: CGFloat) -> some View {
         Image(systemName: name).scaledFont(18, weight: .medium).foregroundStyle(Theme.ink)
             .frame(width: slot, height: 52)
-    }
-}
-
-/// An open stack (PhoneStack): its name and counts, its threads, and Delete. Swipes, held rows and selection
-/// mode work as in the inbox.
-struct StackScreen: View {
-    @Environment(AppState.self) private var app
-    @Bindable var model: AccountModel
-    @State private var selecting = false
-    @State private var picked: Set<String> = []
-    @AppStorage(SwipeSettings.leadingKey) private var leading = SwipeSettings.defaultLeading
-    @AppStorage(SwipeSettings.trailingKey) private var trailing = SwipeSettings.defaultTrailing
-    @AppStorage(SwipeSettings.leading2Key) private var leading2 = SwipeSettings.defaultLeading2
-    @AppStorage(SwipeSettings.trailing2Key) private var trailing2 = SwipeSettings.defaultTrailing2
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    private var wide: Bool { sizeClass == .regular }
-    let laneId: String
-    let open: (String) -> Void
-    var reveal: String? = nil
-    var revealToken = 0
-
-    private var summary: LaneSummary? { model.lanes.first { $0.id == laneId } }
-
-    private var laneHeader: AnyView? {
-        if laneId == "marketing", model.learnsTriage {
-            return AnyView(
-                VStack(spacing: 8) {
-                    MarketingRecapCard(model: model, open: open)
-                    if !model.rollups.isEmpty { RollupCard(model: model, open: open) }
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-            )
-        }
-        if !model.rollups.isEmpty {
-            return AnyView(
-                RollupCard(model: model, open: open)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-            )
-        }
-        return nil
-    }
-
-    private var laneHeaderKey: Int {
-        var h = Hasher()
-        h.combine(laneId)
-        h.combine(model.learnsTriage)
-        h.combine(model.marketingDigest?.id)
-        h.combine(model.marketingDigest?.dismissed)
-        h.combine(model.marketingDigest?.totalCount)
-        h.combine(model.loadingDigest)
-        h.combine(model.rollups.map(\.id))
-        h.combine(model.rollups.map(\.count))
-        h.combine(model.showRolledUpInCurrentLane)
-        return h.finalize()
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(summary?.lane.name ?? "").modifier(MailHeading(size: 30))
-                    .lineLimit(1).minimumScaleFactor(0.65).allowsTightening(true)
-                if let s = summary {
-                    Text("\(s.count) conversation\(s.count == 1 ? "" : "s")" + (s.unread > 0 ? " · \(s.unread) new" : ""))
-                        .scaledFont(13).foregroundStyle(Theme.secondary)
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                }
-            }
-            .padding(.leading, 24).padding(.bottom, 8)
-            ThreadCollection(model: model, app: app, theme: Theme.current, selecting: selecting, picked: $picked,
-                             startSelecting: { id in selecting = true; if let id { picked = [id] } },
-                             leading: SwipeSettings.actions(leading, leading2), trailing: SwipeSettings.actions(trailing, trailing2),
-                             header: laneHeader, headerKey: laneHeaderKey,
-                             open: open, bottomInset: 80, showsSelection: wide, list: .lane(laneId),
-                             reveal: reveal, revealToken: revealToken)
-                .ignoresSafeArea(edges: .bottom)
-        }
-        .modifier(MailGround())
-        .overlay(alignment: .bottom) {
-            VStack(spacing: 0) {
-                if !(wide && model.selection != nil) {
-                    UndoToast(model: model)
-                        .animation(.snappy, value: model.toast?.threadIds)
-                        .animation(.snappy, value: model.undoSend?.id)
-                        .animation(.snappy, value: model.notice)
-                }
-                if selecting { SelectionBar(model: model, picked: $picked) { selecting = false; picked = [] } }
-            }
-        }
-        .stillUnderKeyboard()
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarRole(.editor)
-        .navigationBarBackButtonHidden(selecting)
-        .onAppear { if model.selectedMailbox != .lane(laneId) { model.selectedMailbox = .lane(laneId) } }
-        .selectionFollows(model, selecting: $selecting, picked: $picked)
-        .toolbar {
-            if selecting {
-                ToolbarItem(placement: .topBarLeading) { Button("Cancel") { selecting = false; picked = [] } }
-                ToolbarItem(placement: .principal) {
-                    Text(picked.isEmpty ? "Select Messages" : "\(picked.count) Selected").scaledFont(17, weight: .semibold)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    let all = !model.rows.isEmpty && model.rows.allSatisfy { picked.contains($0.id) }
-                    Button(all ? "Deselect All" : "Select All") { picked = all ? [] : Set(model.rows.map(\.id)) }
-                }
-            } else if model.clears(.lane(laneId)) {
-                ToolbarItem(placement: .topBarTrailing) {
-                // Bound to this stack's lane, whatever ⌘K selected meanwhile.
-                Button { model.clearList(.lane(laneId)) } label: {
-                    Text(model.rows.isEmpty ? "Delete" : "Delete \(model.clearCount(.lane(laneId)))").scaledFont(15, weight: .semibold).foregroundStyle(Theme.ink)
-                        .padding(.horizontal, 16).padding(.vertical, 6).frame(minHeight: 36)
-                        .background(Theme.fill, in: Capsule())
-                        .frame(minHeight: 44).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(model.rows.isEmpty)
-                }
-            }
-        }
     }
 }
 

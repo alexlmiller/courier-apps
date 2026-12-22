@@ -13,20 +13,29 @@ struct SelectionHeader: View {
 
     var body: some View {
         HStack {
-            Button("Cancel", action: finish).lineLimit(1).fixedSize()
+            Button("Cancel") {
+                Haptics.selection()
+                finish()
+            }
+            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+            .lineLimit(1).fixedSize()
             Spacer(minLength: 8)
             Text(picked.isEmpty ? "Select Messages" : "\(picked.count) Selected")
                 .scaledFont(17, weight: .semibold).foregroundStyle(Theme.ink)
                 .lineLimit(1).minimumScaleFactor(0.75).allowsTightening(true)
             Spacer(minLength: 8)
             Button(all ? "Deselect All" : "Select All") {
+                Haptics.selection()
                 picked = all ? [] : Set(model.rows.map(\.id))
             }
+            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+            .contentShape(Rectangle())
             .lineLimit(1).fixedSize()
         }
         .scaledFont(17)
         .tint(Theme.ink)
-        .padding(.horizontal, 20).frame(minHeight: 44)
+        .padding(.horizontal, 16).frame(minHeight: 44)
     }
 }
 
@@ -36,91 +45,149 @@ struct SelectionBar: View {
     @Environment(AppState.self) private var app
     let model: AccountModel
     @Binding var picked: Set<String>
+    var onAction: () -> Void = {}
     let finish: () -> Void
 
     var body: some View {
         // In list order, so Undo brings them back as they were.
         let ids = model.rows.map(\.id).filter(picked.contains)
-        let actions = HStack(spacing: 0) {
-            if model.offers(.done) { button(.done, ids) } else if model.offers(.inbox) { button(.inbox, ids) }
-            else if model.offers(.notSpam) { button(.notSpam, ids) }
-            if model.offers(.trash) { button(.trash, ids) }
-            button(.read, ids)
-            button(.star, ids)
-            if model.canSnooze && (model.offersDone || !model.snoozable(ids).isEmpty) {
-                Button { model.requestReminder(ids) { finish() } } label: {
-                    label("Remind", RowAction.remind.icon())
-                }
-                .accessibilityLabel(RowAction.remind.title())
-            }
-            if model.learnsTriage {
-                let moves = model.bulkLaneMoves()
-                if !moves.isEmpty {
-                    Menu {
-                        ForEach(moves) { m in
-                            Button(m.title) {
-                                model.teachBulk(m, threadIds: ids)
-                                finish()
-                            }
-                        }
-                    } label: { label("Split", "tray.and.arrow.down") }
-                }
-            }
-            // Only when it would hold something: Spam, or a quick action.
-            if model.offers(.spam) || model.quickActions.contains(where: { $0.isRunnable && (!$0.review || ids.count == 1) }) {
-            Menu {
-                // A quick action that opens the composer runs on one conversation at a time.
-                let quick = model.quickActions.filter { $0.isRunnable && (!$0.review || ids.count == 1) }
-                // As the menu opens: what the rows show, which the actions are checked against.
-                let expected = model.shownSourceIds(ids, reading: false)
-                if !quick.isEmpty {
-                    Section {
-                        ForEach(quick) { q in
-                            Button {
-                                app.run(q, on: ids, in: model, expected: expected)
-                                finish()
-                            } label: { Label(q.name, systemImage: q.icon) }
-                        }
-                    }
-                }
-                if model.offers(.spam) {
-                    Section {
-                    Button(role: .destructive) { app.perform(.spam, on: ids, in: model); finish() } label: {
-                        Label("Mark as Spam", systemImage: RowAction.spam.icon())
-                    }
-                    }
-                }
-            } label: { label("More", "ellipsis") }
-            }
-        }
-        .disabled(ids.isEmpty)
-        .padding(.horizontal, 6)
-        .modifier(FloatingPill())
-
-        // Seven actions fit the narrow Duo column if the side margins give way first.
         ViewThatFits(in: .horizontal) {
-            actions.padding(.horizontal, 16)
-            actions
+            actionRow(ids: ids, compact: false).padding(.horizontal, 16)
+            actionRow(ids: ids, compact: false).padding(.horizontal, 6)
+            actionRow(ids: ids, compact: true).padding(.horizontal, 6)
         }
         .padding(.bottom, 8)
     }
 
-    private func button(_ action: RowAction, _ ids: [String]) -> some View {
-        let marks = model.marks(action, ids)
-        return Button {
-            app.perform(action, on: ids, in: model, expected: model.shownSourceIds(ids, reading: false))
-            finish()
-        } label: { label(action.title(marks: marks), action.icon(marks: marks)) }
+    private func actionRow(ids: [String], compact: Bool) -> some View {
+        let moves = model.learnsTriage ? model.bulkLaneMoves() : []
+        let quick = model.quickActions.filter { $0.isRunnable && (!$0.review || ids.count == 1) }
+        let showInlineSplit = !compact && !moves.isEmpty
+        let showMore = model.offers(.spam) || !quick.isEmpty || (compact && !moves.isEmpty)
+        let isSnoozedView = model.selectedMailbox == .role("snoozed")
+
+        return HStack(spacing: 0) {
+            if isSnoozedView {
+                Button {
+                    Haptics.light()
+                    onAction()
+                    model.unsnooze(ids)
+                    finish()
+                } label: {
+                    label("Unsnooze", "bell.slash", compact: compact)
+                }
+                .accessibilityLabel("Unsnooze")
+            } else if model.offers(.done) {
+                button(.done, ids, compact: compact)
+            } else if model.offers(.inbox) {
+                button(.inbox, ids, compact: compact)
+            } else if model.offers(.notSpam) {
+                button(.notSpam, ids, compact: compact)
+            }
+            if model.offers(.trash) { button(.trash, ids, compact: compact) }
+            button(.read, ids, compact: compact)
+            button(.star, ids, compact: compact)
+            if !isSnoozedView, model.canSnooze && (model.offersDone || !model.snoozable(ids).isEmpty) {
+                Button {
+                    Haptics.light()
+                    onAction()
+                    model.requestReminder(ids) { finish() }
+                } label: {
+                    label("Remind", RowAction.remind.icon(), compact: compact)
+                }
+                .accessibilityLabel(RowAction.remind.title())
+            }
+            if showInlineSplit {
+                Menu {
+                    ForEach(moves) { m in
+                        Button(m.title) {
+                            Haptics.medium()
+                            onAction()
+                            model.teachBulk(m, threadIds: ids)
+                            finish()
+                        }
+                    }
+                } label: { label("Split", "tray.and.arrow.down", compact: compact) }
+                .accessibilityLabel("Move to Split")
+            }
+            if showMore {
+                Menu {
+                    let expected = model.shownSourceIds(ids, reading: false)
+                    if compact && !moves.isEmpty {
+                        Menu("Move to Split") {
+                            ForEach(moves) { m in
+                                Button(m.title) {
+                                    Haptics.medium()
+                                    onAction()
+                                    model.teachBulk(m, threadIds: ids)
+                                    finish()
+                                }
+                            }
+                        }
+                    }
+                    if !quick.isEmpty {
+                        Section {
+                            ForEach(quick) { q in
+                                Button {
+                                    Haptics.light()
+                                    onAction()
+                                    app.run(q, on: ids, in: model, expected: expected)
+                                    finish()
+                                } label: { Label(q.name, systemImage: q.icon) }
+                            }
+                        }
+                    }
+                    if model.offers(.spam) {
+                        Section {
+                            Button(role: .destructive) {
+                                Haptics.rigid()
+                                onAction()
+                                app.perform(.spam, on: ids, in: model)
+                                finish()
+                            } label: {
+                                Label("Mark as Spam", systemImage: RowAction.spam.icon())
+                            }
+                        }
+                    }
+                } label: { label("More", "ellipsis", compact: compact) }
+                .accessibilityLabel("More")
+            }
+        }
+        .disabled(ids.isEmpty)
+        .opacity(ids.isEmpty ? 0.45 : 1)
+        .padding(.horizontal, compact ? 4 : 6)
+        .modifier(FloatingPill())
     }
 
-    private func label(_ title: String, _ icon: String) -> some View {
-        // Every icon in the same box, so the titles under them share one line whatever each symbol's height.
-        VStack(spacing: 3) {
-            Image(systemName: icon).scaledFont(18, weight: .medium).frame(minHeight: 24)
-            Text(title).scaledFont(11, weight: .medium).lineLimit(1).minimumScaleFactor(0.8)
+    private func button(_ action: RowAction, _ ids: [String], compact: Bool) -> some View {
+        let marks = model.marks(action, ids)
+        let title = action.title(marks: marks)
+        return Button {
+            Haptics.perform(action)
+            onAction()
+            app.perform(action, on: ids, in: model, expected: model.shownSourceIds(ids, reading: false))
+            finish()
+        } label: {
+            label(title, action.icon(marks: marks), compact: compact)
+        }
+        .accessibilityLabel(title)
+    }
+
+    private func label(_ title: String, _ icon: String, compact: Bool) -> some View {
+        Group {
+            if compact {
+                Image(systemName: icon).scaledFont(18, weight: .medium)
+                    .frame(minWidth: 44, maxWidth: .infinity, minHeight: 48)
+            } else {
+                // Every icon in the same box, so the titles under them share one line whatever each symbol's height.
+                VStack(spacing: 3) {
+                    Image(systemName: icon).scaledFont(18, weight: .medium).frame(minHeight: 24)
+                    Text(title).scaledFont(11, weight: .medium).lineLimit(1).minimumScaleFactor(0.75)
+                }
+                .frame(minWidth: 44, maxWidth: .infinity, minHeight: 56)
+            }
         }
         .foregroundStyle(Theme.ink)
-        .frame(minWidth: 44, maxWidth: .infinity, minHeight: 56)
         .contentShape(Rectangle())
     }
 }

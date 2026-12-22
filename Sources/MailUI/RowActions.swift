@@ -74,13 +74,13 @@ public enum RowAction: Hashable, Sendable {
     /// A swipe's color.
     public var tint: Color {
         switch self {
-        case .done: Theme.good
-        case .trash: Theme.danger
-        case .read: Theme.accent
-        case .star: Theme.star
-        case .remind: Theme.accent
+        case .done: Theme.swipeArchive
+        case .trash: Theme.swipeDelete
+        case .read: Theme.swipeRead
+        case .star: Theme.swipeStar
+        case .remind: Theme.swipeSnooze
         case .spam: Theme.secondary
-        case .notSpam: Theme.accent
+        case .notSpam: Theme.swipeArchive
         case .inbox: Theme.accent
         case .quick: Theme.label
         }
@@ -187,15 +187,15 @@ extension AppState {
     /// Reply to a thread that need not be open, such as a held row, answering `messageId` (the message the row
     /// shows) or else its newest. A reply already started to that message comes back. The composer opens only if no
     /// other opened while the message was fetched; else nothing is kept, since nothing was typed in it.
-    public func reply(to threadId: String, messageId: String? = nil, in account: AccountModel? = nil) {
+    public func reply(to threadId: String, all: Bool = false, messageId: String? = nil, in account: AccountModel? = nil) {
         guard let model = account ?? current else { return }
         if let started = model.drafts.first(where: { d in
-            if let messageId { return d.replyOf == messageId && d.replyAll != true }
-            return model.repliedThread(d) == threadId
+            if let messageId { return d.replyOf == messageId && (d.replyAll ?? false) == all }
+            return model.repliedThread(d) == threadId && (d.replyAll ?? false) == all
         }) { return edit(started, in: model) }
         let opens = composerOpens, request = requestComposer()
         Task {
-            if let d = await model.replyDraft(threadId: threadId, messageId: messageId), composerOpens == opens,
+            if let d = await model.replyDraft(threadId: threadId, all: all, messageId: messageId), composerOpens == opens,
                composerRequests == request { edit(d, in: model) }
         }
     }

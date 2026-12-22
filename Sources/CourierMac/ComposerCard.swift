@@ -30,8 +30,17 @@ struct ComposerCard: View {
     @State private var toFocus = 0
     @State private var ccFocus = 0
     @State private var bccFocus = 0
+    @State private var activeRecipientField: ComposerSession.AddressField?
+    @State private var editingReplySubject = false
     @State private var pickingFiles = false
+    @State private var isDropTargeted = false
     @State private var askingToKeep = false
+    @State private var schedulingPopover = false
+    @State private var scheduleInput = ""
+    @State private var remindPopover = false
+    @State private var remindInput = ""
+    @State private var pendingMissingAttachmentSend: (done: Bool?, sendAt: Date?)?
+    let onMinimize: () -> Void
     let onClose: () -> Void
 
     enum Field: Hashable { case subject }
@@ -41,12 +50,14 @@ struct ComposerCard: View {
     /// The tallest the text may grow: less in a short window, so the floating card keeps its header on screen.
     var editorMax: CGFloat = 320
 
-    init(model: AccountModel, draft: Draft, inline: Bool = false, editorMax: CGFloat = 320, onClose: @escaping () -> Void) {
+    init(model: AccountModel, draft: Draft, inline: Bool = false, editorMax: CGFloat = 320,
+         onMinimize: @escaping () -> Void = {}, onClose: @escaping () -> Void) {
         self.inline = inline
         self.editorMax = editorMax
         _session = State(initialValue: ComposerSession(model: model, draft: draft, chips: true, foldQuote: true))
         _showCc = State(initialValue: !draft.cc.isEmpty)
         _showBcc = State(initialValue: !(draft.bcc ?? []).isEmpty)
+        self.onMinimize = onMinimize
         self.onClose = onClose
     }
 
@@ -62,25 +73,55 @@ struct ComposerCard: View {
             Rectangle().fill(Theme.cardRule).frame(height: 1)
             editor
             DraftAttachmentChips(session: session).padding(.horizontal, 20).padding(.top, 6)
+            scheduleAndReminderChips
+            if let warning = session.attachmentWarning {
+                Text(warning).font(.system(size: 11.5)).foregroundStyle(Theme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 20).padding(.top, 4)
+            }
             if let error = session.model.lastError {
                 Text(error).font(.system(size: 12)).foregroundStyle(Theme.danger)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 20).padding(.top, 4)
+            }
+            if askingToKeep {
+                closeConfirmStrip
             }
             footer
         }
         .frame(width: inline ? nil : Self.width)
         .frame(maxWidth: inline ? .infinity : nil)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Metrics.cardRadius))
-        .overlay(RoundedRectangle(cornerRadius: Metrics.cardRadius).strokeBorder(inline ? Theme.edge : Theme.raisedEdge))
-        .shadow(color: .black.opacity(inline ? 0.06 : 0.18), radius: inline ? 10 : 15, y: inline ? 6 : 8)
-        .confirmationDialog("Save this draft?", isPresented: $askingToKeep) {
-            Button("Save Draft") { onClose() }
-            Button("Delete Draft", role: .destructive) {
-                session.discard()
-                onClose()
+        .overlay(
+            RoundedRectangle(cornerRadius: Metrics.cardRadius)
+                .strokeBorder(isDropTargeted ? Theme.accent : (inline ? Theme.edge : Theme.raisedEdge),
+                              style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: isDropTargeted ? [6, 4] : []))
+        )
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: Metrics.cardRadius)
+                    .fill(Theme.accent.opacity(0.06))
+                    .allowsHitTesting(false)
             }
-            Button("Cancel", role: .cancel) {}
+        }
+        .shadow(color: .black.opacity(inline ? 0.06 : 0.18), radius: inline ? 10 : 15, y: inline ? 6 : 8)
+        .alert("Did you forget an attachment?", isPresented: Binding(
+            get: { pendingMissingAttachmentSend != nil },
+            set: { if !$0 { pendingMissingAttachmentSend = nil } }
+        )) {
+            Button("Attach File") {
+                pendingMissingAttachmentSend = nil
+                pickingFiles = true
+            }
+            Button("Send Anyway") {
+                if let pending = pendingMissingAttachmentSend {
+                    pendingMissingAttachmentSend = nil
+                    app.send(session, done: pending.done, sendAt: pending.sendAt)
+                }
+            }
+            Button("Cancel", role: .cancel) { pendingMissingAttachmentSend = nil }
+        } message: {
+            Text("Your message mentions an attachment, but no files are attached.")
         }
         .onAppear {
             app.composerSession = session
@@ -90,13 +131,13 @@ struct ComposerCard: View {
         }
         .onDisappear {
             if app.composerSession === session { app.composerSession = nil }
-            session.close()
+            if !app.composerMinimized { session.close() } else { session.flush() }
         }
         .onChange(of: app.composerFocus) { editorFocus += 1 }
         .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { session.attach(urls: urls) }
         }
-        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             for provider in providers {
                 _ = provider.loadObject(ofClass: URL.self) { url, _ in
                     guard let url else { return }
@@ -110,12 +151,78 @@ struct ComposerCard: View {
     // MARK: Parts
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
             Spacer(minLength: 12)
+            Button(action: onMinimize) {
+                Image(systemName: "minus").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary)
+                    .frame(width: 18, height: 18).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Minimize draft")
+            .accessibilityLabel("Minimize draft")
             closeButton
         }
         .padding(.horizontal, 16).padding(.vertical, 12)
+    }
+
+    private var closeConfirmStrip: some View {
+        HStack(spacing: 8) {
+            Text("Save changes?").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.ink)
+            Spacer(minLength: 4)
+            Button("Save Draft") { askingToKeep = false; onClose() }
+                .buttonStyle(OutlineButtonStyle()).controlSize(.small)
+            if !inline {
+                Button("Minimize") { askingToKeep = false; onMinimize() }
+                    .buttonStyle(OutlineButtonStyle()).controlSize(.small)
+            }
+            Button("Discard") {
+                askingToKeep = false
+                session.discard()
+                onClose()
+            }
+            .buttonStyle(.plain).font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.danger)
+            .padding(.horizontal, 6)
+            Button("Keep Editing") { askingToKeep = false }
+                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+        }
+        .padding(.horizontal, inline ? 14 : 16).padding(.vertical, 7)
+        .background(Theme.fill)
+        .overlay(alignment: .top) { Rectangle().fill(Theme.cardRule).frame(height: 1) }
+    }
+
+    @ViewBuilder private var scheduleAndReminderChips: some View {
+        if session.scheduledSendAt != nil || session.remindIfNoReply != nil {
+            HStack(spacing: 8) {
+                if let sendAt = session.scheduledSendAt {
+                    HStack(spacing: 5) {
+                        Image(systemName: "clock").font(.system(size: 11)).foregroundStyle(Theme.accent)
+                        Text("Send \(RowDate.when(sendAt))").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.ink)
+                        Button { session.scheduledSendAt = nil } label: {
+                            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear scheduled send")
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 3)
+                    .background(Theme.accent.opacity(0.1), in: Capsule())
+                }
+                if let remindAt = session.remindIfNoReply {
+                    HStack(spacing: 5) {
+                        Image(systemName: "bell").font(.system(size: 11)).foregroundStyle(Theme.warning)
+                        Text("Remind if no reply · \(RowDate.when(remindAt))").font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.ink)
+                        Button { session.remindIfNoReply = nil } label: {
+                            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear follow-up reminder")
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 3)
+                    .background(Theme.warning.opacity(0.12), in: Capsule())
+                }
+            }
+            .padding(.horizontal, inline ? 14 : 16).padding(.top, 6)
+        }
     }
 
     private var fields: some View {
@@ -127,14 +234,23 @@ struct ComposerCard: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         RecipientField(chips: $s.toChips, text: $s.toText, focus: toFocus,
                                        commit: { s.commit(.to) }, changed: s.changed,
+                                       onFocus: { activeRecipientField = .to },
                                        step: { stepSuggestion($0, .to) }, take: { takeSuggestion(.to) })
                         if !showCc {
-                            Button("Cc") { showCc = true; ccFocus += 1 }
+                            Button("Cc") { showCc = true; activeRecipientField = .cc; ccFocus += 1 }
                                 .buttonStyle(.plain).foregroundStyle(Theme.secondary)
                         }
                         if !showBcc {
-                            Button("Bcc") { showBcc = true; bccFocus += 1 }
+                            Button("Bcc") { showBcc = true; activeRecipientField = .bcc; bccFocus += 1 }
                                 .buttonStyle(.plain).foregroundStyle(Theme.secondary)
+                        }
+                        if s.isReply && !editingReplySubject {
+                            Button("Subject") {
+                                editingReplySubject = true
+                                DispatchQueue.main.async { field = .subject }
+                            }
+                            .buttonStyle(.plain).foregroundStyle(Theme.secondary)
+                            .help("Edit reply subject")
                         }
                         // Inline, with no title bar: closing sits at the end of the first row.
                         if inline { closeButton }
@@ -145,6 +261,7 @@ struct ComposerCard: View {
                         label("Cc")
                         RecipientField(chips: $s.ccChips, text: $s.ccText, focus: ccFocus,
                                        commit: { s.commit(.cc) }, changed: s.changed,
+                                       onFocus: { activeRecipientField = .cc },
                                        step: { stepSuggestion($0, .cc) }, take: { takeSuggestion(.cc) })
                     }
                 }
@@ -153,10 +270,11 @@ struct ComposerCard: View {
                         label("Bcc")
                         RecipientField(chips: $s.bccChips, text: $s.bccText, focus: bccFocus,
                                        commit: { s.commit(.bcc) }, changed: s.changed,
+                                       onFocus: { activeRecipientField = .bcc },
                                        step: { stepSuggestion($0, .bcc) }, take: { takeSuggestion(.bcc) })
                     }
                 }
-                if !s.isReply {
+                if !s.isReply || editingReplySubject {
                     GridRow {
                         label("Subject")
                         TextField("", text: $s.subject)
@@ -174,42 +292,63 @@ struct ComposerCard: View {
             .font(.system(size: 13))
             .foregroundStyle(Theme.ink)
             .padding(.horizontal, inline ? 14 : 16).padding(.vertical, 10)
-            .onChange(of: s.toText + "\n" + s.ccText + "\n" + s.bccText) { suggestion = nil }
-            // Autocomplete suggestions for whichever recipient field currently has typed text.
-            if let activeField: ComposerSession.AddressField = !s.toText.isEmpty ? .to : (!s.ccText.isEmpty ? .cc : (!s.bccText.isEmpty ? .bcc : nil)) {
-                let matches = s.recipientSuggestions(for: activeField)
-                if !matches.isEmpty {
-                    RecipientSuggestionsView(suggestions: matches, highlighted: suggestion) { addr in
-                        s.pickRecipient(addr, for: activeField, asChip: true)
-                        suggestion = nil
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 6)
+            .onChange(of: s.toText) { activeRecipientField = .to; refreshAutocomplete(.to) }
+            .onChange(of: s.ccText) { activeRecipientField = .cc; refreshAutocomplete(.cc) }
+            .onChange(of: s.bccText) { activeRecipientField = .bcc; refreshAutocomplete(.bcc) }
+            .onChange(of: activeRecipientField) { _, next in refreshAutocomplete(next) }
+            .onChange(of: s.cachedSuggestions) { _, next in
+                suggestion = next.isEmpty ? nil : 0
+            }
+            // Autocomplete suggestions for whichever recipient field is actively focused.
+            if let active = resolvedActiveRecipientField,
+               s.cachedSuggestionsField == active,
+               !s.cachedSuggestions.isEmpty {
+                RecipientSuggestionsView(suggestions: s.cachedSuggestions, highlighted: suggestion) { addr in
+                    s.pickRecipient(addr, for: active, asChip: true)
+                    suggestion = nil
+                    s.refreshSuggestions(for: active)
                 }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 6)
             }
         }
     }
 
+    private var resolvedActiveRecipientField: ComposerSession.AddressField? {
+        if let f = activeRecipientField, !session.activeToken(for: f).isEmpty { return f }
+        if !session.toText.isEmpty { return .to }
+        if !session.ccText.isEmpty { return .cc }
+        if !session.bccText.isEmpty { return .bcc }
+        return nil
+    }
+
+    private func refreshAutocomplete(_ field: ComposerSession.AddressField?) {
+        session.refreshSuggestions(for: field)
+    }
+
     /// ↑ and ↓ in a recipient field move through its suggestions; false when there are none, so the key goes on.
     private func stepSuggestion(_ by: Int, _ field: ComposerSession.AddressField) -> Bool {
-        let n = session.recipientSuggestions(for: field).count
+        let matches = session.cachedSuggestionsField == field ? session.cachedSuggestions : session.recipientSuggestions(for: field)
+        let n = matches.count
         guard n > 0 else { suggestion = nil; return false }
         suggestion = suggestion.map { min(max($0 + by, 0), n - 1) } ?? (by > 0 ? 0 : n - 1)
         return true
     }
 
-    /// Return or Tab takes the suggestion moved to; false when none is, so the key does what it did.
+    /// Return or Tab takes the top/highlighted suggestion; false when none exist, so the key does what it did.
     private func takeSuggestion(_ field: ComposerSession.AddressField) -> Bool {
-        let matches = session.recipientSuggestions(for: field)
-        guard let i = suggestion, matches.indices.contains(i) else { suggestion = nil; return false }
-        session.pickRecipient(matches[i], for: field, asChip: true)
+        let matches = session.cachedSuggestionsField == field ? session.cachedSuggestions : session.recipientSuggestions(for: field)
+        guard !matches.isEmpty else { suggestion = nil; return false }
+        let idx = suggestion.flatMap { matches.indices.contains($0) ? $0 : nil } ?? 0
+        session.pickRecipient(matches[idx], for: field, asChip: true)
         suggestion = nil
+        session.refreshSuggestions(for: field)
         return true
     }
 
     /// The artboard's 44 pt label column, wider when it has to fit "Subject".
     private func label(_ text: String) -> some View {
-        Text(text).foregroundStyle(Theme.secondary).frame(width: session.isReply ? 44 : 60, alignment: .leading)
+        Text(text).foregroundStyle(Theme.secondary).frame(width: (session.isReply && !editingReplySubject) ? 44 : 60, alignment: .leading)
     }
 
     @ViewBuilder private var from: some View {
@@ -240,7 +379,10 @@ struct ComposerCard: View {
         return VStack(alignment: .leading, spacing: 8) {
             MailTextView(text: $s.text, format: $s.format, links: $s.links, height: $editorHeight, state: $formatState,
                          selection: $selection, caret: $caret, focus: editorFocus, editable: !s.sending, handle: editorHandle,
-                         onLink: { linking = true }, onChange: s.changed)
+                         onLink: { linking = true },
+                         onPasteFiles: { s.attach(urls: $0) },
+                         onPasteImage: { data, name in s.attach(data: data, name: name, contentType: "image/png") },
+                         onChange: s.changed)
                 .frame(height: min(max(editorHeight, min(120, editorMax)), editorMax))
                 .overlay(alignment: .topLeading) { formatBar }
                 .popover(isPresented: $linking, attachmentAnchor: .rect(.rect(caret)), arrowEdge: .bottom) {
@@ -267,7 +409,7 @@ struct ComposerCard: View {
     @ViewBuilder private var formatBar: some View {
         if let r = selection, !session.sending, !linking {
             GeometryReader { g in
-                let width: CGFloat = 330
+                let width: CGFloat = 388
                 let above = r.minY - FormatBar.height - 6
                 let y = above >= -48 ? above : r.maxY + 6
                 let x = min(max(r.minX - 40, -8), g.size.width - width + 8)
@@ -292,32 +434,78 @@ struct ComposerCard: View {
         })
     }
 
-    /// The primary send action, plain Send when available separately, then attach and discard.
+    /// The primary send action (with chevron menu for Send Later), plain Send when available separately, remind, attach and discard.
     private var footer: some View {
         HStack(spacing: 8) {
             if !session.model.access.canSend {
                 Text("Draft only").foregroundStyle(Theme.secondary)
             } else {
-                Button { app.send(session) } label: {
-                    HStack(spacing: 8) {
-                        Text(session.sending ? "Sending…" : session.primarySendLabel)
-                        ButtonKey("⌘↩", dark: true)
+                HStack(spacing: 1) {
+                    Button { attemptSend(done: nil, sendAt: session.scheduledSendAt) } label: {
+                        HStack(spacing: 8) {
+                            Text(session.sending ? "Sending…" : (session.scheduledSendAt != nil ? "Schedule" : session.primarySendLabel))
+                            ButtonKey("⌘↩", dark: true)
+                        }
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .help((session.scheduledSendAt != nil ? "Schedule send" : session.primarySendLabel) + "  ⌘↩")
+                    if !session.model.context.isSample {
+                        Menu {
+                            Button("Send now") { attemptSend(done: false, sendAt: nil) }
+                            if session.thread != nil {
+                                Button(session.model.sendDoneLabel) { attemptSend(done: true, sendAt: nil) }
+                            }
+                            Divider()
+                            Button("Send later…") {
+                                scheduleInput = ""
+                                schedulingPopover = true
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Theme.ground)
+                                .frame(width: 24, height: 30)
+                                .background(Theme.ink, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("Send options")
+                        .accessibilityLabel("Send options")
+                        .popover(isPresented: $schedulingPopover, arrowEdge: .top) {
+                            scheduleLaterPopover.preferredColorScheme(scheme)
+                        }
                     }
                 }
-                .buttonStyle(PrimaryButtonStyle())
-                .help(session.primarySendLabel + "  ⌘↩")
-                if session.thread != nil {
-                    Button("Send") { app.send(session, done: false) }
+                if session.thread != nil && session.scheduledSendAt == nil {
+                    Button("Send") { attemptSend(done: false, sendAt: nil) }
                         .buttonStyle(OutlineButtonStyle())
                         .help("Send and keep in inbox  ⌘⇧↩")
                         .accessibilityLabel(spokenLabel("Send and keep in inbox  ⌘⇧↩"))
                 }
             }
             Spacer(minLength: 8)
+            if session.model.canSnooze {
+                Button {
+                    remindInput = ""
+                    remindPopover = true
+                } label: {
+                    Image(systemName: session.remindIfNoReply != nil ? "bell.fill" : "bell")
+                        .font(.system(size: 13))
+                        .foregroundStyle(session.remindIfNoReply != nil ? Theme.warning : Theme.secondary)
+                        .frame(width: 28, height: 28).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Remind me if no reply")
+                .accessibilityLabel("Remind me if no reply")
+                .popover(isPresented: $remindPopover, arrowEdge: .top) {
+                    remindIfNoReplyPopover.preferredColorScheme(scheme)
+                }
+            }
             if session.model.tracksOpens {
                 Button { session.tracks.toggle() } label: {
-                    Image(systemName: session.tracks ? "checkmark.circle.fill" : "checkmark.circle")
-                        .font(.system(size: 13)).foregroundStyle(session.tracks ? Theme.ink : Theme.tertiary)
+                    Image(systemName: session.tracks ? "eye.fill" : "eye.slash")
+                        .font(.system(size: 13)).foregroundStyle(session.tracks ? Theme.accent : Theme.tertiary)
                         .frame(width: 28, height: 28).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -333,8 +521,9 @@ struct ComposerCard: View {
                 }
             }
             .buttonStyle(.plain)
+            .keyboardShortcut("a", modifiers: [.command, .shift])
             .disabled(session.model.context.isSample || session.uploadingAttachment)
-            .help("Attach files").accessibilityLabel(spokenLabel("Attach files"))
+            .help("Attach files  ⌘⇧A").accessibilityLabel(spokenLabel("Attach files  ⌘⇧A"))
             Button {
                 session.discard()
                 onClose()
@@ -350,10 +539,115 @@ struct ComposerCard: View {
         .padding(.leading, inline ? 14 : 16).padding(.trailing, 10).padding(.top, 8).padding(.bottom, 10)
     }
 
+    private func attemptSend(done: Bool?, sendAt: Date?) {
+        if session.mentionsMissingAttachment {
+            pendingMissingAttachmentSend = (done, sendAt)
+            return
+        }
+        app.send(session, done: done, sendAt: sendAt)
+    }
+
+    private var scheduleLaterPopover: some View {
+        let now = Date()
+        let presets: [(String, Date)] = [
+            SnoozeTime.laterToday.date(after: now).map { ("Later today", $0) },
+            SnoozeTime.tomorrow.date(after: now).map { ("Tomorrow morning", $0) },
+            SnoozeTime.nextWeek.date(after: now).map { ("Next Monday", $0) },
+        ].compactMap { $0 }
+        let parsed = TimeText.reminder(scheduleInput, now: now)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Send later").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.ink)
+            ForEach(presets, id: \.0) { label, when in
+                Button {
+                    session.scheduledSendAt = when
+                    schedulingPopover = false
+                    attemptSend(done: nil, sendAt: when)
+                } label: {
+                    HStack {
+                        Text(label).foregroundStyle(Theme.ink)
+                        Spacer()
+                        Text(RowDate.when(when)).font(.caption).foregroundStyle(Theme.secondary)
+                    }
+                    .padding(.vertical, 4).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Divider()
+            TextField("e.g. tomorrow 9am, Fri 2pm", text: $scheduleInput)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    guard let when = parsed else { return }
+                    session.scheduledSendAt = when
+                    schedulingPopover = false
+                    attemptSend(done: nil, sendAt: when)
+                }
+            if let when = parsed {
+                Button("Schedule for \(RowDate.when(when))") {
+                    session.scheduledSendAt = when
+                    schedulingPopover = false
+                    attemptSend(done: nil, sendAt: when)
+                }
+                .buttonStyle(PrimaryButtonStyle())
+            }
+        }
+        .padding(14)
+        .frame(width: 260)
+    }
+
+    private var remindIfNoReplyPopover: some View {
+        let now = Date()
+        let parsed = TimeText.reminder(remindInput, now: now)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Remind if no reply").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.ink)
+            ForEach(ReminderTime.allCases, id: \.self) { preset in
+                let when = preset.date(after: now)
+                Button {
+                    session.remindIfNoReply = when
+                    remindPopover = false
+                } label: {
+                    HStack {
+                        Text(preset.title).foregroundStyle(Theme.ink)
+                        Spacer()
+                        Text(RowDate.when(when)).font(.caption).foregroundStyle(Theme.secondary)
+                    }
+                    .padding(.vertical, 4).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            Divider()
+            TextField("e.g. in 3 days, Mon 9am", text: $remindInput)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    guard let when = parsed else { return }
+                    session.remindIfNoReply = when
+                    remindPopover = false
+                }
+            HStack {
+                if session.remindIfNoReply != nil {
+                    Button("Clear") {
+                        session.remindIfNoReply = nil
+                        remindPopover = false
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Theme.danger)
+                }
+                Spacer()
+                if let when = parsed {
+                    Button("Set") {
+                        session.remindIfNoReply = when
+                        remindPopover = false
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 260)
+    }
+
     // MARK: Behavior
 
-    /// Close and Esc: an untouched draft closes and is kept as it was (a new one, not at all); one with something
-    /// typed asks Save Draft or Delete Draft.
+    /// Close and Esc: an untouched draft closes immediately; one with edits opens the inline confirmation bar,
+    /// and pressing Esc a second time saves and closes so the user is never trapped.
     private var closeButton: some View {
         Button(action: requestClose) {
             Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary)
@@ -366,6 +660,11 @@ struct ComposerCard: View {
     }
 
     private func requestClose() {
+        if askingToKeep {
+            askingToKeep = false
+            onClose()
+            return
+        }
         if session.edited, !session.sending { askingToKeep = true } else { onClose() }
     }
 
@@ -407,6 +706,7 @@ struct RecipientField: View {
     var focus: Int
     let commit: () -> Void
     let changed: () -> Void
+    var onFocus: () -> Void = {}
     /// ↑ and ↓ through the suggestions, and Return or Tab to take one; each returns whether it used the key.
     var step: (Int) -> Bool = { _ in false }
     var take: () -> Bool = { false }
@@ -415,7 +715,7 @@ struct RecipientField: View {
     var body: some View {
         Flow(spacing: 6, lineSpacing: 6) {
             ForEach(Array(chips.enumerated()), id: \.offset) { i, a in chip(a, at: i) }
-            AddressInput(text: $text, focus: focus, step: step, take: take) {
+            AddressInput(text: $text, focus: focus, onFocus: onFocus, step: step, take: take) {
                 if AddressList.endsAddress(text) { commit() } else { changed() }
             } removeLast: {
                 guard !chips.isEmpty else { return }
@@ -430,18 +730,21 @@ struct RecipientField: View {
     private func chip(_ a: EmailAddress, at i: Int) -> some View {
         HStack(spacing: 4) {
             Text(a.displayName).lineLimit(1)
-            if hovered == i {
-                Button {
-                    chips.remove(at: i)
-                    hovered = nil
-                    changed()
-                } label: {
-                    Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.secondary)
-                }
-                .buttonStyle(.plain)
+            Button {
+                chips.remove(at: i)
+                hovered = nil
+                changed()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(Theme.secondary)
+                    .frame(width: 10, height: 10)
             }
+            .buttonStyle(.plain)
+            .opacity(hovered == i ? 1 : 0.28)
+            .accessibilityLabel("Remove \(a.displayName)")
         }
-        .padding(.horizontal, 9).padding(.vertical, 2)
+        .padding(.leading, 9).padding(.trailing, 6).padding(.vertical, 2)
         .overlay(Capsule().strokeBorder(a.email.contains("@") ? Theme.chipEdge : Theme.danger, lineWidth: 1))
         .help(a.email)
         .onHover { inside in
@@ -455,6 +758,7 @@ struct RecipientField: View {
 struct AddressInput: NSViewRepresentable {
     @Binding var text: String
     var focus: Int
+    var onFocus: () -> Void = {}
     var step: (Int) -> Bool = { _ in false }
     var take: () -> Bool = { false }
     var edited: () -> Void
@@ -495,8 +799,13 @@ struct AddressInput: NSViewRepresentable {
 
         init(_ parent: AddressInput) { self.parent = parent }
 
+        func controlTextDidBeginEditing(_ note: Notification) {
+            parent.onFocus()
+        }
+
         func controlTextDidChange(_ note: Notification) {
             guard let field = note.object as? NSTextField else { return }
+            parent.onFocus()
             parent.text = field.stringValue
             parent.edited()
         }
@@ -602,6 +911,8 @@ struct MailTextView: NSViewRepresentable {
     var editable: Bool
     let handle: EditorHandle
     var onLink: () -> Void
+    var onPasteFiles: (([URL]) -> Void)?
+    var onPasteImage: ((Data, String) -> Void)?
     var onChange: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -646,6 +957,8 @@ struct MailTextView: NSViewRepresentable {
     private func wire(_ view: RichTextView, _ c: Coordinator) {
         let onLink = onLink
         view.linkCommand = { DispatchQueue.main.async { onLink() } }
+        view.onPasteFiles = onPasteFiles
+        view.onPasteImage = onPasteImage
         view.stateChanged = { [weak c, weak view] s in
             // Told after the event, never inside a view update.
             DispatchQueue.main.async {
@@ -737,6 +1050,8 @@ struct FormatBar: View {
             separator
             button("list.bullet", "Bulleted List", "⌘⇧8", .list(.bullet), on: state.list == .bullet)
             button("list.number", "Numbered List", "⌘⇧7", .list(.number), on: state.list == .number)
+            button("decrease.indent", "Outdent", "⌘[", .outdent, on: false)
+            button("increase.indent", "Indent", "⌘]", .indent, on: false)
             button("text.quote", "Quote", "⌘⇧9", .quote, on: state.quote)
             separator
             button("link", state.link ? "Edit Link" : "Add a Link", "⌘K", .link, on: state.link)
@@ -775,7 +1090,8 @@ struct LinkPrompt: View {
     var cancel: () -> Void
     @State private var url: String
     @State private var shown = ""
-    @FocusState private var focused: Bool
+    enum FocusField { case text, url }
+    @FocusState private var focused: FocusField?
 
     init(existing: LinkSpan?, needsText: Bool, apply: @escaping (_ url: String?, _ text: String?) -> Void, cancel: @escaping () -> Void) {
         self.existing = existing
@@ -791,11 +1107,14 @@ struct LinkPrompt: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(existing == nil ? "Add a link" : "Edit link").font(.system(size: 13, weight: .semibold))
             if needsText {
-                TextField("Text", text: $shown).textFieldStyle(.roundedBorder)
+                TextField("Text", text: $shown)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focused, equals: .text)
+                    .onSubmit { focused = .url }
             }
             TextField("https://example.com or an address", text: $url)
                 .textFieldStyle(.roundedBorder)
-                .focused($focused)
+                .focused($focused, equals: .url)
                 .onSubmit(done)
             if !url.isEmpty, valid == nil {
                 Text("Not a web or email address").font(.system(size: 11)).foregroundStyle(Theme.danger)
@@ -813,7 +1132,7 @@ struct LinkPrompt: View {
         }
         .padding(14)
         .frame(width: 300)
-        .onAppear { focused = true }
+        .onAppear { focused = needsText ? .text : .url }
     }
 
     private func done() {

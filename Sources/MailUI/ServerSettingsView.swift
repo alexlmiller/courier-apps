@@ -38,6 +38,8 @@ public struct ServerSettingsView: View {
                 }
                 sendAsSection(server)
                 pushSection(server)
+                VacationSettingsSection(model: model)
+                SpamSettingsSection(model: model)
             } else {
                 ProgressView().frame(maxWidth: .infinity)
             }
@@ -263,6 +265,328 @@ struct ServerSettingsLists: Equatable {
         for key in ServerSettings.keys where keys.contains(key) || !edited.contains(key) {
             if key == ServerSettings.sendAsKey { sendAs = s.sendAs ?? identityAddresses } else { bundleIds = s.bundleIds ?? [] }
             edited.remove(key)
+        }
+    }
+}
+
+// MARK: - Compose & Signatures
+
+/// Standalone Settings screen for Undo Send delay and per-identity signatures (usable on Mac & iOS).
+public struct ComposeSettingsView: View {
+    let model: AccountModel
+
+    public init(model: AccountModel) { self.model = model }
+
+    public var body: some View {
+        Form {
+            ComposeSettingsSection(model: model)
+        }
+        .formStyle(.grouped)
+    }
+}
+
+/// Cross-platform Form sections for Undo Send delay and per-identity email signatures.
+public struct ComposeSettingsSection: View {
+    @Environment(AppState.self) private var app
+    let model: AccountModel
+    @State private var selectedIdentityId: String = ""
+    @State private var signatureText: String = ""
+    @State private var savingSignature = false
+    @State private var signatureSaved = false
+    @State private var signatureError: String?
+
+    public init(model: AccountModel) { self.model = model }
+
+    private var activeIdentity: IdentityDTO? {
+        model.identities.first(where: { $0.id == selectedIdentityId }) ?? model.identities.first
+    }
+
+    private static func identityLabel(_ id: IdentityDTO) -> String {
+        if let name = id.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return "\(name) <\(id.email)>"
+        }
+        return id.email
+    }
+
+    public var body: some View {
+        Section("Sending") {
+            Picker("Undo Send Delay", selection: Binding(
+                get: { model.undoSendSeconds },
+                set: { app.setUndoSendSeconds($0) }
+            )) {
+                ForEach(SendDelaySettings.choices, id: \.self) { seconds in
+                    Text(SendDelaySettings.label(seconds)).tag(seconds)
+                }
+            }
+        }
+        if !model.identities.isEmpty {
+            Section("Signature") {
+                if model.identities.count > 1 {
+                    Picker("Address", selection: $selectedIdentityId) {
+                        ForEach(model.identities, id: \.id) { id in
+                            Text(Self.identityLabel(id)).tag(id.id)
+                        }
+                    }
+                } else if let first = model.identities.first {
+                    LabeledContent("Address", value: Self.identityLabel(first))
+                }
+                TextEditor(text: $signatureText)
+                    .font(.body)
+                    .frame(minHeight: 88)
+                    .onChange(of: signatureText) { _, _ in
+                        signatureSaved = false
+                        signatureError = nil
+                    }
+                HStack {
+                    Button(savingSignature ? "Saving…" : "Save Signature") {
+                        Task { await saveSignature() }
+                    }
+                    .disabled(savingSignature || activeIdentity == nil)
+                    if signatureSaved {
+                        Text("Saved").font(.caption).foregroundStyle(Theme.secondary)
+                    }
+                    if let signatureError {
+                        Text(signatureError).font(.caption).foregroundStyle(Theme.danger)
+                    }
+                    Spacer()
+                }
+            }
+            .onAppear { loadSignature() }
+            .onChange(of: selectedIdentityId) { _, _ in loadSignature() }
+        }
+    }
+
+    private func loadSignature() {
+        if selectedIdentityId.isEmpty, let first = model.identities.first {
+            selectedIdentityId = first.id
+        }
+        guard let identity = activeIdentity else { return }
+        signatureText = model.signature(for: identity.id).text
+        signatureSaved = false
+        signatureError = nil
+    }
+
+    private func saveSignature() async {
+        guard let identity = activeIdentity else { return }
+        savingSignature = true
+        defer { savingSignature = false }
+        let trimmed = signatureText.trimmingCharacters(in: .newlines)
+        let html = trimmed.isEmpty
+            ? ""
+            : trimmed
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\n", with: "<br>")
+        do {
+            try await model.updateSignature(identityId: identity.id, text: trimmed, html: html)
+            signatureText = trimmed
+            signatureSaved = true
+            signatureError = nil
+        } catch {
+            signatureError = AccountModel.describe(error)
+        }
+    }
+}
+
+// MARK: - Vacation / Out of Office
+
+/// Cross-platform Form section for RFC 8621 Vacation Response (Out of Office).
+public struct VacationSettingsSection: View {
+    let model: AccountModel
+    @State private var supported = false
+    @State private var isEnabled = false
+    @State private var useDates = false
+    @State private var fromDate = Date()
+    @State private var toDate = Date().addingTimeInterval(7 * 86_400)
+    @State private var subject = ""
+    @State private var textBody = ""
+    @State private var saving = false
+    @State private var saved = false
+    @State private var errorMessage: String?
+
+    public init(model: AccountModel) { self.model = model }
+
+    public var body: some View {
+        Group {
+            if supported {
+                Section("Out of Office") {
+                    Toggle("Auto-Reply", isOn: $isEnabled)
+                    if isEnabled {
+                        Toggle("Limit to date range", isOn: $useDates)
+                        if useDates {
+                            DatePicker("Starts", selection: $fromDate, displayedComponents: [.date])
+                            DatePicker("Ends", selection: $toDate, in: fromDate..., displayedComponents: [.date])
+                        }
+                        TextField("Subject", text: $subject, prompt: Text("Out of office"))
+                        TextEditor(text: $textBody)
+                            .font(.body)
+                            .frame(minHeight: 88)
+                    }
+                    HStack {
+                        Button(saving ? "Saving…" : "Save Auto-Reply") {
+                            Task { await save() }
+                        }
+                        .disabled(saving)
+                        if saved {
+                            Text("Saved").font(.caption).foregroundStyle(Theme.secondary)
+                        }
+                        if let errorMessage {
+                            Text(errorMessage).font(.caption).foregroundStyle(Theme.danger)
+                        }
+                        Spacer()
+                    }
+                }
+            }
+        }
+        .task(id: model.id) { await load() }
+    }
+
+    private func load() async {
+        guard await model.context.supportsVacationResponse() else { supported = false; return }
+        supported = true
+        if let v = try? await model.context.vacationResponse() {
+            isEnabled = v.isEnabled
+            if let f = v.fromDate, let t = v.toDate {
+                useDates = true
+                fromDate = f
+                toDate = max(f, t)
+            } else {
+                useDates = false
+            }
+            subject = v.subject ?? ""
+            textBody = v.textBody ?? ""
+        }
+    }
+
+    private func save() async {
+        saving = true
+        defer { saving = false }
+        let cleanSubject = subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBody = textBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dto = VacationResponseDTO(
+            isEnabled: isEnabled,
+            fromDate: isEnabled && useDates ? fromDate : nil,
+            toDate: isEnabled && useDates ? toDate : nil,
+            subject: cleanSubject.isEmpty ? nil : cleanSubject,
+            textBody: cleanBody.isEmpty ? nil : cleanBody
+        )
+        do {
+            _ = try await model.context.setVacationResponse(dto)
+            saved = true
+            errorMessage = nil
+        } catch {
+            saved = false
+            errorMessage = AccountModel.describe(error)
+        }
+    }
+}
+
+// MARK: - Spam Protection & Rules
+
+/// Cross-platform Form section for server-side hybrid spam and sender allow/block rules.
+public struct SpamSettingsSection: View {
+    let model: AccountModel
+    @State private var supported = false
+    @State private var hybridEnabled = true
+    @State private var rules: [SpamRuleDTO] = []
+    @State private var newSender = ""
+    @State private var newVerdict: SpamVerdict = .junk
+    @State private var errorMessage: String?
+
+    public init(model: AccountModel) { self.model = model }
+
+    public var body: some View {
+        Group {
+            if supported {
+                Section("Spam Protection") {
+                    Toggle("Hybrid Spam Filter", isOn: Binding(
+                        get: { hybridEnabled },
+                        set: { next in
+                            hybridEnabled = next
+                            Task {
+                                do {
+                                    _ = try await model.context.setHybridSpamEnabled(next)
+                                    errorMessage = nil
+                                } catch {
+                                    errorMessage = AccountModel.describe(error)
+                                }
+                            }
+                        }
+                    ))
+                    ForEach(rules) { rule in
+                        HStack(spacing: 8) {
+                            Text(rule.sender).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Text(rule.verdict == .notjunk ? "Allow" : "Block")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(rule.verdict == .notjunk ? Theme.free : Theme.danger)
+                            Button(role: .destructive) {
+                                Task { await deleteRule(rule) }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(Theme.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Delete rule for \(rule.sender)")
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        TextField("Email or @domain", text: $newSender, prompt: Text("sender@example.com or @domain.com"))
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.emailAddress)
+                            #endif
+                        Picker("Action", selection: $newVerdict) {
+                            Text("Block").tag(SpamVerdict.junk)
+                            Text("Allow").tag(SpamVerdict.notjunk)
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        Button("Add") { Task { await addRule() } }
+                            .disabled(!newSender.trimmingCharacters(in: .whitespacesAndNewlines).contains("@"))
+                    }
+                    if let errorMessage {
+                        Text(errorMessage).font(.caption).foregroundStyle(Theme.danger)
+                    }
+                }
+            }
+        }
+        .task(id: model.id) { await load() }
+    }
+
+    private func load() async {
+        guard await model.context.supportsSpamRules() else { supported = false; return }
+        supported = true
+        if let h = try? await model.context.hybridSpamEnabled() { hybridEnabled = h }
+        if let list = try? await model.context.spamRules() {
+            rules = list.sorted { $0.sender < $1.sender }
+        }
+    }
+
+    private func addRule() async {
+        let sender = newSender.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard sender.contains("@") else { return }
+        do {
+            let created = try await model.context.setSpamRule(sender: sender, verdict: newVerdict, source: .manual)
+            rules.removeAll { $0.id == created.id || $0.sender == created.sender }
+            rules.append(created)
+            rules.sort { $0.sender < $1.sender }
+            newSender = ""
+            errorMessage = nil
+        } catch {
+            errorMessage = AccountModel.describe(error)
+        }
+    }
+
+    private func deleteRule(_ rule: SpamRuleDTO) async {
+        do {
+            try await model.context.deleteSpamRule(id: rule.id)
+            rules.removeAll { $0.id == rule.id }
+            errorMessage = nil
+        } catch {
+            errorMessage = AccountModel.describe(error)
         }
     }
 }

@@ -13,7 +13,9 @@ struct MailboxMenuItems: View {
 
     var body: some View {
         ForEach(KeyMap.bindings.filter { $0.section == "Go to" && $0.title != "A Mailbox or Label" }, id: \.title) { b in
-            if (b.title != "Spam" || model?.hasJunk != false), (!["Calendar", KeyMap.todayTitle].contains(b.title) || hasCalendar) {
+            if (b.title != "Spam" || model?.hasJunk != false),
+               (b.title != "Snoozed" || model?.canSnooze == true),
+               (!["Calendar", KeyMap.todayTitle].contains(b.title) || hasCalendar) {
                 Button(b.title) { if let w = window() { b.run(w, b.match.first ?? "") } }
             }
         }

@@ -21,7 +21,7 @@ struct DayPanel: View {
             let now = tl.date, cal = Calendar.current
             let ghost = screen.quickAddEvent.flatMap { $0.allDay ? nil : $0 }
             let day = cal.startOfDay(for: ghost?.start ?? model.agendaFocus ?? now)
-            let items = CalendarGrid.merge(model.agenda, calendars: model.calendars)
+            let items = CalendarGrid.merge(model.agenda, calendars: model.calendars, hidden: screen.hidden)
             let layout = CalendarGrid.layout(items, days: [day], calendar: cal, order: model.calendars.map(\.href))
             VStack(spacing: 0) {
                 header(day, now: now)

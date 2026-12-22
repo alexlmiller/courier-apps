@@ -55,7 +55,7 @@ import GRDB
         let access = try MailboxAccess.resolve(share("read"), mailboxes: [folder(false)], senders: senders(false))
         let db = try DatabaseQueue()
         try db.write { db in
-            try db.execute(sql: "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE identity(id TEXT, email TEXT, name TEXT, text_signature TEXT)")
+            try db.execute(sql: "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE identity(id TEXT, email TEXT, name TEXT, text_signature TEXT, html_signature TEXT)")
             try db.setMeta("mail.access", String(decoding: JSONEncoder.jmap.encode(access), as: UTF8.self))
             try db.upsertIdentity(IdentityDTO(id: "past", email: "a@past.test"))
             try db.upsertIdentity(IdentityDTO(id: "main", email: "family@household.test"))

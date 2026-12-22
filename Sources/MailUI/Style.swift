@@ -102,7 +102,7 @@ public enum Theme {
         public let onPrimary: Swatch
         public let star: Swatch
         public let offHours: Swatch
-        public let accent = Swatch(0x2563eb, 0x5b8cff, high: (0x1d4ed8, 0x8cb0ff))
+        public let accent: Swatch
         public let label = Swatch(0x5b53c9, 0x8a84e8)
         public let mark = Swatch(0xfff1b8, 0x5a4500)
         public let beacon = Swatch(0xfff7e0, 0x3a3000)
@@ -111,7 +111,7 @@ public enum Theme {
         public let strip = Swatch(0x1d1d1f, 0x2c2c2e)
         public let onStrip = Swatch(0xffffff, 0xffffff)
         public let stripSecondary = Swatch(0xbababf, 0xbababf)
-        public let stripAction = Swatch(0x8cb5ff, 0x8cb5ff)
+        public let stripAction: Swatch
         public let stripEdge = Swatch(0x1d1d1f, 0x48484d)
         public let onStripButton = Swatch(0x1d1d1f, 0x1d1d1f)
         public let mailCard = Swatch(0xffffff, 0xffffff)
@@ -123,9 +123,14 @@ public enum Theme {
         public let free = Swatch(0x0d7f59, 0x45c99a)
         public let switchOn = Swatch(0x1f9d47, 0x34c759)
         public let scrim = Swatch(0x000000, 0x000000)
-        public let onAccent = Swatch(0xffffff, 0x0b1530)
-        public var accounts: [Swatch] { [accent, Swatch(0x0f766e, 0x2bb3a6), Swatch(0x7c3aed, 0xa78bfa), Swatch(0xc2410c, 0xfb923c)] }
+        public let onAccent: Swatch
+        public let accounts: [Swatch]
         public let onAlarm = Swatch(0xffffff, 0x1a0503)
+        public let swipeArchive: Swatch
+        public let swipeSnooze: Swatch
+        public let swipeDelete: Swatch
+        public let swipeRead: Swatch
+        public let swipeStar: Swatch
 
         fileprivate init(_ theme: MailTheme) {
             switch theme {
@@ -159,6 +164,15 @@ public enum Theme {
                 raisedEdge = Swatch(0xe4e4e8, 0x3c3c41, high: (0x8a8a90, 0x8a8a90))
                 panel = ground
                 emphasis = ink
+                accent = Swatch(0x2563eb, 0x5b8cff, high: (0x1d4ed8, 0x8cb0ff))
+                stripAction = Swatch(0x8cb5ff, 0x8cb5ff)
+                onAccent = Swatch(0xffffff, 0x0b1530)
+                accounts = [accent, Swatch(0x0f766e, 0x2bb3a6), Swatch(0x7c3aed, 0xa78bfa), Swatch(0xc2410c, 0xfb923c)]
+                swipeArchive = good
+                swipeSnooze = Swatch(0x7c3aed, 0xa78bfa)
+                swipeDelete = danger
+                swipeRead = accent
+                swipeStar = star
             case .vellum:
                 ground = Swatch(0xfffdf8, 0x1e1d1b)
                 panel = Swatch(0xf5f1e8, 0x292723)
@@ -184,6 +198,15 @@ public enum Theme {
                 onPrimary = Swatch(0xfffdf8, 0x25211c)
                 star = Swatch(0xb87621, 0xefae62)
                 offHours = Swatch(0xf8f5ee, 0x272521)
+                accent = emphasis
+                stripAction = Swatch(0xf4a674, 0xf4a674)
+                onAccent = Swatch(0xffffff, 0x1d1612)
+                accounts = [accent, Swatch(0x0f766e, 0x44bfa8), Swatch(0x6d4799, 0xb595e8), Swatch(0x9a5b00, 0xf0a640)]
+                swipeArchive = Swatch(0x2b6e49, 0x5dc488)
+                swipeSnooze = Swatch(0x9a5b00, 0xf0a640)
+                swipeDelete = danger
+                swipeRead = Swatch(0x5e5449, 0xb6a899)
+                swipeStar = star
             }
         }
     }
@@ -262,7 +285,13 @@ public enum Theme {
     /// Behind a sheet or pop-up.
     public static var scrim: Color { S.scrim.color }
     /// Account colors, in sign-in order.
-    public static let accounts: [Color] = MailTheme.clean.palette.accounts.map(\.color)
+    public static var accounts: [Color] { S.accounts.map(\.color) }
+    /// Semantic swipe tints shared across Mac and iPhone.
+    public static var swipeArchive: Color { S.swipeArchive.color }
+    public static var swipeSnooze: Color { S.swipeSnooze.color }
+    public static var swipeDelete: Color { S.swipeDelete.color }
+    public static var swipeRead: Color { S.swipeRead.color }
+    public static var swipeStar: Color { S.swipeStar.color }
 
     static func dynamic(_ light: UInt32, _ dark: UInt32, high: (UInt32, UInt32)? = nil) -> Color {
         @Sendable func rgb(dark isDark: Bool, high increased: Bool) -> UInt32 {
@@ -726,7 +755,7 @@ public struct KeyFactsStrip: View {
                     Spacer(minLength: 8)
                     Button { Pasteboard.copy(code); copied = true; onUse?() } label: {
                         #if os(macOS)
-                        HStack(spacing: 6) { Text(copied ? "Copied" : "Copy"); ButtonKey("↩") }.foregroundStyle(Theme.ink)
+                        HStack(spacing: 6) { Text(copied ? "Copied" : "Copy"); ButtonKey("⌘⇧C") }.foregroundStyle(Theme.ink)
                         #else
                         Text(copied ? "Copied" : "Copy").fontWeight(.semibold).foregroundStyle(probableCode ? Theme.ink : Theme.beaconInk)
                         #endif

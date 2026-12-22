@@ -6,15 +6,39 @@ import SwiftUI
 struct InvitationCard: View {
     let invitation: Invitation
     let model: AccountModel
+    var onOpenCalendar: ((CalendarItem) -> Void)? = nil
+    @State private var scope: EventScope = .all
 
     var body: some View {
         if let item = invitation.item {
             HStack(alignment: .top, spacing: 14) {
-                dayTile(item.start)
+                Button { onOpenCalendar?(item) } label: {
+                    dayTile(item.start)
+                }
+                .buttonStyle(.plain)
+                .disabled(onOpenCalendar == nil)
+                .help(onOpenCalendar != nil ? "Open in Calendar" : "")
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.shownTitle).scaledFont(15, weight: .semibold).foregroundStyle(Theme.ink)
-                    Text(Self.when(item) + (item.location.map { " · \($0)" } ?? "") + (invitation.from.map { " · from \($0)" } ?? ""))
-                        .scaledFont(13).foregroundStyle(Theme.ink).lineLimit(2)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(item.shownTitle).scaledFont(15, weight: .semibold).foregroundStyle(Theme.ink)
+                        Spacer(minLength: 4)
+                        if let join = item.joinURL, !item.cancelled, invitation.method != "CANCEL" {
+                            Button { MeetingLink.open(join) } label: {
+                                Label("Join", systemImage: "video.fill")
+                                    .scaledFont(12, weight: .semibold)
+                            }
+                            .buttonStyle(PrimaryButtonStyle())
+                            .controlSize(.small)
+                            .help(join.host() ?? "Join meeting")
+                        }
+                    }
+                    Button { onOpenCalendar?(item) } label: {
+                        Text(Self.when(item) + (item.location.map { " · \($0)" } ?? "") + (invitation.from.map { " · from \($0)" } ?? ""))
+                            .scaledFont(13).foregroundStyle(onOpenCalendar != nil ? Theme.accent : Theme.ink).lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(onOpenCalendar == nil)
                     if item.cancelled || invitation.method == "CANCEL" {
                         Text("Canceled").scaledFont(13).foregroundStyle(Theme.danger)
                     } else if let c = invitation.conflicts.first {
@@ -30,6 +54,23 @@ struct InvitationCard: View {
                             answer("Yes", "ACCEPTED", key: "⌥Y", item)
                             answer("Maybe", "TENTATIVE", key: "⌥M", item)
                             answer("No", "DECLINED", key: "⌥N", item)
+                            if !item.recurrenceId.isEmpty {
+                                Menu {
+                                    Button("This event") { scope = .this }
+                                    Button("This & following") { scope = .following }
+                                    Button("All events") { scope = .all }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text(scopeLabel)
+                                        Image(systemName: "chevron.down").scaledFont(9)
+                                    }
+                                    .scaledFont(12).foregroundStyle(Theme.secondary)
+                                    .padding(.horizontal, 8).frame(minHeight: Self.answerHeight)
+                                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Theme.edge))
+                                }
+                                .buttonStyle(.plain)
+                                .help("Applies to recurring series scope")
+                            }
                         }
                         .padding(.top, 8)
                     }
@@ -39,6 +80,14 @@ struct InvitationCard: View {
             .padding(16)
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.edge, lineWidth: 1))
             .padding(.vertical, 6)
+        }
+    }
+
+    private var scopeLabel: String {
+        switch scope {
+        case .this: "This event"
+        case .following: "Following"
+        case .all: "All events"
         }
     }
 
@@ -59,7 +108,8 @@ struct InvitationCard: View {
 
     private func answer(_ title: String, _ partstat: String, key: String, _ item: CalendarItem) -> some View {
         let on = invitation.myAnswer == partstat
-        return Button { Task { await model.respond(item, partstat: partstat) } } label: {
+        let effectiveScope: EventScope = item.recurrenceId.isEmpty ? .all : scope
+        return Button { Task { await model.respond(item, scope: effectiveScope, partstat: partstat) } } label: {
             HStack(spacing: 6) {
                 Text(title).scaledFont(13, weight: .medium)
                 #if os(macOS)

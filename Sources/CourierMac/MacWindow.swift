@@ -22,10 +22,16 @@ final class MacWindow {
     /// The side panel at the right (R6MacInboxPanel, R6MacThreadContact): Recent opens or Today beside the list, the
     /// sender beside an open message. `I` shows and hides it; the window keeps both choices (`MainView`).
     enum PanelTab: String { case opens, today }
+    enum ThreadPanelTab: String { case contact, today }
     var panelShown = true { didSet { syncDayPanel() } }
     var panelTab: PanelTab = .opens { didSet { syncDayPanel() } }
+    var threadPanelTab: ThreadPanelTab = .contact { didSet { syncDayPanel() } }
     /// A person whose name was clicked in the open thread, shown in place of its sender until the thread changes.
     var panelContact: EmailAddress?
+    /// Shows the Scheduled Sends management sheet.
+    var scheduledSheetOpen = false
+    /// URL currently hovered in a message's WebView, for the instant bottom-left preview pill.
+    var hoveredLinkURL: String?
 
     /// `I` and ⌘K: never from the calendar, where the panel isn't drawn.
     func togglePanel() {
@@ -33,8 +39,10 @@ final class MacWindow {
         panelShown.toggle()
     }
 
-    /// Today shows: the panel is drawn beside the list, on its Today tab.
-    var todayVisible: Bool { panelShown && panelTab == .today && !calendarOpen && !reading }
+    /// Today shows: the panel is drawn beside the list on Today, or beside an open thread on Today.
+    var todayVisible: Bool {
+        panelShown && !calendarOpen && ((!reading && panelTab == .today) || (reading && threadPanelTab == .today))
+    }
     /// Recent opens show: the panel is drawn beside the list, on its Opens tab.
     var opensVisible: Bool { panelShown && panelTab == .opens && !calendarOpen && !reading }
 
@@ -109,6 +117,14 @@ final class MacWindow {
     func readerLost() {
         if reading { picked = []; picksDropped = true }
         reading = false
+    }
+
+    /// Called when Send / Send and Done intentionally closed the reader: leaves reader cleanly and restores list focus.
+    func readerClosedBySend() {
+        reading = false
+        picked = []
+        picksDropped = false
+        listFocus += 1
     }
 
     /// The user's own reset of the picks (Esc, a click, a move to another list): also ends the dropped-picks guard.
@@ -326,7 +342,7 @@ final class MacWindow {
 
     /// `⌘J` in the mail: the current or next meeting with a link, as the menu bar item would join it.
     func joinNext() {
-        let items = CalendarGrid.merge(owner.agenda, calendars: owner.calendars).map(\.item)
+        let items = CalendarGrid.merge(owner.agenda, calendars: owner.calendars, hidden: owner.hiddenCalendars).map(\.item)
         guard let url = MeetingAgenda(items, now: Date()).joinTarget?.joinURL else { return }
         MeetingLink.open(url)
     }
@@ -418,13 +434,16 @@ final class MacWindow {
             if calendar.quickAdd != nil { calendar.commitQuickAdd(openEditor: true); return true }
         }
         let editing = (w.firstResponder as? NSTextView)?.isEditable == true
-        // Esc in the popped-out reply leaves it open and gives the keys back to the thread or list, so J, K and
-        // Esc move on while the draft waits at the lower right (design.md "Layout").
+        // Esc in the composer: an untouched draft closes immediately; a dirty draft passes Esc through to ComposerCard's
+        // inline save/minimize/discard strip (where a second Esc saves and closes cleanly).
         if editing, spec == "escape", inComposer(w), !app.paletteOpen, overlay == .none {
-            w.makeFirstResponder(nil)
-            composerBlurred = true
-            if place == .list { listFocus += 1 } else { pageFocus += 1 }
-            return true
+            if app.composerSession?.untouched == true {
+                app.composer = nil
+                w.makeFirstResponder(nil)
+                if place == .list { listFocus += 1 } else { pageFocus += 1 }
+                return true
+            }
+            return false
         }
         if editing, inComposer(w) { composerBlurred = false }
         if editing || app.paletteOpen || overlay != .none || splitPicker != nil { return false }
@@ -448,8 +467,8 @@ final class MacWindow {
         if w.firstResponder is NSControl, !(w.firstResponder is MailTable) { return false }
         // Delete inside a message (a form field the mail carries) is never Trash.
         if spec == "delete" || spec == "cmd+delete", Self.inWebView(w.firstResponder) { return false }
-        // With the composer open, its buttons keep Space, Return and Esc; keys reach the mail only from the list.
-        if app.composer?.accountId == model.id, !composerBlurred, !(w.firstResponder is MailTable) { return false }
+        // With an expanded composer open, its buttons keep Space, Return and Esc; keys reach the mail when minimized or from the list.
+        if app.composer?.accountId == model.id, !app.composerMinimized, !composerBlurred, !(w.firstResponder is MailTable) { return false }
         var key = spec
         // A held G repeats; the repeat must not finish its own pair.
         if gPending, e.isARepeat { return true }
@@ -626,6 +645,14 @@ final class MacWindow {
 
     func open(_ id: String, fromAlert: Bool = false) {
         guard !staleRows else { return }
+        let handedOffTerm: String?
+        if !fromAlert, model.selectedMailbox.isSearch {
+            let trimmed = model.searchStatus.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { model.recordRecentSearch(trimmed) }
+            handedOffTerm = model.searchTerms.first
+        } else {
+            handedOffTerm = nil
+        }
         alertReader = fromAlert
         alertList = fromAlert ? model.selectedMailbox : nil
         extending = false
@@ -633,6 +660,16 @@ final class MacWindow {
         reading = true
         model.markSelectionRead()
         Frecency.shared.record(Frecency.thread(id, account: model.id))
+        if let term = handedOffTerm, !term.isEmpty {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.reading, self.model.selection == id else { return }
+                self.cursor.find = term
+                self.cursor.found = nil
+                self.cursor.findOccurrence = 0
+                self.cursor.findCounts = [:]
+                self.cursor.send(.find(0))
+            }
+        }
     }
 
     /// `Return` in the list: acts on the beacon while one shows, else opens the focused thread.
@@ -807,6 +844,8 @@ final class MacWindow {
         guard !ids.isEmpty, model.offers(.inbox) else { return }
         model.run(.inbox, on: ids)
         picked = []
+        if reading, model.selection == nil { reading = false; listFocus += 1 }
+        else if !reading { listFocus += 1 }
     }
 
     /// The mailbox a move from this list takes messages out of, by id, so a role moving to another mailbox meanwhile
@@ -845,6 +884,7 @@ final class MacWindow {
             guard let self, app.current === model, !calendarOpen, !staleRows, revision == pickChanges,
                   !picksChanged(since: ids), targets == ids else { return false }
             picked.removeAll()
+            if !reading { listFocus += 1 }
             return true
         }
         guard !moves.isEmpty else { model.show(notice: "No available splits for this selection"); return }
@@ -867,6 +907,20 @@ final class MacWindow {
         model.snooze(pickerTargets, until: until)
         picked = []
         if reading, model.selection == nil { reading = false; listFocus += 1 }
+        else if !reading { listFocus += 1 }
+    }
+
+    func pick(_ kind: MailboxPicker.Kind, choice: MailboxPicker.Choice, on: Bool) {
+        switch choice {
+        case .snoozed:
+            overlay = .none
+            go(.role("snoozed"))
+        case .scheduled:
+            overlay = .none
+            scheduledSheetOpen = true
+        case .mailbox(let mailbox):
+            pick(kind, mailbox: mailbox, on: on)
+        }
     }
 
     func pick(_ kind: MailboxPicker.Kind, mailbox: MailboxInfo, on: Bool) {
@@ -876,12 +930,95 @@ final class MacWindow {
         switch kind {
         // A role mailbox opens by its role, so Done, Spam and the rest know where they are.
         case .go:
-            if mailbox.role == "inbox" { goInbox() } else { go(mailbox.role.map { .role($0) } ?? .id(mailbox.id)) }
-        case .label: model.label(pickerTargets, mailboxId: mailbox.id, on: on); picked = []
+            if mailbox.role == "inbox" { goInbox() }
+            else { go(mailbox.role.map { .role($0) } ?? .id(mailbox.id)) }
+        case .label:
+            model.label(pickerTargets, mailboxId: mailbox.id, on: on)
+            picked = []
+            if !reading { listFocus += 1 }
         case .move:
             model.move(pickerTargets, to: mailbox.id, from: pickerList)
             picked = []
-            if reading, model.selection == nil { reading = false }
+            if reading, model.selection == nil { reading = false; listFocus += 1 }
+            else if !reading { listFocus += 1 }
+        }
+    }
+
+    /// Prints the currently open conversation using a clean temporary WebView print operation.
+    @ObservationIgnored private var printHolder: PrintRunner?
+
+    func printCurrentThread() {
+        guard reading, !model.messages.isEmpty, let win = window else { return }
+        let subject = model.messages.first?.subject ?? "(no subject)"
+        func escape(_ s: String) -> String {
+            s.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+        }
+        var chunks: [String] = [
+            "<!doctype html><html><head><meta charset='utf-8'><style>",
+            "body{font-family:-apple-system,sans-serif;color:#111;margin:24px;line-height:1.45;font-size:13px}",
+            "h1{font-size:18px;margin:0 0 16px 0;padding-bottom:8px;border-bottom:1px solid #ddd}",
+            ".msg{margin-bottom:20px;padding-bottom:16px;border-bottom:1px solid #e5e5e5;page-break-inside:avoid}",
+            ".meta{color:#555;font-size:12px;margin-bottom:8px}",
+            "pre{white-space:pre-wrap;font-family:-apple-system,sans-serif;margin:0}",
+            "</style></head><body>",
+            "<h1>\(escape(subject))</h1>",
+        ]
+        for m in model.messages {
+            let from = m.from.map { addr in addr.name.map { "\($0) <\(addr.email)>" } ?? addr.email }.joined(separator: ", ")
+            let to = m.to.map(\.email).joined(separator: ", ")
+            let date = m.receivedAt.formatted(date: .abbreviated, time: .shortened)
+            let bodyText = model.bodies[m.id]?.text ?? m.preview
+            chunks.append("<div class='msg'><div class='meta'><strong>\(escape(from))</strong> &middot; \(escape(date))")
+            if !to.isEmpty { chunks.append("<br>To: \(escape(to))") }
+            chunks.append("</div><pre>\(escape(bodyText))</pre></div>")
+        }
+        chunks.append("</body></html>")
+        let html = chunks.joined()
+        let runner = PrintRunner(html: html, window: win) { [weak self] in
+            self?.printHolder = nil
+        }
+        printHolder = runner
+        runner.start()
+    }
+
+    @MainActor private final class PrintRunner: NSObject, WKNavigationDelegate {
+        private let webView: WKWebView
+        private let html: String
+        private weak var window: NSWindow?
+        private let onFinish: () -> Void
+
+        init(html: String, window: NSWindow, onFinish: @escaping () -> Void) {
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            config.defaultWebpagePreferences.allowsContentJavaScript = false
+            self.webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 612, height: 792), configuration: config)
+            self.html = html
+            self.window = window
+            self.onFinish = onFinish
+            super.init()
+            self.webView.navigationDelegate = self
+        }
+
+        func start() {
+            webView.loadHTMLString(html, baseURL: nil)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard let window else { onFinish(); return }
+            let info = NSPrintInfo.shared.copy() as? NSPrintInfo ?? NSPrintInfo.shared
+            info.horizontalPagination = .fit
+            info.verticalPagination = .automatic
+            let op = webView.printOperation(with: info)
+            op.showsPrintPanel = true
+            op.showsProgressPanel = true
+            op.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+            onFinish()
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            onFinish()
         }
     }
 
@@ -978,6 +1115,16 @@ final class MacWindow {
                 }
             case "search": return Command(c.id, c.title, keys: c.keys, icon: c.icon) { [weak self] in self?.openSearch() }
             case "go.inbox": return Command(c.id, c.title, keys: c.keys, icon: c.icon) { [weak self] in self?.goInbox() }
+            case "go.snoozed": return Command(c.id, c.title, keys: c.keys, icon: c.icon, enabled: c.enabled, keywords: c.keywords) { [weak self] in
+                self?.go(.role("snoozed"))
+            }
+            case "remind":
+                let snoozableIds = model.snoozable(ids)
+                return Command(c.id, n > 1 ? "Snooze\(many)…" : "Snooze…", keys: "H", icon: "clock",
+                               enabled: model.canSnooze && !snoozableIds.isEmpty,
+                               keywords: ["snooze", "later", "remind", "defer"]) { [weak self] in
+                    self?.openSnooze(on: ids)
+                }
             // Today and Recent opens are the side panel's tabs: leave the calendar or a thread to show them.
             case "calendar":
                 return Command(c.id, todayVisible ? "Hide Today" : "Show Today", keys: c.keys, icon: c.icon, enabled: owner.hasCalendar,
@@ -1009,7 +1156,18 @@ final class MacWindow {
             return Command(c.id, title, keys: c.keys, icon: c.icon, enabled: n > 0 && model.offers(action),
                            keywords: words) { [weak self, source = paletteSource] in self?.act(action, on: ids, shown: source, fromPalette: true) }
         }.filter { $0.id != "next" && $0.id != "previous" }
-        let extra: [Command] = [
+        let snoozableIds = model.snoozable(ids)
+        let hasCode: Bool = {
+            if place == .thread {
+                let m = cursor.message.flatMap { id in model.messages.first { $0.id == id } } ?? model.messages.last
+                return m?.signInCode() != nil
+            }
+            if model.selectedMailbox.isLane, let b = model.beacon, case .code = b.kind { return true }
+            return false
+        }()
+        let unsubMessage = reading ? model.messages.last(where: { !$0.unsubscribed && Unsubscribe(header: $0.listUnsubscribe) != nil }) : nil
+        let inviteAnswerable = reading && model.shownInvitation?.answerable == true
+        var extra: [Command] = [
             Command("mac.label", n > 1 ? "Label\(many)…" : "Label…", keys: "L", icon: "tag", enabled: n > 0 && !userMailboxes.isEmpty,
                     keywords: ["tag", "folder"]) { [weak self] in self?.openPicker(.label, on: ids, fromPalette: true) },
             // Only with the source mailbox captured as ⌘K opened, never one resolved later.
@@ -1022,8 +1180,46 @@ final class MacWindow {
             Command("mac.goto", "Go to Mailbox or Label…", keys: "G L", icon: "folder", keywords: ["folder", "label"]) { [weak self] in
                 self?.openPicker(.go)
             },
+            Command("mac.scheduled", "Scheduled Sends", icon: "calendar.badge.clock", enabled: !model.scheduledSends.isEmpty,
+                    keywords: ["schedule", "send later", "outbox"]) { [weak self] in
+                self?.scheduledSheetOpen = true
+            },
             Command("mac.replyall", "Reply All", keys: "↩", icon: "arrowshape.turn.up.left.2", enabled: paletteMessage != nil,
                     keywords: ["everyone"]) { [weak self] in self?.fromPalette { m in self?.reply(all: true, message: m) } },
+            Command("mac.find", "Find in Conversation", keys: "⌘F", icon: "magnifyingglass", enabled: reading,
+                    keywords: ["search", "text"]) { [weak self] in self?.openFind() },
+            Command("mac.print", "Print Conversation…", keys: "⌘P", icon: "printer", enabled: reading && !model.messages.isEmpty,
+                    keywords: ["print", "pdf"]) { [weak self] in self?.printCurrentThread() },
+            Command("mac.copycode", "Copy Sign-in Code", keys: "⌘⇧C", icon: "doc.on.doc", enabled: hasCode,
+                    keywords: ["otp", "2fa", "verification"]) { [weak self] in self?.copyCode() },
+            Command("mac.unsubscribe", "Unsubscribe", icon: "envelope.badge.shield.half.filled", enabled: unsubMessage != nil,
+                    keywords: ["newsletter", "mailing list"]) { [weak self, msg = unsubMessage] in
+                guard let self, let msg else { return }
+                Task {
+                    let result = await self.model.context.unsubscribe(emailId: msg.id)
+                    if result == .accepted { self.model.show(notice: "Unsubscribed") }
+                    else if let u = Unsubscribe(header: msg.listUnsubscribe), let web = u.web { NSWorkspace.shared.open(web) }
+                    else { self.model.show(notice: "Check sender instructions in the message") }
+                }
+            },
+            Command("mac.eventFromEmail", "Event from Email", keys: "B", icon: "calendar.badge.plus",
+                    enabled: reading && model.hasCalendar, keywords: ["schedule", "meeting", "calendar"]) { [weak self] in
+                self?.eventFromEmail()
+            },
+            Command("mac.newEvent", "New Event", keys: "⇧B", icon: "calendar.badge.plus",
+                    enabled: owner.hasCalendar, keywords: ["quick add", "create", "meeting"]) { [weak self] in
+                self?.newEventFromMail()
+            },
+            Command("mac.joinNext", "Join Next Meeting", keys: "⌘J", icon: "video",
+                    enabled: owner.hasCalendar, keywords: ["zoom", "meet", "teams", "webex", "call"]) { [weak self] in
+                self?.joinNext()
+            },
+            Command("mac.rsvp.yes", "RSVP Yes", keys: "⌥Y", icon: "checkmark.circle", enabled: inviteAnswerable,
+                    keywords: ["accept", "invitation", "calendar"]) { [weak self] in self?.model.answerInvitation("ACCEPTED") },
+            Command("mac.rsvp.maybe", "RSVP Maybe", keys: "⌥M", icon: "questionmark.circle", enabled: inviteAnswerable,
+                    keywords: ["tentative", "invitation", "calendar"]) { [weak self] in self?.model.answerInvitation("TENTATIVE") },
+            Command("mac.rsvp.no", "RSVP No", keys: "⌥N", icon: "xmark.circle", enabled: inviteAnswerable,
+                    keywords: ["decline", "invitation", "calendar"]) { [weak self] in self?.model.answerInvitation("DECLINED") },
             Command("mac.selectall", "Select All", keys: "⌘⇧A", icon: "checklist", enabled: place == .list && !model.rows.isEmpty && !staleRows) { [weak self] in
                 self?.pickAll()
             },
@@ -1038,6 +1234,11 @@ final class MacWindow {
                 self?.openSettings()
             },
         ]
+        if !shared.contains(where: { $0.id == "remind" }) {
+            extra.insert(Command("mac.snooze", n > 1 ? "Snooze\(many)…" : "Snooze…", keys: "H", icon: "clock",
+                                 enabled: model.canSnooze && !snoozableIds.isEmpty,
+                                 keywords: ["later", "remind", "defer"]) { [weak self] in self?.openSnooze(on: ids) }, at: 0)
+        }
         // The calendar: Go to Calendar from anywhere, and its keys while it is open.
         let calendarCommands: [Command] = !owner.hasCalendar ? [] : [
             Command("mac.calendar", "Calendar", keys: "G C", icon: "calendar", keywords: ["week", "events", "schedule"]) { [weak self] in self?.openCalendar() },

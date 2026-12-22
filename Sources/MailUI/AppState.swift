@@ -19,7 +19,19 @@ public final class AppState {
     /// The Mac's row height, kept per device (design.md "Density").
     public var density = Density.current { didSet { Density.current = density } }
     /// The draft open in a composer: one at a time, a floating card in the Mac window or a sheet on the iPhone.
-    public var composer: OpenDraft? { didSet { if composer?.id != oldValue?.id { composerOpens += 1 } } }
+    public var composer: OpenDraft? {
+        didSet {
+            if composer?.id != oldValue?.id {
+                composerOpens += 1
+                composerMinimized = false
+            }
+            if composer == nil { composerMinimized = false }
+        }
+    }
+    /// Minimizes the floating Mac composer to a compact pill so the user can switch accounts or use Calendar.
+    public var composerMinimized = false
+    /// Incremented right before `AppState.send` closes a thread reader so windows know the close was intentional.
+    public private(set) var sendClosures = 0
     /// Counts every change of composer, even back to one open before, so work started under one can tell it moved on.
     public private(set) var composerOpens = 0
     /// Between `beginSuspend` and `resumeAll`: an account that opens meanwhile is suspended too.
@@ -29,12 +41,18 @@ public final class AppState {
     public private(set) var composerRequests = 0
     /// Starts a request for a composer that may finish later: compare the result with `composerRequests` then.
     public func requestComposer() -> Int { composerRequests += 1; return composerRequests }
-    /// Switches the current account, unless a composer is up: its card would close and reopen from the last saved
-    /// copy, not what is typed.
+    /// Switches the current account, unless an expanded composer is up: its card would close and reopen from the last
+    /// saved copy, not what is typed. A minimized composer flushes first and stays docked.
     @discardableResult public func switchAccount(to id: String) -> Bool {
-        guard composer == nil else { return false }
+        guard composer == nil || composerMinimized else { return false }
+        if composer != nil { composerSession?.flush() }
         currentId = id
         return true
+    }
+    /// Updates the device Undo Send delay preference and applies it to every open account model.
+    public func setUndoSendSeconds(_ seconds: Int) {
+        SendDelaySettings.current = seconds
+        for m in models { m.undoSendSeconds = seconds }
     }
     /// Bumped to bring the open composer back into focus, such as `R` on the thread it already answers.
     public private(set) var composerFocus = 0
@@ -519,6 +537,7 @@ public final class AppState {
                 model.repliedThread(d) == thread && model.reuses(d, for: target, all: all)
             }
             if let open = composer, open.accountId == model.id, same(open.draft) {
+                composerMinimized = false
                 composerFocus += 1
                 return
             }
@@ -564,7 +583,12 @@ public final class AppState {
         guard model.access.canDraft, models.contains(where: { $0 === model }), current === model,
               !model.isSending(draft.id) else { return }
         composerRequests += 1
-        if composer?.id == draft.id { composerFocus += 1; return }
+        if composer?.id == draft.id {
+            composerMinimized = false
+            composerFocus += 1
+            return
+        }
+        composerMinimized = false
         composer = OpenDraft(accountId: model.id, draft: draft)
     }
 
@@ -599,14 +623,17 @@ public final class AppState {
 
     /// Leave the editor and its source conversation as soon as the local save succeeds. A new message
     /// composed over an unrelated thread leaves that thread alone.
-    public func send(_ session: ComposerSession, done: Bool? = nil) {
+    public func send(_ session: ComposerSession, done: Bool? = nil, sendAt: Date? = nil, remindIfNoReply: Date? = nil) {
         let model = session.model
         guard !session.sending, composer?.accountId == model.id, composer?.id == session.draft.id else { return }
         let opens = composerOpens
+        let effectiveSendAt = sendAt ?? session.scheduledSendAt
+        let effectiveRemind = remindIfNoReply ?? session.remindIfNoReply
         Task {
             guard composerOpens == opens else { return }
-            _ = await session.send(done: done) {
+            _ = await session.send(done: done, sendAt: effectiveSendAt, remindIfNoReply: effectiveRemind) {
                 guard self.composerOpens == opens else { return }
+                self.composerMinimized = false
                 self.composer = nil
                 if self.composerSession === session { self.composerSession = nil }
                 let draft = session.draft
@@ -614,6 +641,7 @@ public final class AppState {
                 if model.sourceThread(draft) == selected || model.messages.contains(where: {
                     $0.threadId == selected && $0.id == draft.serverEmailId
                 }) {
+                    self.sendClosures += 1
                     model.selection = nil
                 }
             }

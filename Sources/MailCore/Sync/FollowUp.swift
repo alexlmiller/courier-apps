@@ -32,7 +32,57 @@ extension AccountContext {
     /// reminder when nothing of the thread is in the Inbox, and moves nothing then.
     public func remindIfNoReply(threadId: String, until: Date) async throws {
         guard !isSample else { throw SendError.permissionDenied }
-        try mail.write { db in try db.addFollowUp("remind", FollowUpCommand(threadId: threadId, until: until)) }
+        try mail.write { db in
+            try db.addFollowUp("remind", FollowUpCommand(threadId: threadId, until: until))
+            try db.upsertLocalSnooze(threadId: threadId, until: until, remindOnly: true)
+        }
+        emit(.threadsChanged([threadId]))
+        requestSync()
+    }
+
+    /// Snoozed threads and follow-up reminders from the local cache, earliest `until` first.
+    public nonisolated func snoozedThreads(includeReminders: Bool = true) throws -> [SnoozedThread] {
+        try mail.read { try $0.snoozedThreads(includeReminders: includeReminders) }
+    }
+
+    /// Number of snoozed threads (and optionally follow-up reminders) in the local cache.
+    public nonisolated func snoozeCount(includeReminders: Bool = true) throws -> Int {
+        try mail.read { try $0.snoozeCount(includeReminders: includeReminders) }
+    }
+
+    /// Ends the snooze or reminder on the given threads, returning snoozed threads to the Inbox at once.
+    public func unsnooze(threadIds: [String]) async throws {
+        guard !isSample, !threadIds.isEmpty else { return }
+        let unique = Array(Set(threadIds))
+        let changed = try mail.write { db -> Set<String> in
+            let inbox = try db.mailboxId(role: "inbox")
+            let snoozedBox = try db.mailboxId(role: "snoozed")
+            var affected = Set<String>()
+            for t in unique {
+                let existing = try db.snooze(forThread: t)
+                try db.deleteSnooze(threadId: t)
+                try db.addFollowUp("unsnooze", FollowUpCommand(threadId: t))
+                affected.insert(t)
+                guard existing?.remindOnly != true, let inbox else { continue }
+                let toReturn: [String]
+                if let snoozedBox {
+                    let inSnoozed = try db.emailIds(inThread: t, mailbox: snoozedBox)
+                    toReturn = inSnoozed.isEmpty
+                        ? try String.fetchAll(db, sql: "SELECT id FROM email WHERE thread_id = ? AND draft = 0 ORDER BY received_at DESC LIMIT 1", arguments: [t])
+                        : inSnoozed
+                } else {
+                    toReturn = try String.fetchAll(db, sql: "SELECT id FROM email WHERE thread_id = ? AND draft = 0 ORDER BY received_at DESC LIMIT 1", arguments: [t])
+                }
+                for id in toReturn {
+                    var patch: [String: JSONValue] = ["mailboxIds/\(inbox)": .bool(true)]
+                    if let snoozedBox { patch["mailboxIds/\(snoozedBox)"] = .null }
+                    if let th = try db.applyPatch(id, patch) { affected.insert(th) }
+                }
+            }
+            try db.rebuildThreads(affected)
+            return affected
+        }
+        if !changed.isEmpty { emit(.threadsChanged(changed)) }
         requestSync()
     }
 
@@ -72,6 +122,7 @@ extension AccountContext {
                     if let th = try db.applyPatch(id, patch) { threads.insert(th) }
                 }
                 try db.addFollowUp("snooze", FollowUpCommand(threadId: t, until: until, emailIds: ids))
+                try db.upsertLocalSnooze(threadId: t, until: until, remindOnly: false)
                 rows.append(db.lastInsertedRowID)
             }
             try db.rebuildThreads(threads)
@@ -89,6 +140,7 @@ extension AccountContext {
         let flushing = outboxFlushingThrough.max()
         let threads = try mail.write { db -> Set<String> in
             for (row, thread) in zip(record.snoozeRows, record.threadIds) {
+                try db.deleteSnooze(threadId: thread)
                 let unsent = flushing.map { row > $0 } ?? true
                 if unsent, try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM outbox WHERE id = ?", arguments: [row]) == 1 {
                     try db.execute(sql: "DELETE FROM outbox WHERE id = ?", arguments: [row])
@@ -176,6 +228,8 @@ extension AccountContext {
             for r in rows where r.kind == "snooze" { snoozeByKey["r\(r.id)"] = r.command.emailIds ?? [] }
         }
         var putBack: [String] = snoozes ? [] : snoozeByKey.values.flatMap { $0 }
+        var createdSnoozes: [(threadId: String, snoozeId: String, until: Date, remindOnly: Bool)] = []
+        var refusedThreads: [String] = snoozes ? [] : rows.compactMap { $0.kind == "snooze" || $0.kind == "remind" ? $0.command.threadId : nil }
         let u = untrack.isEmpty ? nil : b.add("EmailSubmission/set", ["accountId": acct, "update": .object(untrack)])
         let c = create.isEmpty ? nil : b.add("Snooze/set", ["accountId": acct, "create": .object(create)])
         // Without the capability nothing can stop it: the send shows as tracked again.
@@ -197,17 +251,25 @@ extension AccountContext {
             if let c {
                 do {
                     let set = try response.result(c, as: SetDTO.self)
+                    for (key, obj) in set.created ?? [:] {
+                        if let item = remindByKey[key], let snoozeId = obj["id"]?.string {
+                            let isReminder = obj["reminder"]?.bool ?? (snoozeByKey[key] == nil)
+                            createdSnoozes.append((item.threadId, snoozeId, item.until, isReminder))
+                        }
+                    }
                     for (key, err) in set.notCreated ?? [:] {
                         if err.type == "alreadyExists" {
                             if let item = remindByKey[key] { toUpdate.append(item) }
-                        } else if let ids = snoozeByKey[key] {
-                            putBack += ids
+                        } else {
+                            if let item = remindByKey[key] { refusedThreads.append(item.threadId) }
+                            if let ids = snoozeByKey[key] { putBack += ids }
                         }
                     }
                 } catch let e as JMAPError where e.isTransientMethod {
                     throw e
                 } catch let e as JMAPError where e.isMethod {
                     putBack += snoozeByKey.values.flatMap { $0 }
+                    refusedThreads += remindByKey.values.map(\.threadId)
                 }
             }
         }
@@ -250,12 +312,14 @@ extension AccountContext {
                 throw e
             } catch let e as JMAPError where e.isMethod {}
         }
-        let last = rows.last!.id, still = refused, back = putBack
+        let last = rows.last!.id, still = refused, back = putBack, made = createdSnoozes, dropped = refusedThreads
         let returned = try mail.write { db -> Set<String> in
             for id in still { try db.execute(sql: "UPDATE tracked_send SET stopped = 0 WHERE submission_id = ?", arguments: [id]) }
+            for s in made { try db.upsertLocalSnooze(threadId: s.threadId, until: s.until, remindOnly: s.remindOnly, snoozeId: s.snoozeId) }
+            for t in dropped { try db.deleteSnooze(threadId: t) }
             try db.execute(sql: "DELETE FROM outbox WHERE kind IN \(followUpKinds) AND id <= ?", arguments: [last])
-            guard !back.isEmpty, let inbox = try db.mailboxId(role: "inbox") else { return [] }
-            var threads = Set<String>()
+            guard !back.isEmpty, let inbox = try db.mailboxId(role: "inbox") else { return Set(dropped) }
+            var threads = Set(dropped)
             for id in back { if let t = try db.applyPatch(id, ["mailboxIds/\(inbox)": .bool(true)]) { threads.insert(t) } }
             try db.rebuildThreads(threads)
             return threads

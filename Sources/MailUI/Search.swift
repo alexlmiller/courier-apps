@@ -285,3 +285,40 @@ public enum SearchChips {
         "From \(EmailAddress(name: suggestion.name, email: suggestion.email).displayName)"
     }
 }
+
+/// Recent search queries persisted per account in `UserDefaults` (MRU, case-insensitively deduplicated).
+public enum RecentSearches {
+    public static let maxCount = 8
+
+    public static func key(for accountId: String) -> String { "courier.recentSearches.\(accountId)" }
+
+    public static func load(accountId: String, defaults: UserDefaults = .standard) -> [String] {
+        defaults.stringArray(forKey: key(for: accountId)) ?? []
+    }
+
+    @discardableResult
+    public static func record(_ raw: String, accountId: String, defaults: UserDefaults = .standard) -> [String] {
+        let query = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var list = load(accountId: accountId, defaults: defaults)
+        guard !query.isEmpty else { return list }
+        let lower = query.lowercased()
+        list.removeAll { $0.lowercased() == lower }
+        list.insert(query, at: 0)
+        if list.count > maxCount { list.removeLast(list.count - maxCount) }
+        defaults.set(list, forKey: key(for: accountId))
+        return list
+    }
+
+    @discardableResult
+    public static func remove(_ query: String, accountId: String, defaults: UserDefaults = .standard) -> [String] {
+        var list = load(accountId: accountId, defaults: defaults)
+        let lower = query.lowercased()
+        list.removeAll { $0.lowercased() == lower }
+        defaults.set(list, forKey: key(for: accountId))
+        return list
+    }
+
+    public static func clear(accountId: String, defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key(for: accountId))
+    }
+}

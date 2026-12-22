@@ -50,6 +50,10 @@ public enum FormatKeys {
 public final class RichTextView: NSTextView, @preconcurrency NSTextStorageDelegate, RichEditing {
     /// ⌘K and the bar's link button: the composer asks for the address.
     public var linkCommand: (() -> Void)?
+    /// Local files pasted via ⌘V (e.g. copied from Finder) — attached by the composer.
+    public var onPasteFiles: (([URL]) -> Void)?
+    /// Raw image data pasted via ⌘V (e.g. screenshot or Copy Image) — attached as PNG by the composer.
+    public var onPasteImage: ((Data, String) -> Void)?
     /// What the format bar shows, after every change of the selection or the formatting.
     public var stateChanged: ((FormatState) -> Void)?
     /// The undo manager when there is no window (the tests').
@@ -270,16 +274,107 @@ public final class RichTextView: NSTextView, @preconcurrency NSTextStorageDelega
 
     // MARK: Paste
 
-    /// Plain text and a link's address: nothing that carries formatting.
-    override public var readablePasteboardTypes: [NSPasteboard.PasteboardType] { [.string, .URL] }
+    /// Plain text, links, safe rich text (RTF/HTML), pasted images, and copied files.
+    override public var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        [.fileURL, .png, .tiff, .rtf, .html, .string, .URL]
+    }
 
     override public func paste(_ sender: Any?) { _ = readSelection(from: .general) }
     override public func pasteAsRichText(_ sender: Any?) { paste(sender) }
-    override public func pasteAsPlainText(_ sender: Any?) { paste(sender) }
+    override public func pasteAsPlainText(_ sender: Any?) {
+        let pb = NSPasteboard.general
+        pasteText(pb.string(forType: .string), link: pb.string(forType: .URL))
+    }
 
     override public func readSelection(from pboard: NSPasteboard) -> Bool {
-        pasteText(pboard.string(forType: .string), link: pboard.string(forType: .URL))
+        guard isEditable else { return false }
+        // 1. Files copied from Finder (e.g. PDFs, images) attach directly when the composer wired onPasteFiles.
+        if let onPasteFiles,
+           let urls = pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            onPasteFiles(urls)
+            return true
+        }
+        let plain = pboard.string(forType: .string)
+        let urlString = pboard.string(forType: .URL)
+        // 2. Clipboard images (screenshots, Copy Image) with no plain-text payload attach as PNG.
+        if let onPasteImage, plain == nil {
+            if let png = pboard.data(forType: .png), !png.isEmpty {
+                onPasteImage(png, "pasted-image.png")
+                return true
+            }
+            if let tiff = pboard.data(forType: .tiff),
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]), !png.isEmpty {
+                onPasteImage(png, "pasted-image.png")
+                return true
+            }
+        }
+        // 3. Pasting a URL over selected text turns the selection into a link.
+        let r = selectedRange()
+        if r.length > 0,
+           !(string as NSString).substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           [urlString, plain].lazy.compactMap({ $0.flatMap(ComposeLink.pasted) }).first != nil {
+            pasteText(plain, link: urlString)
+            return true
+        }
+        // 4. Safe rich text (HTML parsed in pure Swift via MessageParts, or RTF attributes) preserves bold/italic/links/lists.
+        if let html = pboard.string(forType: .html),
+           let (body, rawFmt, rawLinks) = MessageParts.recoverDraft(html: html),
+           !body.isEmpty {
+            let fmt = rawFmt ?? RichFormat()
+            let links = rawLinks ?? []
+            if !fmt.isEmpty || !links.isEmpty {
+                insertRich(text: body, format: fmt, links: links)
+                return true
+            }
+        }
+        if let rtf = pboard.data(forType: .rtf),
+           let extracted = Self.extractSafeRichText(fromRTF: rtf),
+           !extracted.text.isEmpty, (!extracted.format.isEmpty || !extracted.links.isEmpty) {
+            insertRich(text: extracted.text, format: extracted.format, links: extracted.links)
+            return true
+        }
+        pasteText(plain, link: urlString)
         return true
+    }
+
+    /// Extracts only supported mail styles (bold, italic, underline, strikethrough, validated links, and lists) from RTF.
+    static func extractSafeRichText(fromRTF data: Data) -> (text: String, format: RichFormat, links: [LinkSpan])? {
+        guard let attributed = NSAttributedString(rtf: data, documentAttributes: nil), attributed.length > 0 else { return nil }
+        let raw = attributed.string
+        let clean = PastedText.plain(raw)
+        // Only apply attribute offsets directly when normalization did not shift UTF-16 indices.
+        guard (clean as NSString).length == attributed.length else { return (clean, RichFormat(), []) }
+        var format = RichFormat()
+        var links: [LinkSpan] = []
+        let whole = NSRange(location: 0, length: attributed.length)
+        attributed.enumerateAttributes(in: whole) { attrs, range, _ in
+            var style = InlineStyle()
+            if let font = attrs[.font] as? NSFont {
+                let traits = font.fontDescriptor.symbolicTraits
+                if traits.contains(.bold) { style.insert(.bold) }
+                if traits.contains(.italic) { style.insert(.italic) }
+            }
+            if let u = attrs[.underlineStyle] as? Int, u != 0 { style.insert(.underline) }
+            if let s = attrs[.strikethroughStyle] as? Int, s != 0 { style.insert(.strike) }
+            if !style.isEmpty {
+                if let last = format.spans.last, last.location + last.length == range.location, last.style == style {
+                    format.spans[format.spans.count - 1].length += range.length
+                } else {
+                    format.spans.append(RichFormat.Span(location: range.location, length: range.length, style: style))
+                }
+            }
+            let rawLink: String? = (attrs[.link] as? URL)?.absoluteString ?? (attrs[.link] as? String)
+            if let rawLink, let safe = ComposeLink.url(rawLink) {
+                if let last = links.last, last.location + last.length == range.location, last.url == safe {
+                    links[links.count - 1].length += range.length
+                } else {
+                    links.append(LinkSpan(location: range.location, length: range.length, url: safe))
+                }
+            }
+        }
+        return (clean, format.fitted(to: clean), LinkSpan.fitted(links, to: clean))
     }
 
     /// Pasted text: an address over selected text makes a link; anything else goes in as plain text.

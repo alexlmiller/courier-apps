@@ -105,3 +105,64 @@ public struct SearchChipRow: View {
         .accessibilityAddTraits(style == .on ? .isSelected : [])
     }
 }
+
+/// Cross-platform recent searches strip shown when the search field is empty.
+public struct RecentSearchesRow: View {
+    let queries: [String]
+    let onSelect: (String) -> Void
+    let onRemove: ((String) -> Void)?
+    let onClear: () -> Void
+    var height: CGFloat
+
+    public init(queries: [String], height: CGFloat = 28,
+                onSelect: @escaping (String) -> Void,
+                onRemove: ((String) -> Void)? = nil,
+                onClear: @escaping () -> Void) {
+        self.queries = queries
+        self.height = height
+        self.onSelect = onSelect
+        self.onRemove = onRemove
+        self.onClear = onClear
+    }
+
+    public var body: some View {
+        if !queries.isEmpty {
+            HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(queries, id: \.self) { q in
+                            HStack(spacing: 4) {
+                                Button { onSelect(q) } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "clock.arrow.circlepath")
+                                            .imageScale(.small)
+                                            .foregroundStyle(Theme.secondary)
+                                        Text(q).lineLimit(1)
+                                    }
+                                    .foregroundStyle(Theme.ink)
+                                }
+                                .buttonStyle(.plain)
+                                if let onRemove {
+                                    Button { onRemove(q) } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.caption2)
+                                            .foregroundStyle(Theme.tertiary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Remove \(q)")
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: height)
+                            .background(Theme.fill, in: Capsule())
+                        }
+                    }
+                }
+                Button("Clear", action: onClear)
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondary)
+            }
+        }
+    }
+}

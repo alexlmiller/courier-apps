@@ -1,20 +1,44 @@
 #if os(iOS)
+import MailCore
 import MailUI
 import SwiftUI
 
-/// The same return times as the Mac's Snooze picker. Only a custom time needs confirmation.
+/// The same return times as the Mac's Snooze picker. Natural language and presets apply immediately; custom date/time confirms.
 struct ReminderPicker: View {
     let count: Int
     let selectedCount: Int
     let choose: (Date) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var input = ""
     @State private var custom = SnoozeTime.tomorrow.date(after: .now) ?? Date.now.addingTimeInterval(3600)
 
     var body: some View {
         NavigationStack {
             TimelineView(.everyMinute) { clock in
+                let parsed = TimeText.reminder(input, now: clock.date)
                 Form {
+                    Section {
+                        TextField("e.g. tomorrow 8am, next Mon", text: $input)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                if let when = parsed, when > .now { pick(when) }
+                            }
+                        if let when = parsed, when > clock.date {
+                            Button { pick(when) } label: {
+                                HStack {
+                                    Text("Remind").foregroundStyle(Theme.accent).fontWeight(.semibold)
+                                    Spacer(minLength: 12)
+                                    Text(when, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day().hour().minute())
+                                        .font(.subheadline).foregroundStyle(Theme.secondary)
+                                }
+                                .frame(minHeight: 32)
+                            }
+                        }
+                    }
+                    .listRowBackground(Theme.card)
                     Section {
                         ForEach(SnoozeTime.shown(now: clock.date), id: \.self) { preset in
                             if let date = preset.date(after: clock.date) {
@@ -33,8 +57,6 @@ struct ReminderPicker: View {
                         } else if count > 1 {
                             Text("\(count) conversations")
                         }
-                    } footer: {
-                        Text("Back in your inbox then, or sooner if someone replies.")
                     }
                     .listRowBackground(Theme.card)
                 }
@@ -47,8 +69,13 @@ struct ReminderPicker: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             }
         }
-        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(440), .large])
+        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(500), .large])
         .presentationDragIndicator(.visible)
+    }
+
+    private func pick(_ date: Date) {
+        Haptics.success()
+        choose(date)
     }
 
     private func presetButton(_ preset: SnoozeTime, _ date: Date) -> some View {
@@ -56,7 +83,7 @@ struct ReminderPicker: View {
         let time = Text(date, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day().hour().minute())
             .font(.subheadline).foregroundStyle(Theme.secondary)
         return Button {
-            if date > .now { choose(date) }
+            if date > .now { pick(date) }
         } label: {
             ViewThatFits(in: .horizontal) {
                 HStack { title; Spacer(minLength: 12); time }
@@ -82,7 +109,7 @@ struct ReminderPicker: View {
             .background(Theme.ground)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Set") { if custom > .now { choose(custom) } }
+                    Button("Set") { if custom > .now { pick(custom) } }
                         .disabled(custom <= clock.date)
                 }
             }

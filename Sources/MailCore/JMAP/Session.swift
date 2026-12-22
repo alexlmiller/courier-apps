@@ -29,6 +29,10 @@ public enum Capability {
     public static let calendar = "https://alexmiller.net/jmap/calendar"
     /// `Snooze` objects: a thread out of the Inbox until a time or a reply, or a reminder (`docs/extensions/snooze.md`).
     public static let snooze = "https://alexmiller.net/jmap/snooze"
+    /// `SpamRule` objects (`docs/extensions/spam.md`).
+    public static let spam = "https://alexmiller.net/jmap/spam"
+    /// `VacationResponse` (RFC 8621 section 8).
+    public static let vacationResponse = "urn:ietf:params:jmap:vacationresponse"
 }
 
 /// The JMAP Session resource (RFC 8620 section 2).

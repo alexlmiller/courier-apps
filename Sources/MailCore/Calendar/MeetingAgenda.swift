@@ -10,10 +10,36 @@ public struct MeetingAgenda: Sendable, Equatable {
     public let next: CalendarItem?
 
     /// `items` may hold the same event on several calendars once each (`CalendarGrid.merge` first).
-    public init(_ items: [CalendarItem], now: Date, calendar: Calendar = .current) {
+    /// Passing `calendars` and/or `hidden` filters hidden calendars and deduplicates `copyOf` sync-rule mirrors automatically.
+    public init(_ items: [CalendarItem], now: Date, calendar: Calendar = .current,
+                calendars: [CalendarInfo]? = nil, hidden: Set<String> = []) {
+        let filtered: [CalendarItem]
+        if let calendars {
+            filtered = CalendarGrid.merge(items, calendars: calendars, hidden: hidden).map(\.item)
+        } else {
+            let visible = CalendarGrid.visibleItems(items, hidden: hidden, showHiddenCopies: false)
+            // Deduplicate explicit `copyOf` sync-rule mirrors even when calendar metadata isn't supplied.
+            var bestByKey: [String: CalendarItem] = [:]
+            var order: [String] = []
+            for item in visible {
+                let canonicalUID = item.copyOf ?? item.uid
+                let key = canonicalUID.isEmpty ? item.id : "\(item.start.timeIntervalSince1970)#\(canonicalUID)"
+                if let existing = bestByKey[key] {
+                    let existingIsCopy = existing.copyOf != nil
+                    let itemIsCopy = item.copyOf != nil
+                    if (existingIsCopy && !itemIsCopy) || (existingIsCopy == itemIsCopy && item.detail > existing.detail) {
+                        bestByKey[key] = item
+                    }
+                } else {
+                    bestByKey[key] = item
+                    order.append(key)
+                }
+            }
+            filtered = order.compactMap { bestByKey[$0] }
+        }
         let day = calendar.startOfDay(for: now)
         let nextDay = calendar.date(byAdding: .day, value: 1, to: day) ?? day
-        let sorted = items.filter { !CalendarGrid.isBanner($0) && $0.end > $0.start && !$0.cancelled && !$0.declined }
+        let sorted = filtered.filter { !CalendarGrid.isBanner($0) && $0.end > $0.start && !$0.cancelled && !$0.declined }
             .sorted { ($0.start, $0.id) < ($1.start, $1.id) }
         // Today keeps what ended within the hour, so a meeting that ran over is still there to rejoin.
         today = sorted.filter { $0.start < nextDay && $0.end > max(day, now.addingTimeInterval(-3600)) }

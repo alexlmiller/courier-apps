@@ -330,6 +330,40 @@ public final class MailStore: Sendable {
                     ), m.mailbox_id) AS mailbox_id FROM email_mailbox m;
                 """)
         }
+        m.registerMigration("identity.htmlSignature") { db in
+            try db.execute(sql: "ALTER TABLE identity ADD COLUMN html_signature TEXT")
+        }
+        m.registerMigration("snooze.cache") { db in
+            try db.execute(sql: """
+                CREATE TABLE snooze (
+                    thread_id TEXT PRIMARY KEY NOT NULL,
+                    snooze_id TEXT,
+                    until REAL NOT NULL,
+                    remind_only INTEGER NOT NULL DEFAULT 0
+                ) WITHOUT ROWID;
+                CREATE INDEX snooze_until ON snooze (until);
+                """)
+        }
+        m.registerMigration("search.attachments") { db in
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE email_attachment_fts USING fts5(
+                    filename,
+                    content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2', prefix='3');
+                CREATE TRIGGER email_attachment_fts_delete AFTER DELETE ON email BEGIN
+                    DELETE FROM email_attachment_fts WHERE rowid = \(SearchIndex.keySQL("old"));
+                END;
+                """)
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT e.rowid AS rowid, e.received_at, group_concat(a.name, ' ') AS names
+                FROM attachment a JOIN email e ON e.id = a.email_id
+                GROUP BY e.id
+                """)
+            for r in rows {
+                let names: String = r["names"] ?? ""
+                guard !names.isEmpty else { continue }
+                try SearchIndex.putAttachments(db, key: SearchIndex.key(rowid: r["rowid"], receivedAt: r["received_at"]), filenames: names)
+            }
+        }
         return m
     }
 }
@@ -635,8 +669,8 @@ extension Database {
 
     func upsertIdentity(_ i: IdentityDTO) throws {
         try execute(
-            sql: "INSERT OR REPLACE INTO identity (id, name, email, text_signature) VALUES (?,?,?,?)",
-            arguments: [i.id, i.name, i.email, i.textSignature])
+            sql: "INSERT OR REPLACE INTO identity (id, name, email, text_signature, html_signature) VALUES (?,?,?,?,?)",
+            arguments: [i.id, i.name, i.email, i.textSignature, i.htmlSignature])
     }
 
     func upsertSubmission(_ s: SubmissionDTO) throws {

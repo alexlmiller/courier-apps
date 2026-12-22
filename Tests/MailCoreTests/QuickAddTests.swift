@@ -104,7 +104,8 @@ private func at(_ cal: Calendar, _ y: Int, _ m: Int, _ d: Int, _ h: Int = 0, _ m
 
     @Test func pastDateIsRefused() {
         let r = read("Dentist nov 14 2pm")
-        #expect(r.problem == .past(nextYear: at(cal, 2027, 11, 14, 14)) && r.start == nil, "refused; next year is offered, never taken")
+        #expect(r.problem == .past(nextYear: at(cal, 2027, 11, 14, 14)) && r.start == at(cal, 2026, 11, 14, 14) && r.end == at(cal, 2026, 11, 14, 14, 30), "flagged as past with next year offered, while start/end stay populated for editors")
+        #expect(EventFields(r) == nil, "QuickAdd still refuses to create a past event directly")
         #expect(read("Review today 9am").problem == .past(nextYear: nil))
         #expect(read("Review yesterday").problem == .past(nextYear: nil))
         #expect(read("Review jan 5 2026 3pm").problem == .past(nextYear: nil), "a typed year is never moved")

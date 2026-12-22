@@ -42,7 +42,7 @@ enum EditorLook {
     static let step: CGFloat = 26, markerGap: CGFloat = 8, quoteInset: CGFloat = 16
 
     static var text: PlatformColor { platform(Theme.ink) }
-    static let accent = platform(Theme.accent)
+    static var accent: PlatformColor { platform(Theme.accent) }
     static var quoteBar: PlatformColor { platform(Theme.chipEdge) }
 
     static func platform(_ c: Color) -> PlatformColor {
@@ -520,23 +520,34 @@ extension RichEditing {
         return true
     }
 
-    /// After a space is typed: "1. ", "1) ", "- " or "* " at the start of a line that is not an item makes it one.
+    /// After a space is typed: "1. ", "1) ", "- ", "* " or "> " at the start of a line formats it as a list item or blockquote.
     func autoformatAfterSpace() {
         guard !hasMarked else { return }
         let r = caret
         guard r.length == 0 else { return }
         let p = paragraph(at: r.location), prefix = NSRange(location: p.location, length: r.location - p.location)
-        guard prefix.length <= 3, let kind = ListRules.autoformat(text.substring(with: prefix)) else { return }
+        guard prefix.length <= 3, let auto = ListRules.autoformatBlock(text.substring(with: prefix)) else { return }
         var b = block(of: p)
-        guard b.list == nil else { return }
-        b.list = kind
-        // The paragraph again without the typed marks, as an item: one step of the undo gives the marks back.
+        let undoName: String
+        switch auto {
+        case .list(let kind):
+            guard b.list == nil else { return }
+            b.list = kind
+            undoName = kind == .number ? "Numbered List" : "Bulleted List"
+        case .quote:
+            guard !b.quote else { return }
+            b.quote = true
+            undoName = "Quote"
+        }
+        // The paragraph again without the typed marks, with the new block: one step of the undo gives the marks back.
         let rest = NSMutableAttributedString(attributedString: richStorage.attributedSubstring(from: NSRange(location: NSMaxRange(prefix), length: NSMaxRange(p) - NSMaxRange(prefix))))
         if rest.length > 0 {
-            rest.addAttribute(.courierBlock, value: b.code ?? 0, range: NSRange(location: 0, length: rest.length))
+            if let code = b.code {
+                rest.addAttribute(.courierBlock, value: code, range: NSRange(location: 0, length: rest.length))
+            }
             rest.addAttribute(.paragraphStyle, value: RichStorage.paragraphStyle(b), range: NSRange(location: 0, length: rest.length))
         }
-        replaceText(p, with: rest, name: kind == .number ? "Numbered List" : "Bulleted List")
+        replaceText(p, with: rest, name: undoName)
         caret = NSRange(location: p.location, length: 0)
         setTyping(RichStorage.inline(typing), b)
         formattingChanged()
@@ -617,6 +628,24 @@ extension RichEditing {
         guard !text.isEmpty else { return }
         replaceText(r, with: NSAttributedString(string: text, attributes: RichStorage.attributes(RichStorage.inline(typing), RichStorage.block(typing))), name: "Paste")
         caret = NSRange(location: r.location + (text as NSString).length, length: 0)
+    }
+
+    /// Safe rich text (bold, italic, underline, strikethrough, validated links, and list/quote blocks) at the selection.
+    func insertRich(text s: String, format: RichFormat, links: [LinkSpan]) {
+        guard !s.isEmpty else { return }
+        let r = caret
+        let attr = NSMutableAttributedString(attributedString: RichStorage.attributed(s, format, links))
+        // If the pasted snippet has no block styling of its own, inherit the current paragraph's block (e.g. inside a list).
+        let currentBlock = RichStorage.block(typing)
+        if format.blocks.isEmpty && !currentBlock.isPlain {
+            let whole = NSRange(location: 0, length: attr.length)
+            if let code = currentBlock.code { attr.addAttribute(.courierBlock, value: code, range: whole) }
+            attr.addAttribute(.paragraphStyle, value: RichStorage.paragraphStyle(currentBlock), range: whole)
+        }
+        replaceText(r, with: attr, name: "Paste")
+        caret = NSRange(location: r.location + attr.length, length: 0)
+        typingForCaret()
+        formattingChanged()
     }
 
     var formatState: FormatState {

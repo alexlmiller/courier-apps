@@ -12,7 +12,8 @@ extension AccountModel {
 
     public func quickAddParser(now: Date = Date()) -> QuickAdd {
         let ctx = context
-        return QuickAdd(now: now, settings: calendarSettings.quickAdd, calendarNames: calendars.map(\.name)) { text in
+        return QuickAdd(now: now, settings: calendarSettings.quickAdd,
+                        calendarNames: calendars.filter { !$0.readOnly }.map(\.name)) { text in
             ctx.suggestRecipients(matching: text, limit: 5).map { QuickAdd.Contact(name: $0.name, email: $0.email) }
         }
     }
@@ -114,7 +115,9 @@ extension AccountModel {
 
     /// The longest stretch of at least `atLeast` in a span with no timed event of the user's.
     func freeStretch(_ start: Date, _ end: Date, atLeast: TimeInterval) -> DateInterval? {
-        let items = ((try? context.mail.read { try $0.occurrences(from: start, to: end) }) ?? [])
+        let hidden = hiddenCalendars
+        let raw = (try? context.mail.read { try $0.occurrences(from: start, to: end) }) ?? []
+        let items = CalendarGrid.merge(raw, calendars: calendars, hidden: hidden).map(\.item)
             .filter { !$0.allDay && !$0.declined && !$0.cancelled && $0.start < end && $0.end > start }.sorted { $0.start < $1.start }
         var best: DateInterval?, cursor = start
         func consider(_ a: Date, _ b: Date) {
@@ -130,8 +133,10 @@ extension AccountModel {
 
     /// The user's timed events overlapping a span, by title: "free" or "overlaps Design sync" beside a time found in mail.
     public func busy(_ start: Date, _ end: Date) -> [String] {
-        let items = (try? context.mail.read { try $0.occurrences(from: start, to: end) }) ?? []
-        return items.filter { !$0.allDay && !$0.declined && !$0.cancelled && $0.start < end && $0.end > start }.map(\.summary)
+        let hidden = hiddenCalendars
+        let raw = (try? context.mail.read { try $0.occurrences(from: start, to: end) }) ?? []
+        return CalendarGrid.merge(raw, calendars: calendars, hidden: hidden).map(\.item)
+            .filter { !$0.allDay && !$0.declined && !$0.cancelled && $0.start < end && $0.end > start }.map(\.summary)
     }
 
     /// The email an event links to (its `mid:` LINK), when it is in the local store.

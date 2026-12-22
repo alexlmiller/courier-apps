@@ -27,8 +27,15 @@ final class CalendarScreen {
     var selected: String? { didSet { if selected != oldValue, detailsFor != nil, detailsFor != selected { detailsFor = nil; details = nil } } }
     var hourHeight: CGFloat { didSet { defaults.set(Double(hourHeight), forKey: Self.zoomKey) } }
     var sidebar: Bool { didSet { defaults.set(sidebar, forKey: Self.sidebarKey) } }
-    /// Calendar hrefs not drawn.
-    var hidden: Set<String> { didSet { defaults.set(Array(hidden).sorted(), forKey: Self.hiddenKey) } }
+    /// Calendar hrefs not drawn. Synced with `model.hiddenCalendars` so menu bar, day panel, lookup, and invites match.
+    var hidden: Set<String> {
+        didSet {
+            defaults.set(Array(hidden).sorted(), forKey: Self.hiddenKey)
+            if defaults === UserDefaults.standard, model.hiddenCalendars != hidden {
+                model.hiddenCalendars = hidden
+            }
+        }
+    }
     /// The all-day row shows every lane.
     var allDayOpen = false
     // Changing events (CalendarEditing.swift).
@@ -63,7 +70,11 @@ final class CalendarScreen {
         let zoom = defaults.object(forKey: Self.zoomKey) as? Double ?? 54
         hourHeight = min(max(CGFloat(zoom), Self.zoomRange.lowerBound), Self.zoomRange.upperBound)
         sidebar = defaults.object(forKey: Self.sidebarKey) as? Bool ?? true
-        hidden = Set(defaults.stringArray(forKey: Self.hiddenKey) ?? [])
+        let initialHidden = Set(defaults.stringArray(forKey: Self.hiddenKey) ?? [])
+        hidden = initialHidden
+        if defaults === UserDefaults.standard, model.hiddenCalendars != initialHidden {
+            model.hiddenCalendars = initialHidden
+        }
     }
 
     // MARK: What is shown
@@ -80,9 +91,9 @@ final class CalendarScreen {
         }
     }
 
-    /// The events of the shown calendars, one per event (spec "One event on several calendars").
+    /// The events of the shown calendars, one per event (spec "One event on several calendars"), hiding sync-rule mirrors too.
     var items: [GridEvent] {
-        CalendarGrid.merge(model.calendarItems.filter { !hidden.contains($0.calendarHref) }, calendars: model.calendars)
+        CalendarGrid.merge(model.calendarItems, calendars: model.calendars, hidden: hidden)
     }
 
     func load() { model.showCalendar(range) }
@@ -195,7 +206,7 @@ final class CalendarScreen {
     /// `N`: the next upcoming event, wherever it is.
     func nextUpcoming(now: Date = Date()) {
         let end = calendar.date(byAdding: .day, value: 14, to: now)!
-        let upcoming = CalendarGrid.merge(model.agenda.filter { !hidden.contains($0.calendarHref) }, calendars: model.calendars)
+        let upcoming = CalendarGrid.merge(model.agenda, calendars: model.calendars, hidden: hidden)
         guard let g = CalendarGrid.next(in: upcoming, now: now), g.item.start < end else { return }
         if mode == .month || !span.contains(g.item.start, calendar) {
             set(span.bringing(g.item.start, calendar), mode: mode == .month ? .week : nil, remember: true)

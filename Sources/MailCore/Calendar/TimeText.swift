@@ -16,12 +16,15 @@ public enum TimeText {
     typealias Span = (n: Double, unit: Character)
 
     enum Day: Sendable, Equatable {
-        case today, tomorrow, yesterday, nextWeek
+        case today, tonight, tomorrow, yesterday, nextWeek
         case weekday(Int, next: Bool)
         case date(month: Int, day: Int, year: Int?)
         /// A month alone ("mar 2027"): only a day reader takes it, as the month's first day.
         case month(Int, year: Int?)
     }
+
+    /// Default evening hour when "tonight" is typed without an explicit clock time (7:00 PM).
+    static let tonightHour = 19
 
     struct Parsed {
         var day: Day?
@@ -35,18 +38,64 @@ public enum TimeText {
 
     static let weekdays = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
     static let months = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
-    static let zones = ["et": "America/New_York", "est": "America/New_York", "edt": "America/New_York", "ct": "America/Chicago", "cst": "America/Chicago",
-                        "cdt": "America/Chicago", "mt": "America/Denver", "mst": "America/Denver", "mdt": "America/Denver", "pt": "America/Los_Angeles",
-                        "pst": "America/Los_Angeles", "pdt": "America/Los_Angeles", "utc": "UTC", "gmt": "UTC", "bst": "Europe/London",
-                        "cet": "Europe/Paris", "cest": "Europe/Paris", "jst": "Asia/Tokyo", "aest": "Australia/Sydney"]
+    static let zones = [
+        "et": "America/New_York", "est": "America/New_York", "edt": "America/New_York",
+        "ct": "America/Chicago", "cst": "America/Chicago", "cdt": "America/Chicago",
+        "mt": "America/Denver", "mst": "America/Denver", "mdt": "America/Denver",
+        "pt": "America/Los_Angeles", "pst": "America/Los_Angeles", "pdt": "America/Los_Angeles",
+        "akst": "America/Anchorage", "akdt": "America/Anchorage",
+        "hst": "Pacific/Honolulu",
+        "ast": "America/Halifax", "adt": "America/Halifax",
+        "nst": "America/St_Johns", "ndt": "America/St_Johns",
+        "brt": "America/Sao_Paulo",
+        "utc": "UTC", "gmt": "UTC",
+        "bst": "Europe/London",
+        "cet": "Europe/Paris", "cest": "Europe/Paris",
+        "eet": "Europe/Athens", "eest": "Europe/Athens",
+        "msk": "Europe/Moscow", "trt": "Europe/Istanbul", "gst": "Asia/Dubai",
+        "ist": "Asia/Kolkata", "ict": "Asia/Bangkok",
+        "sgt": "Asia/Singapore", "hkt": "Asia/Hong_Kong", "pht": "Asia/Manila",
+        "jst": "Asia/Tokyo", "kst": "Asia/Seoul",
+        "awst": "Australia/Perth", "acst": "Australia/Adelaide", "acdt": "Australia/Adelaide",
+        "aest": "Australia/Sydney", "aedt": "Australia/Sydney",
+        "nzst": "Pacific/Auckland", "nzdt": "Pacific/Auckland",
+    ]
     static let units: [String: Character] = ["m": "m", "min": "m", "mins": "m", "minute": "m", "minutes": "m", "h": "h", "hr": "h", "hrs": "h", "hour": "h",
                                              "hours": "h", "d": "d", "day": "d", "days": "d", "w": "w", "wk": "w", "wks": "w", "week": "w", "weeks": "w",
                                              "mo": "M", "mos": "M", "month": "M", "months": "M", "y": "y", "yr": "y", "yrs": "y", "year": "y", "years": "y"]
-    static let days: [String: Day] = ["today": .today, "tomorrow": .tomorrow, "tmrw": .tomorrow, "yesterday": .yesterday]
+    static let days: [String: Day] = ["today": .today, "tonight": .tonight, "tomorrow": .tomorrow, "tmrw": .tomorrow, "yesterday": .yesterday]
     private static let clockRe = try! NSRegularExpression(pattern: #"^(\d{1,2})(?::(\d{2}))?(am|pm|a|p)?$"#)
+    private static let offsetZoneRe = try! NSRegularExpression(pattern: #"^(?:utc|gmt)([+-])(?:(\d{1,2}):(\d{2})|(\d{2})(\d{2})|(\d{1,2}))$"#)
     private static let spanRe = try! NSRegularExpression(
         pattern: #"(\d+(?:\.\d+)?)(months|month|mos|mo|minutes|minute|mins|min|m|hours|hour|hrs|hr|h|days|day|d|weeks|week|wks|wk|w|years|year|yrs|yr|y)"#)
     private static let slashRe = try! NSRegularExpression(pattern: #"^(\d{1,2})/(\d{1,2})(?:/(\d{4}))?$"#)
+
+    /// A timezone abbreviation or numeric UTC/GMT offset (`"ist"`, `"utc+5:30"`, `"gmt-4"`).
+    static func timeZone(_ raw: String) -> TimeZone? {
+        let tok = raw.lowercased()
+        if let id = zones[tok] { return TimeZone(identifier: id) }
+        guard let g = groups(offsetZoneRe, tok), let sign = g[1] else { return nil }
+        let hours: Int, minutes: Int
+        if let hStr = g[2], let mStr = g[3], let h = Int(hStr), let m = Int(mStr) {
+            (hours, minutes) = (h, m)
+        } else if let hStr = g[4], let mStr = g[5], let h = Int(hStr), let m = Int(mStr) {
+            (hours, minutes) = (h, m)
+        } else if let hStr = g[6], let h = Int(hStr) {
+            (hours, minutes) = (h, 0)
+        } else {
+            return nil
+        }
+        guard minutes < 60 else { return nil }
+        let total = (hours * 3600 + minutes * 60) * (sign == "-" ? -1 : 1)
+        guard (-43_200...50_400).contains(total) else { return nil }
+        return TimeZone(secondsFromGMT: total)
+    }
+
+    /// Biases an unambiguous evening bare hour (`"tonight 8"` -> 20:00) to PM when paired with `.tonight`.
+    static func eveningBias(_ c: Clock) -> Clock {
+        guard !c.explicit, (1...11).contains(c.hour) else { return c }
+        return (c.hour + 12, c.minute, true)
+    }
 
     static func isCalendarUnit(_ u: Character) -> Bool { u == "d" || u == "w" || u == "M" || u == "y" }
 
@@ -145,7 +194,7 @@ public enum TimeText {
                 let y = year(next)
                 p.day = .month(m + 1, year: y); i += y == nil ? 1 : 2; continue
             }
-            if let z = zones[t].flatMap({ TimeZone(identifier: $0) }) { p.zone = z; i += 1; continue }
+            if let z = timeZone(t) { p.zone = z; i += 1; continue }
             if let s = spans(t) { p.spans += s; i += 1; continue }
             if let n = (t == "a" || t == "an") ? 1 : Double(t), let u = next.flatMap({ units[$0] }) { p.spans.append((n, u)); i += 2; continue }
             let parts = t.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
@@ -234,7 +283,7 @@ public enum TimeText {
         func plus(_ n: Int) -> Date? { cal.date(byAdding: .day, value: n, to: today) }
         let weekday = cal.component(.weekday, from: today)
         switch d {
-        case .today: return today
+        case .today, .tonight: return today
         case .tomorrow: return plus(1)
         case .yesterday: return plus(-1)
         case let .weekday(w, next):
@@ -281,7 +330,13 @@ public enum TimeText {
         guard p.end == nil else { return nil }
         if p.day == nil, p.start == nil { return offset(p.spans, from: now, hour: 8, calendar) }
         guard p.spans.isEmpty else { return nil }
-        return try? start(p, clock: p.start.map { settle($0) } ?? (8, 0), now: now, calendar).get()
+        let clock: (Int, Int)
+        if let s = p.start {
+            clock = settle(p.day == .tonight ? eveningBias(s) : s)
+        } else {
+            clock = p.day == .tonight ? (tonightHour, 0) : (8, 0)
+        }
+        return try? start(p, clock: clock, now: now, calendar).get()
     }
 
     // MARK: Events
@@ -300,7 +355,15 @@ public enum TimeText {
         }
         var first: (Int, Int)?, last: (Int, Int)?
         if let s = p.start {
-            if let e = p.end { let both = settle(s, e); first = both.start; last = both.end } else { first = settle(s) }
+            let biasedStart = p.day == .tonight ? eveningBias(s) : s
+            if let e = p.end {
+                let biasedEnd = p.day == .tonight ? eveningBias(e) : e
+                let both = settle(biasedStart, biasedEnd); first = both.start; last = both.end
+            } else {
+                first = settle(biasedStart)
+            }
+        } else if p.day == .tonight {
+            first = (tonightHour, 0)
         }
         switch start(p, clock: first, now: now, calendar) {
         case let .failure(problem): return .failure(problem)

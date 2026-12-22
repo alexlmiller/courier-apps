@@ -65,18 +65,60 @@ public enum ICalImport {
         guard started, stack.isEmpty else { throw Failure.invalid }
         guard !events.isEmpty else { throw Failure.noEvents }
         let zones = ICal.customZones(zoneLines)
-        var seen: Set<String> = []
-        return try events.map { lines in
-            if let uid = lines.first(where: { $0.name == "UID" })?.value, !seen.insert(uid).inserted { throw Failure.recurrence }
-            return try fields(lines, zones: zones)
+
+        // Track masters by UID so RECURRENCE-ID overrides in the same file don't fail as duplicate UIDs and
+        // exclude their original instant from the imported master via EXDATE (avoiding double-booking).
+        var masterIndexByUID: [String: Int] = [:]
+        var out: [EventFields] = []
+        var pendingOverrideExdates: [String: [Date]] = [:]
+
+        for lines in events {
+            let uid = lines.first(where: { $0.name == "UID" })?.value
+            let ridLine = lines.first(where: { $0.name == "RECURRENCE-ID" })
+            if let ridLine {
+                _ = try validate(ridLine, zones: zones, repeating: false)
+                guard let (ridInstant, _) = ICal.date(ridLine, zones: zones) else { throw Failure.date }
+                if let uid {
+                    pendingOverrideExdates[uid, default: []].append(ridInstant)
+                }
+                let status = lines.first(where: { $0.name == "STATUS" })?.value.trimmingCharacters(in: .whitespaces).uppercased()
+                if status == "CANCELLED" {
+                    // A cancelled exception only removes that occurrence from its series.
+                    continue
+                }
+                var standalone = try fields(lines, zones: zones, allowRecurrenceId: true)
+                standalone.recurrence = nil
+                standalone.exdates = []
+                out.append(standalone)
+            } else {
+                if let uid, masterIndexByUID[uid] != nil { throw Failure.recurrence }
+                let parsed = try fields(lines, zones: zones, allowRecurrenceId: false)
+                if let uid { masterIndexByUID[uid] = out.count }
+                out.append(parsed)
+            }
         }
+
+        for (uid, instants) in pendingOverrideExdates {
+            guard let idx = masterIndexByUID[uid] else { continue }
+            var merged = Set(out[idx].exdates)
+            merged.formUnion(instants)
+            out[idx].exdates = merged.sorted()
+        }
+
+        guard !out.isEmpty else { throw Failure.scheduling }
+        return out
     }
 
-    private static func fields(_ lines: [ICal.Line], zones: [String: CustomZone]) throws -> EventFields {
+    private static func fields(_ lines: [ICal.Line], zones: [String: CustomZone], allowRecurrenceId: Bool) throws -> EventFields {
         var props: [String: ICal.Line] = [:]
+        var exdateLines: [ICal.Line] = []
         for line in lines {
             switch line.name {
-            case "EXDATE", "RDATE", "EXRULE", "RECURRENCE-ID": throw Failure.recurrence
+            case "RDATE", "EXRULE": throw Failure.recurrence
+            case "RECURRENCE-ID":
+                guard allowRecurrenceId else { throw Failure.recurrence }
+            case "EXDATE":
+                exdateLines.append(line)
             case "UID", "DTSTART", "DTEND", "DURATION", "STATUS", "RRULE", "SUMMARY", "LOCATION", "DESCRIPTION", "URL":
                 guard props.updateValue(line, forKey: line.name) == nil else { throw Failure.invalid }
             default: break
@@ -97,6 +139,16 @@ public enum ICalImport {
                   !duration.hasSuffix("T"), !(allDay && duration.contains("T")) else { throw Failure.date }
         }
 
+        var exdates: Set<Date> = []
+        for line in exdateLines {
+            for part in line.value.split(separator: ",", omittingEmptySubsequences: false) {
+                let single = ICal.Line(name: "EXDATE", params: line.params, value: String(part).trimmingCharacters(in: .whitespaces))
+                _ = try validate(single, zones: zones, repeating: false)
+                guard let (date, _) = ICal.date(single, zones: zones) else { throw Failure.date }
+                exdates.insert(date)
+            }
+        }
+
         // A new UID is generated on save. Some exporters omit the original altogether.
         props["UID"] = ICal.Line(name: "UID", params: [:], value: "import")
         guard let e = ICal.event(Array(props.values), zones: zones) else { throw Failure.date }
@@ -109,7 +161,7 @@ public enum ICalImport {
         if let raw = e.url, let link = URL(string: raw), case .browser = Links.action(link) { url = link.absoluteString }
         return EventFields(summary: e.summary.isEmpty ? "Untitled event" : e.summary, start: e.start, end: end,
                            allDay: e.allDay, timeZone: zone, location: e.location, notes: e.description,
-                           url: url, recurrence: rule, alerts: [])
+                           url: url, recurrence: rule, alerts: [], exdates: exdates.sorted())
     }
 
     private static func validDate(_ value: String) -> Bool {

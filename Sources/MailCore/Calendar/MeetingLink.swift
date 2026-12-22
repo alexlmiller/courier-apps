@@ -23,6 +23,7 @@ extension CalendarItem {
         case "google meet", "meet": return "Meet"
         case "zoom", "zoom meeting": return "Zoom"
         case "teams", "microsoft teams", "microsoft teams meeting": return "Teams"
+        case "webex", "cisco webex", "webex meeting": return "Webex"
         case "online", "virtual", "video call", "meeting", "join", "join meeting": return service ?? place
         default: return place
         }
@@ -32,18 +33,37 @@ extension CalendarItem {
 /// Direct-launch deep links and PWA launch parameters for meeting URLs so joining invokes the
 /// native app (Zoom, Google Meet) instead of routing through a browser tab.
 public enum MeetingLink {
-    /// The parser and the short labels share the same set of meeting hosts.
-    public static func service(_ url: URL) -> String? {
+    /// Categorized meeting service for native app launch routing.
+    public enum Service: String, Sendable, Equatable, CaseIterable {
+        case zoom, meet, teams, webex, facetime, whereby, jitsi
+    }
+
+    /// Categorizes `url` into its meeting service, or nil if it isn't a recognized safe HTTPS meeting link.
+    public static func kind(_ url: URL) -> Service? {
         guard isSafeHTTPS(url), let host = url.host()?.lowercased() else { return nil }
         func matches(_ domain: String) -> Bool { host == domain || host.hasSuffix("." + domain) }
-        if matches("zoom.us") || matches("zoomgov.com") || matches("zoom.com") { return "Zoom" }
-        if matches("meet.google.com") { return "Meet" }
-        if matches("teams.microsoft.com") || matches("teams.live.com") || matches("teams.cloud.microsoft") { return "Teams" }
-        if matches("webex.com") { return "Webex" }
-        if matches("facetime.apple.com") { return "FaceTime" }
-        if matches("whereby.com") { return "Whereby" }
-        if matches("meet.jit.si") { return "Jitsi" }
+        if matches("zoom.us") || matches("zoomgov.com") || matches("zoom.com") { return .zoom }
+        if matches("meet.google.com") { return .meet }
+        if matches("teams.microsoft.com") || matches("teams.live.com") || matches("teams.cloud.microsoft") { return .teams }
+        if matches("webex.com") { return .webex }
+        if matches("facetime.apple.com") { return .facetime }
+        if matches("whereby.com") { return .whereby }
+        if matches("meet.jit.si") { return .jitsi }
         return nil
+    }
+
+    /// The parser and the short labels share the same set of meeting hosts.
+    public static func service(_ url: URL) -> String? {
+        switch kind(url) {
+        case .zoom: return "Zoom"
+        case .meet: return "Meet"
+        case .teams: return "Teams"
+        case .webex: return "Webex"
+        case .facetime: return "FaceTime"
+        case .whereby: return "Whereby"
+        case .jitsi: return "Jitsi"
+        case nil: return nil
+        }
     }
 
     /// Custom URL schemes registered by the Zoom client on Apple platforms.
@@ -152,6 +172,49 @@ public enum MeetingLink {
         guard isGoogleMeetURL(url), var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         comps.scheme = "gmeet"
         comps.host = "meet.google.com"
+        comps.port = nil
+        return comps.url
+    }
+
+    // MARK: - Microsoft Teams
+
+    /// Whether `url` is a direct Microsoft Teams meeting join link (`teams.microsoft.com`, `teams.live.com`, or
+    /// `teams.cloud.microsoft`).
+    public static func isTeamsURL(_ url: URL) -> Bool {
+        guard kind(url) == .teams else { return false }
+        let segments = url.pathComponents.filter { $0 != "/" }.map { $0.lowercased() }
+        guard !segments.isEmpty else { return false }
+        if segments.count >= 2, segments[0] == "l", segments[1] == "meetup-join" { return true }
+        if segments.count >= 2, segments[0] == "meet" { return true }
+        if segments.count >= 2, segments[0] == "dl", segments[1] == "launcher" { return true }
+        return false
+    }
+
+    /// Rewrites a direct Microsoft Teams join URL into its native app deep link (`msteams://...`).
+    public static func teamsAppURL(for url: URL) -> URL? {
+        guard isTeamsURL(url), var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        comps.scheme = "msteams"
+        comps.port = nil
+        return comps.url
+    }
+
+    // MARK: - Cisco Webex
+
+    /// Whether `url` is a direct Cisco Webex meeting join link (`*.webex.com`).
+    public static func isWebexURL(_ url: URL) -> Bool {
+        guard kind(url) == .webex else { return false }
+        let segments = url.pathComponents.filter { $0 != "/" }.map { $0.lowercased() }
+        guard !segments.isEmpty else { return false }
+        let first = segments[0]
+        if ["meet", "join", "m", "webappng"].contains(first) { return segments.count >= 2 }
+        if let last = segments.last, ["j.php", "k.php", "e.php", "c.php"].contains(last) { return true }
+        return false
+    }
+
+    /// Rewrites a direct Cisco Webex join URL into its native app deep link (`webex://...`).
+    public static func webexAppURL(for url: URL) -> URL? {
+        guard isWebexURL(url), var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        comps.scheme = "webex"
         comps.port = nil
         return comps.url
     }

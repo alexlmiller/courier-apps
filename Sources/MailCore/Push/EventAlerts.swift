@@ -35,6 +35,23 @@ extension AlertAction {
     }
 }
 
+/// Event alert notification action identifiers, including multi-interval snooze actions.
+public enum EventAlertAction {
+    public static let snooze5 = AlertAction.snoozeEvent
+    public static let snooze10 = "SNOOZE_EVENT_10"
+    public static let snooze15 = "SNOOZE_EVENT_15"
+
+    /// Minutes to snooze an event alert for a given action identifier, or nil if not a snooze action.
+    public static func snoozeMinutes(_ action: String) -> Int? {
+        switch action {
+        case snooze5: 5
+        case snooze10: 10
+        case snooze15: 15
+        default: nil
+        }
+    }
+}
+
 /// The ids an event alert push carries, plus what the extension adds once it has read the event.
 public struct EventAlertPayload: Sendable, Equatable {
     /// The account's id at its server.
@@ -95,8 +112,19 @@ public struct EventAlertPayload: Sendable, Equatable {
         title = (userInfo["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         end = (userInfo["end"] as? String).flatMap(Self.instant)
         location = userInfo["location"] as? String
-        guests = (userInfo["guests"] as? [Any])?.compactMap { $0 as? String } ?? []
-        guestCount = (userInfo["guestCount"] as? Int) ?? (userInfo["guestCount"] as? NSNumber)?.intValue ?? guests.count
+        if let rawGuests = userInfo["guests"] as? [Any] {
+            guests = rawGuests.compactMap { $0 as? String }
+        } else if let json = userInfo["guestsJson"] as? String,
+                  let data = json.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            guests = decoded
+        } else {
+            guests = []
+        }
+        guestCount = (userInfo["guestCount"] as? Int)
+            ?? (userInfo["guestCount"] as? NSNumber)?.intValue
+            ?? (userInfo["guestCount"] as? String).flatMap(Int.init)
+            ?? guests.count
         calendarColor = userInfo["calendarColor"] as? String
     }
 
@@ -111,6 +139,12 @@ public struct EventAlertPayload: Sendable, Equatable {
         out["end"] = end.map(Self.format)
         out["location"] = location
         out["calendarColor"] = calendarColor
+        if !guests.isEmpty, let data = try? JSONEncoder().encode(guests) {
+            out["guestsJson"] = String(decoding: data, as: UTF8.self)
+        }
+        if guestCount > 0 {
+            out["guestCount"] = String(guestCount)
+        }
         return out
     }
 

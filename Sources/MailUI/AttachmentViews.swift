@@ -22,8 +22,23 @@ struct AttachmentChips: View {
     @ScaledMetric(relativeTo: .subheadline) private var widest: CGFloat = 260
 
     var body: some View {
-        FlowRow(spacing: 8) {
-            ForEach(items) { a in chip(a) }
+        VStack(alignment: .leading, spacing: 6) {
+            FlowRow(spacing: 8) {
+                ForEach(items) { a in chip(a) }
+                #if os(macOS)
+                if items.count >= 2 {
+                    Button { saveAll() } label: {
+                        Label("Save All", systemImage: "arrow.down.circle")
+                            .scaledFont(12, weight: .medium)
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Theme.accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Save all \(items.count) attachments to Downloads")
+                }
+                #endif
+            }
         }
     }
 
@@ -59,7 +74,53 @@ struct AttachmentChips: View {
             Button("Save to Downloads") { model.download(a) { Self.saveToDownloads($0) } }
             #endif
         }
+        #if os(macOS)
+        .onDrag {
+            if let url = localURL(for: a), let provider = NSItemProvider(contentsOf: url) {
+                return provider
+            }
+            return NSItemProvider()
+        }
+        #endif
     }
+
+    #if os(macOS)
+    private func localURL(for a: Attachment) -> URL? {
+        if let url = model.localFiles[a.id], FileManager.default.fileExists(atPath: url.path) { return url }
+        guard let rel = a.file else { return nil }
+        let url = model.context.files.appending(path: rel)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private func saveAll() {
+        let toSave = items
+        Task { @MainActor in
+            var saved: [URL] = []
+            for a in toSave {
+                if let url = try? await model.context.open(a),
+                   let dest = Self.copyToDownloads(url) {
+                    saved.append(dest)
+                }
+            }
+            if !saved.isEmpty {
+                NSWorkspace.shared.activateFileViewerSelecting(saved)
+                model.show(notice: "Saved \(saved.count) files to Downloads")
+            }
+        }
+    }
+
+    private static func copyToDownloads(_ url: URL) -> URL? {
+        let fm = FileManager.default
+        guard let downloads = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first else { return nil }
+        var target = downloads.appending(path: url.lastPathComponent)
+        var n = 2
+        while fm.fileExists(atPath: target.path) {
+            target = downloads.appending(path: FileNames.numbered(url.lastPathComponent, n))
+            n += 1
+        }
+        return (try? fm.copyItem(at: url, to: target)) != nil ? target : nil
+    }
+    #endif
 
     static func icon(_ a: Attachment) -> String {
         let t = a.type
@@ -76,15 +137,9 @@ struct AttachmentChips: View {
     #if os(macOS)
     /// A copy keeps the quarantine attribute, so Gatekeeper still checks the file.
     static func saveToDownloads(_ url: URL) {
-        let fm = FileManager.default
-        guard let downloads = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first else { return }
-        var target = downloads.appending(path: url.lastPathComponent)
-        var n = 2
-        while fm.fileExists(atPath: target.path) {
-            target = downloads.appending(path: FileNames.numbered(url.lastPathComponent, n))
-            n += 1
+        if let target = copyToDownloads(url) {
+            NSWorkspace.shared.activateFileViewerSelecting([target])
         }
-        if (try? fm.copyItem(at: url, to: target)) != nil { NSWorkspace.shared.activateFileViewerSelecting([target]) }
     }
     #endif
 }

@@ -28,6 +28,18 @@ public final class ComposerSession {
     public private(set) var attachments: [DraftAttachment]
     /// True while one or more local files are uploading to the server's JMAP upload endpoint.
     public private(set) var uploadingAttachment = false
+    /// Non-blocking size warning when attached files exceed typical mail provider limits.
+    public private(set) var attachmentWarning: String?
+    /// Pre-attach / total attachment size threshold for warning (25 MB).
+    public static let attachmentSizeWarningBytes = 25 * 1024 * 1024
+    /// Optional scheduled delivery time (`HOLDUNTIL`). Nil sends immediately.
+    public var scheduledSendAt: Date?
+    /// Optional follow-up reminder time if no reply arrives after sending.
+    public var remindIfNoReply: Date?
+    /// Async recipient autocomplete results populated off the main actor.
+    public private(set) var cachedSuggestions: [EmailAddress] = []
+    public private(set) var cachedSuggestionsField: AddressField?
+    @ObservationIgnored private var suggestionsGeneration = 0
     public var identityId: String? {
         get { draft.identityId }
         set { draft.identityId = newValue; changed() }
@@ -83,9 +95,15 @@ public final class ComposerSession {
     /// A new message nothing was done to: closing it keeps nothing.
     public var untouched: Bool { fresh && !edited }
 
+    /// True when the draft appears to mention an attachment in subject/body while no files are attached.
+    public var mentionsMissingAttachment: Bool {
+        Draft.mentionsMissingAttachment(subject: subject, body: text, attachmentCount: attachments.count)
+    }
+
     nonisolated static func sameContent(_ a: Draft, _ b: Draft) -> Bool {
         a.to == b.to && a.cc == b.cc && (a.bcc ?? []) == (b.bcc ?? []) && a.subject == b.subject && a.body == b.body
             && (a.attachments ?? []) == (b.attachments ?? []) && a.identityId == b.identityId
+            && a.format == b.format && (a.links ?? []) == (b.links ?? []) && (a.track ?? false) == (b.track ?? false)
     }
 
     public var isReply: Bool { draft.inReplyTo != nil }
@@ -194,6 +212,34 @@ public final class ComposerSession {
         return model.context.suggestRecipients(matching: token, excluding: enteredEmails(), limit: 6)
     }
 
+    /// Refreshes `cachedSuggestions` off the main actor so typing in recipient fields never stutters.
+    public func refreshSuggestions(for field: AddressField?) {
+        suggestionsGeneration += 1
+        let generation = suggestionsGeneration
+        guard let field else {
+            cachedSuggestionsField = nil
+            cachedSuggestions = []
+            return
+        }
+        let token = activeToken(for: field)
+        guard !token.isEmpty else {
+            cachedSuggestionsField = field
+            cachedSuggestions = []
+            return
+        }
+        let excluded = enteredEmails()
+        let ctx = model.context
+        cachedSuggestionsField = field
+        Task.detached(priority: .userInitiated) {
+            let results = ctx.suggestRecipients(matching: token, excluding: excluded, limit: 6)
+            await MainActor.run {
+                guard generation == self.suggestionsGeneration else { return }
+                self.cachedSuggestionsField = field
+                self.cachedSuggestions = results
+            }
+        }
+    }
+
     /// Inserts an autocomplete suggestion into `field` (as a chip on Mac, or replacing the trailing token on iPhone).
     public func pickRecipient(_ address: EmailAddress, for field: AddressField, asChip: Bool) {
         guard editable else { return }
@@ -232,12 +278,18 @@ public final class ComposerSession {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                 do {
+                    if let fileSize = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                       fileSize > Self.attachmentSizeWarningBytes {
+                        let mb = Double(fileSize) / (1024 * 1024)
+                        self.attachmentWarning = String(format: "Large attachment (%.1f MB) may be rejected by some mail servers.", mb)
+                    }
                     let data = try Data(contentsOf: url)
                     let name = url.lastPathComponent.isEmpty ? "attachment" : url.lastPathComponent
                     let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
                     let attached = try await ctx.uploadAttachment(data: data, name: name, contentType: mime)
                     guard self.editable else { return }
                     self.attachments.append(attached)
+                    self.updateAttachmentSizeWarning()
                     self.changed()
                 } catch {
                     self.model.lastError = "Couldn't attach \(url.lastPathComponent): \(AccountModel.describe(error))"
@@ -246,11 +298,46 @@ public final class ComposerSession {
         }
     }
 
+    /// Uploads raw bytes (e.g. a pasted screenshot or clipboard image) and attaches them to this draft.
+    public func attach(data: Data, name: String, contentType: String) {
+        guard editable, !model.context.isSample, !data.isEmpty else { return }
+        uploadingAttachment = true
+        model.lastError = nil
+        if data.count > Self.attachmentSizeWarningBytes {
+            let mb = Double(data.count) / (1024 * 1024)
+            attachmentWarning = String(format: "Large attachment (%.1f MB) may be rejected by some mail servers.", mb)
+        }
+        let ctx = model.context
+        Task {
+            defer { self.uploadingAttachment = false }
+            do {
+                let attached = try await ctx.uploadAttachment(data: data, name: name, contentType: contentType)
+                guard self.editable else { return }
+                self.attachments.append(attached)
+                self.updateAttachmentSizeWarning()
+                self.changed()
+            } catch {
+                self.model.lastError = "Couldn't attach \(name): \(AccountModel.describe(error))"
+            }
+        }
+    }
+
+    private func updateAttachmentSizeWarning() {
+        let total = attachments.reduce(0) { $0 + $1.size }
+        if total > Self.attachmentSizeWarningBytes {
+            let mb = Double(total) / (1024 * 1024)
+            attachmentWarning = String(format: "Attachments total %.1f MB — some mail servers reject messages over 25 MB.", mb)
+        } else {
+            attachmentWarning = nil
+        }
+    }
+
     private static func separate(_ joined: String) -> String { "Separate the addresses in “\(joined)” with commas." }
 
     public func remove(_ file: DraftAttachment) {
         guard editable, let i = attachments.firstIndex(of: file) else { return }
         attachments.remove(at: i)
+        updateAttachmentSizeWarning()
         changed()
     }
 
@@ -258,6 +345,7 @@ public final class ComposerSession {
     public func remove(at index: Int, _ file: DraftAttachment) {
         guard editable, attachments.indices.contains(index), attachments[index] == file else { return }
         attachments.remove(at: index)
+        updateAttachmentSizeWarning()
         changed()
     }
 
@@ -330,7 +418,7 @@ public final class ComposerSession {
     }
 
     /// The card or sheet can close once the final edits are safe locally, before the first network request.
-    public func send(done: Bool? = nil, onSaved: (() -> Void)? = nil) async -> Bool {
+    public func send(done: Bool? = nil, sendAt: Date? = nil, remindIfNoReply: Date? = nil, onSaved: (() -> Void)? = nil) async -> Bool {
         guard model.access.canSend else { model.lastError = "Sending is unavailable. You can keep editing the draft."; return false }
         guard editable else { return false }
         guard !uploadingAttachment else { model.lastError = "Wait for the attachments to finish uploading."; return false }
@@ -354,7 +442,10 @@ public final class ComposerSession {
         let handoff: (() -> Void)? = onSaved.map { close in
             { self.finish(); close() }
         }
-        let ok = await model.sendComposed(draft, done: done ?? (thread != nil), onSaved: handoff)
+        let ok = await model.sendComposed(draft, done: done ?? (thread != nil),
+                                          sendAt: sendAt ?? scheduledSendAt,
+                                          remindIfNoReply: remindIfNoReply ?? self.remindIfNoReply,
+                                          onSaved: handoff)
         sending = false
         if ok && !finished { finish() }
         return ok

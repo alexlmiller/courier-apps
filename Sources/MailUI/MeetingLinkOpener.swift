@@ -54,6 +54,17 @@ extension MeetingLink {
             }
             return
         }
+        if let nativeURL = teamsAppURL(for: url) ?? webexAppURL(for: url),
+           UIApplication.shared.canOpenURL(nativeURL) {
+            UIApplication.shared.open(nativeURL, options: [:]) { opened in
+                if !opened {
+                    Task { @MainActor in
+                        UIApplication.shared.open(url)
+                    }
+                }
+            }
+            return
+        }
         UIApplication.shared.open(url)
         #endif
     }
@@ -70,6 +81,12 @@ extension MeetingLink {
             if launch(appURL) { return }
         }
         if isGoogleMeetURL(url), openMeetApp(url) {
+            return
+        }
+        if let teamsURL = teamsAppURL(for: url), canOpen(teamsURL), launch(teamsURL) {
+            return
+        }
+        if let webexURL = webexAppURL(for: url), canOpen(webexURL), launch(webexURL) {
             return
         }
         _ = launch(url)

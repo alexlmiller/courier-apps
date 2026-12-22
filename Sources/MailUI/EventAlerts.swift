@@ -39,14 +39,18 @@ extension AlertCenter {
         let join = UNNotificationAction(identifier: AlertAction.join, title: "Join", options: front, icon: .init(systemImageName: "video"))
         let directions = UNNotificationAction(identifier: AlertAction.directions, title: "Directions", options: front,
                                               icon: .init(systemImageName: "map"))
-        let snooze = UNNotificationAction(identifier: AlertAction.snoozeEvent, title: "Snooze 5 min", options: [],
-                                          icon: .init(systemImageName: "clock.arrow.circlepath"))
+        let snooze5 = UNNotificationAction(identifier: EventAlertAction.snooze5, title: "Snooze 5 min", options: [],
+                                           icon: .init(systemImageName: "clock.arrow.circlepath"))
+        let snooze10 = UNNotificationAction(identifier: EventAlertAction.snooze10, title: "Snooze 10 min", options: [],
+                                            icon: .init(systemImageName: "clock.arrow.circlepath"))
+        let snooze15 = UNNotificationAction(identifier: EventAlertAction.snooze15, title: "Snooze 15 min", options: [],
+                                            icon: .init(systemImageName: "clock.arrow.circlepath"))
         let late = UNNotificationAction(identifier: AlertAction.runningLate, title: "Running Late", options: [.foreground],
                                         icon: .init(systemImageName: "figure.walk"))
         let email = UNNotificationAction(identifier: AlertAction.emailGuests, title: "Email Guests", options: [.foreground],
                                          icon: .init(systemImageName: "envelope"))
         func category(_ id: String, _ first: [UNNotificationAction]) -> UNNotificationCategory {
-            UNNotificationCategory(identifier: id, actions: first + [snooze, late, email], intentIdentifiers: [],
+            UNNotificationCategory(identifier: id, actions: first + [snooze5, snooze10, snooze15, late, email], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Event", categorySummaryFormat: "%u more calendar alerts", options: [])
         }
         return [category(AlertCategory.event, [join]), category(AlertCategory.eventPlace, [directions]),
@@ -138,13 +142,19 @@ extension AlertCenter {
             try? await model.context.syncCalendars()
             event = model.context.eventAlertEvent(pushed)
         }
+        if let minutes = EventAlertAction.snoozeMinutes(action) {
+            resumeForAction()
+            do {
+                _ = try await model.context.snoozeEventAlert(pushed, minutes: minutes)
+            } catch {
+                await scheduleLocalEventSnooze(pushed, event: event, in: model, minutes: minutes)
+            }
+            await stopAfterBackgroundAction()
+            return
+        }
         switch action {
         case AlertAction.join:
             if let url = pushed.join ?? event?.join, SignInLink.clean(url.absoluteString) != nil { MeetingLink.open(url) }
-        case AlertAction.snoozeEvent:
-            resumeForAction()
-            _ = try? await model.context.snoozeEventAlert(pushed, minutes: 5)
-            await stopAfterBackgroundAction()
         case AlertAction.emailGuests, AlertAction.runningLate:
             guard let event, !event.guests.isEmpty, let app else { return }
             app.currentId = model.id
@@ -166,5 +176,35 @@ extension AlertCenter {
         default:
             break
         }
+    }
+
+    private func scheduleLocalEventSnooze(_ pushed: EventAlertPayload, event: EventAlertEvent?, in model: AccountModel, minutes: Int) async {
+        let multi = (app?.models.filter { !AppState.isSample($0.id) }.count ?? 0) > 1
+        let account = multi ? model.record.name : nil
+        let text: EventAlertText
+        if let event {
+            text = EventAlertText(event: event, account: account)
+        } else {
+            text = EventAlertText.served(pushed, subtitle: "Snoozed \(minutes) min", body: "", account: account)
+        }
+        var payload = pushed
+        payload.enriched = true
+        payload.localAccountId = model.id
+        if let event {
+            payload.join = event.join
+            payload.location = event.location
+        }
+        let c = UNMutableNotificationContent()
+        c.title = text.title
+        c.subtitle = text.subtitle
+        c.body = text.body
+        c.categoryIdentifier = EventAlertPayload.category(join: payload.join, location: payload.location)
+        c.threadIdentifier = "\(model.id)/calendar"
+        c.userInfo = payload.userInfo
+        c.sound = UNNotificationSound(named: UNNotificationSoundName("calendar.caf"))
+        c.interruptionLevel = .timeSensitive
+        let id = "\(EventAlertPayload.notificationId(local: model.id, href: payload.eventHref, start: payload.start))/snooze-\(minutes)"
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: TimeInterval(max(1, minutes) * 60), repeats: false)
+        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: trigger))
     }
 }

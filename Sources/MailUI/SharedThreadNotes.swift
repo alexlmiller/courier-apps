@@ -109,8 +109,6 @@ struct SharedThreadNotes: View {
             }
             .buttonStyle(.plain)
             if open {
-                Text("Only \(model.record.name) members and agents with notes access can see this. Dismissing clears your tag and removes the thread from your inbox.")
-                    .foregroundStyle(Theme.secondary).font(.caption)
                 if thread?.hasOlderNotes == true {
                     Button("Show earlier notes") {
                         perform("Couldn’t load earlier notes.") { try await model.loadOlderNotes(threadId: threadId) }
@@ -162,36 +160,92 @@ struct SharedThreadNotes: View {
         }
     }
 
+    private var mentionQuery: String? {
+        guard let last = text.split(omittingEmptySubsequences: false, whereSeparator: \.isWhitespace).last,
+              last.hasPrefix("@") else { return nil }
+        return String(last.dropFirst()).lowercased()
+    }
+
+    private var mentionCandidates: [String] {
+        guard let q = mentionQuery else { return [] }
+        return model.collaborationMembers.filter { member in
+            !tags.contains(member) && (q.isEmpty || member.lowercased().hasPrefix(q))
+        }
+    }
+
+    private func insertMention(_ member: String) {
+        if let at = text.lastIndex(of: "@") {
+            text = String(text[..<at]) + "@\(member) "
+        } else {
+            if !text.isEmpty, text.last?.isWhitespace != true { text += " " }
+            text += "@\(member) "
+        }
+    }
+
+    private func submitNote() {
+        guard !trimmed.isEmpty, !tooLong, !working else { return }
+        let body = trimmed, members = tags
+        perform("Couldn’t save this note. Check the mentions and try again.") {
+            try await model.postNote(threadId: threadId, body: body, mentions: members)
+            text = ""
+        }
+    }
+
     private var editor: some View {
         VStack(alignment: .leading, spacing: 8) {
             TextField("Add an internal note", text: $text, axis: .vertical)
                 .lineLimit(1...6).textFieldStyle(.plain).scaledFont(16)
                 .padding(10).background(Theme.card, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.edge, lineWidth: 1))
+                #if os(macOS)
+                .onKeyPress(.return) {
+                    if NSEvent.modifierFlags.contains(.command) {
+                        submitNote()
+                        return .handled
+                    }
+                    return .ignored
+                }
+                #endif
+            if !mentionCandidates.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(mentionCandidates.prefix(6), id: \.self) { member in
+                        Button("@" + member) { insertMention(member) }
+                            .buttonStyle(.plain)
+                            .scaledFont(12, weight: .medium)
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Theme.accent.opacity(0.12), in: Capsule())
+                    }
+                }
+            }
             if !tags.isEmpty {
                 Text("Tagging " + tags.map { "@" + $0 }.joined(separator: ", "))
                     .foregroundStyle(Theme.label).font(.caption)
             }
             if tooLong { Text("Use up to 4,096 bytes and 16 tags.").foregroundStyle(Theme.danger) }
             HStack {
-                Menu {
-                    ForEach(model.collaborationMembers, id: \.self) { id in
-                        Button("@" + id) {
-                            if !text.isEmpty, text.last?.isWhitespace != true { text += " " }
-                            text += "@" + id + " "
-                        }.disabled(tags.contains(id))
-                    }
-                } label: { Label("Mention", systemImage: "at") }
-                    .fixedSize().disabled(model.collaborationMembers.isEmpty)
+                if !model.collaborationMembers.isEmpty {
+                    Menu {
+                        ForEach(model.collaborationMembers, id: \.self) { id in
+                            Button("@" + id) {
+                                if !text.isEmpty, text.last?.isWhitespace != true { text += " " }
+                                text += "@" + id + " "
+                            }.disabled(tags.contains(id))
+                        }
+                    } label: { Label("Mention", systemImage: "at").foregroundStyle(Theme.secondary) }
+                        .fixedSize()
+                }
                 Spacer()
-                Button("Post note") {
-                    let body = trimmed, members = tags
-                    perform("Couldn’t save this note. Check the mentions and try again.") {
-                        try await model.postNote(threadId: threadId, body: body, mentions: members)
-                        text = ""
+                Button(action: submitNote) {
+                    HStack(spacing: 6) {
+                        Text("Post note")
+                        #if os(macOS)
+                        ButtonKey("⌘↩", dark: true)
+                        #endif
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(trimmed.isEmpty || tooLong || model.collaborationMembers.isEmpty)
+                .buttonStyle(PrimaryButtonStyle())
+                .disabled(trimmed.isEmpty || tooLong)
             }
         }.disabled(working)
     }

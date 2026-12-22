@@ -6,9 +6,9 @@ import SwiftUI
 // Changing events on the Mac (spec "Mac": Quick add, Event details, Editor, Questions before a change): the state of
 // each panel and the flow every change takes through "Change which events?" and "Tell the guests?".
 
-/// A drag on the grid: moving or resizing a block, or drawing a new one.
+/// A drag on the grid: moving or resizing a block (top or bottom edge), or drawing a new one.
 struct GridDrag: Equatable {
-    enum Kind: Equatable { case move, resize, create }
+    enum Kind: Equatable { case move, resize, resizeTop, create }
     var kind: Kind
     var id: String?
     /// Day column and quarter hours from the start of the day (`create`), or moved by (`move`, `resize`).
@@ -313,9 +313,9 @@ extension CalendarScreen {
 
     // MARK: Dragging
 
-    /// A block dropped `quarters` of an hour and `days` columns away, or its end moved: the change goes through the
-    /// questions like any other.
-    func drop(_ item: CalendarItem, days: Int, quarters: Int, resize: Bool) {
+    /// A block dropped `quarters` of an hour and `days` columns away, or its start/end moved: the change goes through
+    /// the questions like any other.
+    func drop(_ item: CalendarItem, days: Int, quarters: Int, resize: Bool, resizeTop: Bool = false) {
         guard !readOnly(item), days != 0 || quarters != 0 else { drag = nil; return }
         Task {
             guard let d = await model.eventDetails(item) else { drag = nil; return }
@@ -323,7 +323,9 @@ extension CalendarScreen {
             guard d.mine else { drag = nil; model.show(notice: "Only the organizer can move “\(item.shownTitle)”"); return }
             var f = d.fields
             let delta = TimeInterval(quarters * 900)
-            if resize {
+            if resizeTop {
+                f.start = min(f.start.addingTimeInterval(delta), f.end.addingTimeInterval(-900))
+            } else if resize {
                 f.end = max(f.end.addingTimeInterval(delta), f.start.addingTimeInterval(900))
             } else {
                 let length = f.end.timeIntervalSince(f.start)

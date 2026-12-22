@@ -32,6 +32,7 @@ public struct SignInView: View {
             ScrollView { form }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.ground)
     }
 
     private var form: some View {
@@ -47,12 +48,12 @@ public struct SignInView: View {
                 if step == .connecting {
                     HStack {
                         ProgressView().controlSize(.small)
-                        Text("Connecting this device. This can take a few seconds.")
+                        Text("Connecting…")
                     }
                 } else if useToken {
-                    Text("Use the client hostname and a JMAP app password from My account → App permissions. App passwords sync mail only.")
+                    Text("Client hostname and JMAP app password (mail only).")
                 } else {
-                    Text("Get the server address from My account → Apps. Sign in with your own login and passkey. Shared inboxes appear automatically.")
+                    Text("Sign in with your server address.")
                 }
             }
             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

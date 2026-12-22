@@ -3,6 +3,25 @@ import CryptoKit
 import MailCore
 import Observation
 
+/// Device-local preference for `HOLDFOR` delayed send (Undo Send window in seconds).
+public enum SendDelaySettings {
+    public static let key = "courier.undoSendSeconds"
+    public static let choices = [0, 5, 10, 20, 30]
+
+    public static var current: Int {
+        get {
+            guard UserDefaults.standard.object(forKey: key) != nil else { return 10 }
+            let value = UserDefaults.standard.integer(forKey: key)
+            return choices.contains(value) ? value : 10
+        }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+
+    public static func label(_ seconds: Int) -> String {
+        seconds == 0 ? "Off" : "\(seconds)s"
+    }
+}
+
 /// The view state of one account. It reads only the local store; the account's context changes the
 /// store and names what changed, and this model patches exactly those rows (design.md "Architecture").
 @MainActor @Observable
@@ -115,7 +134,40 @@ public final class AccountModel: Identifiable {
         set { if newValue { expandedRollupLanes.insert("dev") } else { expandedRollupLanes.remove("dev") } }
     }
     /// Delay in seconds requested on interactive sends when the server supports `FUTURERELEASE` (`HOLDFOR`).
-    public var undoSendSeconds = 10
+    public var undoSendSeconds = SendDelaySettings.current
+    /// Expanded rollup group IDs kept on the model so periodic sync ticks do not collapse user disclosures.
+    public var expandedRollupGroups: Set<String> = []
+    /// Snoozed threads and follow-up reminders for this account, ordered by wake time.
+    public private(set) var snoozedThreads: [SnoozedThread] = []
+    /// Count of active snoozed threads and reminders.
+    public private(set) var snoozeCount = 0
+    /// Active snooze or follow-up reminder by thread id.
+    public private(set) var snoozeByThread: [String: SnoozedThread] = [:]
+    /// Pending scheduled sends (`HOLDUNTIL`) for this account, ordered by send time.
+    public private(set) var scheduledSends: [ScheduledSubmission] = []
+    /// Whether the server advertises personal `ThreadNote` support.
+    public private(set) var supportsThreadNotes = false
+    /// Personal notes attached to the currently selected thread.
+    public private(set) var threadNotes: [ThreadNoteDTO] = []
+    public private(set) var loadingThreadNotes = false
+    private var threadNotesTask: Task<Void, Never>?
+    /// Per-sender and per-domain push alert overrides (`alerts.senderOverrides`).
+    public private(set) var senderAlertOverrides: [String: SenderAlertMode] = [:]
+    /// Sent thread IDs that have at least one tracked open event, for Sent-list read receipts.
+    public private(set) var openedThreadIds: Set<String> = []
+    /// Cached `cid:` data URIs for inline images of the open thread (`emailId -> [lowercasedCid: dataURI]`).
+    public private(set) var inlineImagesByEmail: [String: [String: String]] = [:]
+    /// Recent searches for this account (persisted locally, MRU order).
+    public private(set) var recentSearches: [String] = []
+    /// Calendar hrefs hidden by the user on this device (shared across calendar grid, day panel, menu bar, agenda, and invites).
+    public static let hiddenCalendarsKey = "calendar.hidden"
+    public var hiddenCalendars: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "calendar.hidden") ?? []) {
+        didSet {
+            guard hiddenCalendars != oldValue else { return }
+            UserDefaults.standard.set(Array(hiddenCalendars).sorted(), forKey: Self.hiddenCalendarsKey)
+            reloadInvitations()
+        }
+    }
     /// The last triage action, shown as a toast with Undo for 8 s; `Z` takes back the newest of `undoStack`.
     public private(set) var toast: UndoRecord?
     /// The lanes with their counts, for tabs and stacks. Read again after every change, debounced.
@@ -163,6 +215,7 @@ public final class AccountModel: Identifiable {
         let updated = UserDefaults.standard.double(forKey: Self.updatedKey(record.id))
         if updated > 0 { lastUpdated = Date(timeIntervalSince1970: updated) }
         imageSenders = Set(UserDefaults.standard.stringArray(forKey: "imageSenders.\(record.id)") ?? [])
+        recentSearches = RecentSearches.load(accountId: record.id)
         tracksOpens = (try? context.mail.read { try $0.tracksOpens() }) ?? false
         calendarSettings = context.calendarSettings()
         reloadFeeds()
@@ -174,6 +227,26 @@ public final class AccountModel: Identifiable {
     static func forgetDefaults(_ id: String) {
         UserDefaults.standard.removeObject(forKey: updatedKey(id))
         UserDefaults.standard.removeObject(forKey: "imageSenders.\(id)")
+        RecentSearches.clear(accountId: id)
+    }
+
+    public func recordRecentSearch(_ query: String) {
+        recentSearches = RecentSearches.record(query, accountId: id)
+    }
+
+    public func removeRecentSearch(_ query: String) {
+        recentSearches = RecentSearches.remove(query, accountId: id)
+    }
+
+    public func clearRecentSearches() {
+        RecentSearches.clear(accountId: id)
+        recentSearches = []
+    }
+
+    /// Re-reads hidden calendar preferences from UserDefaults (e.g. when toggled from another window).
+    public func syncHiddenCalendarsFromDefaults() {
+        let stored = Set(UserDefaults.standard.stringArray(forKey: Self.hiddenCalendarsKey) ?? [])
+        if stored != hiddenCalendars { hiddenCalendars = stored }
     }
 
     /// Sends that wait for the server, oldest first.
@@ -212,10 +285,12 @@ public final class AccountModel: Identifiable {
         identities = Self.readIdentities(context)
         reloadList()
         reloadLanes()
+        reloadSnoozed()
         reloadWork()
         reloadQuickActions()
         reloadAgenda()
         reloadBeacon()
+        reloadOpenedThreads()
         watchBeacon()
         let ctx = context
         Task.detached(priority: .utility) { try? await ctx.purgeFiles() }
@@ -233,6 +308,7 @@ public final class AccountModel: Identifiable {
                 await context.syncCalendarSettingsFromServer()
                 await context.syncQuickActionsFromServer()
                 await checkLearnsTriage()
+                await checkServerParityCapabilities()
                 await refreshMarketingDigest()
             }
         }
@@ -251,6 +327,8 @@ public final class AccountModel: Identifiable {
                 patch(ids)
             }
             scheduleLanes()
+            reloadSnoozed()
+            reloadScheduledSends()
             reloadBeacon()
         case .lanesChanged:
             splitRevision &+= 1
@@ -397,6 +475,7 @@ public final class AccountModel: Identifiable {
             selectedMailbox = Commands.inbox(self)
         }
         splitConflict = conflict
+        AlertCenter.shared.refreshBadge()
     }
 
     /// Counts follow changes within 300 ms, at most once per burst of sync.
@@ -500,6 +579,18 @@ public final class AccountModel: Identifiable {
         if refreshGroups { reloadRollups() }
         if case .search(let text) = selector { return search(text) }
         endSearch()
+        if selector == .role("snoozed") {
+            listMailboxId = nil
+            let snoozed = (try? context.snoozedThreads(includeReminders: true)) ?? []
+            snoozedThreads = snoozed
+            snoozeCount = snoozed.count
+            snoozeByThread = Dictionary(snoozed.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            rows = markDrafts(snoozed.map(\.thread), fresh: true)
+            frontier = nil
+            hasMore = false
+            if let s = selection, s != pinned, !rows.contains(where: { $0.id == s }) { selection = nil }
+            return
+        }
         if refreshGroups, let lane = rollupLane, rollupCache[lane] == nil {
             // A cold switch has no safe rows until the collapsed membership is known.
             if listMailboxId != Lane.listId(lane) {
@@ -582,6 +673,11 @@ public final class AccountModel: Identifiable {
             if let s = selection, ids.contains(s) { reloadThread() }
             return
         }
+        if selectedMailbox == .role("snoozed") {
+            reloadList()
+            if let s = selection, ids.contains(s) { reloadThread() }
+            return
+        }
         guard let mailboxId = listMailboxId, ids.count <= Self.patchLimit else {
             reloadList()
             if let s = selection, ids.contains(s) { reloadThread() }
@@ -629,6 +725,243 @@ public final class AccountModel: Identifiable {
             if let id = d.serverEmailId { unavailable.insert(id) }
         }
         unavailableServerDraftIds = unavailable
+        reloadScheduledSends()
+    }
+
+    // MARK: Snoozed, Scheduled Sends & Server Parity
+
+    public func activeSnooze(for threadId: String) -> SnoozedThread? {
+        snoozeByThread[threadId]
+    }
+
+    private var snoozedLoad = 0
+
+    public func reloadSnoozed() {
+        snoozedLoad += 1
+        let generation = snoozedLoad
+        let ctx = context
+        Task.detached(priority: .utility) {
+            let list = (try? ctx.snoozedThreads(includeReminders: true)) ?? []
+            await MainActor.run {
+                guard generation == self.snoozedLoad else { return }
+                self.snoozedThreads = list
+                self.snoozeCount = list.count
+                self.snoozeByThread = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                if self.selectedMailbox == .role("snoozed") {
+                    let next = self.markDrafts(list.map(\.thread), fresh: true)
+                    if next != self.rows { self.rows = next }
+                    if let s = self.selection, s != self.pinned, !self.rows.contains(where: { $0.id == s }) {
+                        self.selection = nil
+                    }
+                }
+            }
+        }
+    }
+
+    public func unsnooze(_ threadIds: [String]) {
+        guard !threadIds.isEmpty else { return }
+        if selectedMailbox == .role("snoozed") {
+            advanceSelectionPast(Set(threadIds))
+        }
+        let ctx = context
+        perform {
+            try await ctx.unsnooze(threadIds: threadIds)
+            self.reloadSnoozed()
+            self.show(notice: threadIds.count == 1 ? "Unsnoozed" : "Unsnoozed \(threadIds.count) conversations")
+        }
+    }
+
+    private var scheduledLoad = 0
+
+    public func reloadScheduledSends() {
+        scheduledLoad += 1
+        let generation = scheduledLoad
+        let ctx = context
+        Task.detached(priority: .utility) {
+            let list = (try? ctx.scheduledSubmissions()) ?? []
+            await MainActor.run {
+                guard generation == self.scheduledLoad else { return }
+                if self.scheduledSends != list { self.scheduledSends = list }
+            }
+        }
+    }
+
+    public func cancelScheduledSend(_ submissionId: String) {
+        let ctx = context
+        Task {
+            do {
+                let canceled = try await ctx.cancelScheduledSend(submissionId: submissionId)
+                reloadScheduledSends()
+                reloadWork()
+                show(notice: canceled ? "Scheduled send canceled" : "Already sent")
+            } catch {
+                lastError = Self.describe(error)
+            }
+        }
+    }
+
+    public func signature(for identityId: String) -> (text: String, html: String) {
+        context.signature(for: identityId)
+    }
+
+    public func updateSignature(identityId: String, text: String, html: String) async throws {
+        try await context.updateSignature(identityId: identityId, text: text, html: html)
+        identities = Self.readIdentities(context)
+    }
+
+    public func checkServerParityCapabilities() async {
+        guard !AppState.isSample(id) else { return }
+        let notesSupported = await context.supportsThreadNotes()
+        if notesSupported != supportsThreadNotes {
+            supportsThreadNotes = notesSupported
+            if notesSupported, selection != nil { reloadThreadNotes() }
+        }
+        await reloadSenderAlertOverrides()
+    }
+
+    public func reloadThreadNotes() {
+        threadNotesTask?.cancel()
+        guard supportsThreadNotes, !record.isShared, let threadId = selection else {
+            threadNotes = []
+            loadingThreadNotes = false
+            return
+        }
+        loadingThreadNotes = true
+        let ctx = context
+        threadNotesTask = Task { [weak self] in
+            let fetched = try? await ctx.threadNotes(threadId: threadId)
+            guard let self, !Task.isCancelled, self.selection == threadId else { return }
+            self.loadingThreadNotes = false
+            if let fetched { self.threadNotes = fetched }
+        }
+    }
+
+    public func createThreadNote(body: String) async throws {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let threadId = selection else { return }
+        let note = try await context.createThreadNote(threadId: threadId, body: trimmed)
+        if selection == threadId {
+            threadNotes.insert(note, at: 0)
+        }
+    }
+
+    public func updateThreadNote(id: String, body: String) async throws {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let updated = try await context.updateThreadNote(id: id, body: trimmed)
+        if let i = threadNotes.firstIndex(where: { $0.id == id }) {
+            threadNotes[i].body = trimmed
+            if let updated { threadNotes[i].updated = updated }
+        }
+    }
+
+    public func deleteThreadNote(id: String) async throws {
+        try await context.deleteThreadNote(id: id)
+        threadNotes.removeAll { $0.id == id }
+    }
+
+    public func reloadSenderAlertOverrides() async {
+        guard !context.isSample else { return }
+        if let map = try? await context.senderAlertOverrides() {
+            senderAlertOverrides = map
+        }
+    }
+
+    public func setSenderAlertOverride(address: String, mode: SenderAlertMode?) async throws {
+        let updated = try await context.setSenderAlertOverride(address: address, mode: mode)
+        senderAlertOverrides = updated
+    }
+
+    public func senderAlertMode(for email: String) -> SenderAlertMode? {
+        let lower = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let exact = senderAlertOverrides[lower] { return exact }
+        if let at = lower.lastIndex(of: "@") {
+            let domain = String(lower[at...])
+            if let dom = senderAlertOverrides[domain] { return dom }
+        }
+        return nil
+    }
+
+    /// Number of threads in `threadIds` eligible for rollup deletion (excluding starred threads).
+    public func clearableRollupCount(for threadIds: [String]) -> Int {
+        let unique = Array(Set(threadIds))
+        guard !unique.isEmpty else { return 0 }
+        return (try? context.mail.read { db -> Int in
+            var count = 0
+            for tid in unique {
+                let total = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM email WHERE thread_id = ?", arguments: [tid]) ?? 0
+                let flagged = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM email WHERE thread_id = ? AND flagged = 1", arguments: [tid]) ?? 0
+                if total > 0 && flagged == 0 { count += 1 }
+            }
+            return count
+        }) ?? 0
+    }
+
+    /// Whether a sent thread has at least one tracked open event.
+    public func isSentThreadOpened(_ threadId: String) -> Bool {
+        openedThreadIds.contains(threadId)
+    }
+
+    private var openedThreadsLoad = 0
+
+    private func reloadOpenedThreads() {
+        guard tracksOpens else {
+            if !openedThreadIds.isEmpty { openedThreadIds = [] }
+            return
+        }
+        openedThreadsLoad += 1
+        let generation = openedThreadsLoad
+        let mail = context.mail
+        Task.detached(priority: .utility) {
+            let ids: Set<String> = (try? mail.read { db in
+                let rows = try String.fetchAll(db, sql: """
+                    SELECT DISTINCT e.thread_id FROM email e
+                    JOIN tracked_send t ON t.sent_email_id = e.id OR t.email_id = e.id
+                    JOIN tracking_event ev ON ev.submission_id = t.submission_id AND ev.source IN ('client', 'proxy')
+                    """)
+                return Set(rows)
+            }) ?? []
+            await MainActor.run {
+                guard generation == self.openedThreadsLoad else { return }
+                if self.openedThreadIds != ids { self.openedThreadIds = ids }
+            }
+        }
+    }
+
+    /// Replaces `cid:` image references in `html` with cached base64 `data:` URIs for `emailId`.
+    public func resolvedInlineHTML(_ html: String, emailId: String) -> String {
+        guard let map = inlineImagesByEmail[emailId], !map.isEmpty else { return html }
+        return Self.replaceCIDs(in: html, with: map)
+    }
+
+    /// Pure `cid:` replacement helper, usable from tests and reading views.
+    public nonisolated static func replaceCIDs(in html: String, with map: [String: String]) -> String {
+        guard !map.isEmpty, html.range(of: "cid:", options: .caseInsensitive) != nil else { return html }
+        var out = html
+        for (cid, dataURI) in map {
+            // Replace cid:<value> case-insensitively without escaping issues.
+            let needle = "cid:\(cid)"
+            var searchStart = out.startIndex
+            while let range = out.range(of: needle, options: .caseInsensitive, range: searchStart..<out.endIndex) {
+                out.replaceSubrange(range, with: dataURI)
+                searchStart = out.index(range.lowerBound, offsetBy: dataURI.count)
+            }
+        }
+        return out
+    }
+
+    /// Appends a plain-text signature to a new draft or reply body. Returns `body` unchanged when `signature` is blank.
+    public nonisolated static func appendingSignature(_ signature: String, to body: String, isReply: Bool) -> String {
+        let trimmed = signature.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return body }
+        let marker = "-- \n\(trimmed)"
+        guard !body.contains(marker) else { return body }
+        let block = "\n\n\(marker)"
+        if isReply {
+            // Insert before the quoted attribution line (`\n\nOn ... wrote:`) so the cursor starts above the signature.
+            return block + body
+        }
+        return body.isEmpty ? block : body + block
     }
 
     // MARK: Reading
@@ -666,6 +999,7 @@ public final class AccountModel: Identifiable {
         reloadCollaboration()
         noteUnreadAtOpen()
         reloadThread()
+        reloadThreadNotes()
         if readsOnSelect { markSelectionRead() }
     }
 
@@ -828,10 +1162,10 @@ public final class AccountModel: Identifiable {
 
     /// Reads the open thread's invitations again, after a calendar change.
     func reloadInvitations() {
-        let ids = messages.map(\.id), me = myAddresses, mail = context.mail, thread = selection
+        let ids = messages.map(\.id), me = myAddresses, hidden = hiddenCalendars, mail = context.mail, thread = selection
         guard !ids.isEmpty else { invitations = [:]; return }
         Task {
-            let found = await Task.detached { (try? mail.read { try $0.invitations(ids, me: me) }) ?? [:] }.value
+            let found = await Task.detached { (try? mail.read { try $0.invitations(ids, me: me, hidden: hidden) }) ?? [:] }.value
             if self.selection == thread { self.invitations = found }
         }
     }
@@ -895,6 +1229,7 @@ public final class AccountModel: Identifiable {
         leaving(request.threadIds) { [weak self] in
             let record = try await context.snooze(threadIds: request.threadIds, until: until, matching: request.targets)
             if record == nil { self?.show(notice: changed) }
+            self?.reloadSnoozed()
             return record
         }
         request.scheduled()
@@ -909,7 +1244,11 @@ public final class AccountModel: Identifiable {
     public func snooze(_ ids: [String], until: Date) {
         guard !ids.isEmpty, canSnooze else { return }
         let context = context
-        leaving(ids) { try await context.snooze(threadIds: ids, until: until) }
+        leaving(ids) { [weak self] in
+            let record = try await context.snooze(threadIds: ids, until: until)
+            self?.reloadSnoozed()
+            return record
+        }
     }
 
     public func remindIfNoReply(_ when: ReminderTime, now: Date = Date()) {
@@ -918,6 +1257,7 @@ public final class AccountModel: Identifiable {
         Task {
             do {
                 try await context.remindIfNoReply(threadId: thread, until: until)
+                reloadSnoozed()
                 show(notice: "Will remind if no reply")
             } catch {
                 show(notice: "Couldn’t set reminder")
@@ -941,6 +1281,7 @@ public final class AccountModel: Identifiable {
     private func reloadReadStatus() {
         tracksOpens = (try? context.mail.read { try $0.tracksOpens() }) ?? false
         reloadFollowUps()
+        reloadOpenedThreads()
         let ids = messages.map(\.id)
         guard !ids.isEmpty else { readStatus = [:]; return }
         let mail = context.mail
@@ -979,6 +1320,7 @@ public final class AccountModel: Identifiable {
     public func stop() {
         pendingReminder = nil
         collaborationTask?.cancel()
+        threadNotesTask?.cancel()
         for t in [eventTask, beaconTask, threadTask, lanesTask, searchTask, toastTask, noticeTask] { t?.cancel() }
         rollupRead?.cancel()
         eventTask = nil
@@ -997,6 +1339,7 @@ public final class AccountModel: Identifiable {
             remoteImages = []
             readStatus = [:]
             invitations = [:]
+            inlineImagesByEmail = [:]
             return
         }
         // Another thread's messages must never stand in for this one's while it loads (Reply reads them).
@@ -1004,20 +1347,29 @@ public final class AccountModel: Identifiable {
             messages = []
             bodies = [:]
             remoteImages = []
+            inlineImagesByEmail = [:]
         }
         let mail = context.mail
         let context = context
         // A reload of the open thread (a read flag changed) keeps the bodies already decoded.
         let decoded = bodies
         let me = myAddresses
+        let hidden = hiddenCalendars
+        let filesDir = context.files
+        let metered = AttachmentPolicy.metered
         // One load at a time: a newer one cancels the bodies an older one would still fetch.
         threadTask?.cancel()
         threadTask = Task.detached(priority: .userInitiated) {
+            struct InlineRow: Sendable {
+                let attachment: Attachment
+                let cid: String
+            }
             var known = decoded
             let read: ([MessageSummary], [String: StoredBody], [String: ReadStatus], [String: Invitation])? = try? mail.read { db in
                 let messages = try db.messages(inThread: id)
-                return (messages, try db.storedBodies(inThread: id, except: Set(known.keys)), try db.readStatus(messages.map(\.id)),
-                        try db.invitations(messages.map(\.id), me: me))
+                let emailIds = messages.map(\.id)
+                return (messages, try db.storedBodies(inThread: id, except: Set(known.keys)), try db.readStatus(emailIds),
+                        try db.invitations(emailIds, me: me, hidden: hidden))
             }
             let (messages, stored, status, invites) = read ?? ([], [:], [:], [:])
             var stale = Set<String>()
@@ -1027,9 +1379,41 @@ public final class AccountModel: Identifiable {
             }
             let ids = Set(messages.map(\.id))
             let texts = known.filter { ids.contains($0.key) }
+            let inlineAtts = texts.values.flatMap(\.inlineImages)
+            var inlines: [InlineRow] = []
+            if !inlineAtts.isEmpty {
+                let resolved: [InlineRow] = (try? mail.read { db in
+                    var rows: [InlineRow] = []
+                    for att in inlineAtts {
+                        if let cid = try String.fetchOne(db, sql: "SELECT cid FROM attachment WHERE email_id = ? AND idx = ?",
+                                                         arguments: [att.emailId, att.index]),
+                           !cid.isEmpty {
+                            rows.append(InlineRow(attachment: att, cid: cid.lowercased()))
+                        }
+                    }
+                    return rows
+                }) ?? []
+                inlines = resolved
+            }
+            let maxInlineBytes = 5 * 1024 * 1024
+            var inlineMap: [String: [String: String]] = [:]
+            var toFetchInline: [InlineRow] = []
+            for row in inlines {
+                if let rel = row.attachment.file {
+                    let url = filesDir.appending(path: rel)
+                    if let data = try? Data(contentsOf: url), data.count <= maxInlineBytes {
+                        inlineMap[row.attachment.emailId, default: [:]][row.cid] = "data:\(row.attachment.type);base64,\(data.base64EncodedString())"
+                        continue
+                    }
+                }
+                if !metered, row.attachment.size <= maxInlineBytes {
+                    toFetchInline.append(row)
+                }
+            }
             let missing = messages.map(\.id).filter { texts[$0] == nil || stale.contains($0) }
             let remote = Set(texts.filter { $0.value.html.map(RemoteContent.hasRemoteImages) == true }.keys)
-            await self.showThread(generation, messages: messages, bodies: texts, remoteImages: remote, readStatus: status, invitations: invites)
+            await self.showThread(generation, messages: messages, bodies: texts, remoteImages: remote,
+                                  readStatus: status, invitations: invites, inlineImages: inlineMap)
             for emailId in missing {
                 if Task.isCancelled { return }
                 do {
@@ -1042,19 +1426,33 @@ public final class AccountModel: Identifiable {
                     if error.isOffline { await self.markUnfetched(generation, emailId) }
                 } catch {}
             }
+            for row in toFetchInline {
+                if Task.isCancelled { return }
+                if let url = try? await context.open(row.attachment),
+                   let data = try? Data(contentsOf: url), data.count <= maxInlineBytes {
+                    let uri = "data:\(row.attachment.type);base64,\(data.base64EncodedString())"
+                    await self.showInlineImage(generation, emailId: row.attachment.emailId, cid: row.cid, dataURI: uri)
+                }
+            }
         }
     }
 
     private func showThread(_ generation: Int, messages: [MessageSummary], bodies: [String: MessageBody], remoteImages: Set<String>,
-                            readStatus: [String: ReadStatus], invitations: [String: Invitation]) {
+                            readStatus: [String: ReadStatus], invitations: [String: Invitation], inlineImages: [String: [String: String]]) {
         guard generation == threadLoad else { return }
         self.messages = messages
         self.readStatus = readStatus
         self.invitations = invitations
+        self.inlineImagesByEmail = inlineImages
         reloadFollowUps()
         self.bodies = bodies
         self.remoteImages = remoteImages
         unfetched = unfetched.intersection(messages.map(\.id)).subtracting(bodies.keys)
+    }
+
+    private func showInlineImage(_ generation: Int, emailId: String, cid: String, dataURI: String) {
+        guard generation == threadLoad else { return }
+        inlineImagesByEmail[emailId, default: [:]][cid] = dataURI
     }
 
     private func markUnfetched(_ generation: Int, _ emailId: String) {
@@ -1161,9 +1559,30 @@ public final class AccountModel: Identifiable {
         }
     }
 
-    /// An action that takes threads out of the list. The open thread alone moves the selection on to the next.
+    /// Moves selection to the next remaining row when `removed` contains the current selection.
+    func advanceSelectionPast(_ removed: Set<String>) {
+        guard let s = selection, removed.contains(s) else { return }
+        guard let i = rows.firstIndex(where: { $0.id == s }) else {
+            if s == pinned { selection = nil }
+            return
+        }
+        if let after = rows[(i + 1)...].first(where: { !removed.contains($0.id) }) {
+            selection = after.id
+        } else if let before = rows[..<i].last(where: { !removed.contains($0.id) }) {
+            selection = before.id
+        } else {
+            selection = nil
+        }
+    }
+
+    /// An action that takes threads out of the list. Advances selection cleanly for single and bulk actions.
     private func leaving(_ ids: [String], _ op: @escaping @MainActor () async throws -> UndoRecord?) {
-        if ids.count == 1, ids.first == selection { leave { _ in try await op() } } else { perform { self.done(try await op()) } }
+        if ids.count == 1, ids.first == selection {
+            leave { _ in try await op() }
+        } else {
+            if let s = selection, ids.contains(s) { advanceSelectionPast(Set(ids)) }
+            perform { self.done(try await op()) }
+        }
     }
     /// `L`: adds the threads to a label (a mailbox), or takes them out of it. The threads stay in the list.
     public func label(_ ids: [String], mailboxId: String, on: Bool) {
@@ -1442,13 +1861,16 @@ public final class AccountModel: Identifiable {
         identities = Self.readIdentities(context)
         reloadMailboxes()
         reloadLanes()
+        reloadSnoozed()
         reloadList()
         reloadWork()
         reloadThread()
+        reloadThreadNotes()
         reloadRollups()
         reloadBeacon()
         reloadQuickActions()
         reloadReadStatus()
+        reloadOpenedThreads()
         if recentOpensLoaded { reloadRecentOpens() }
         calendarSettings = context.calendarSettings()
         reloadFeeds()
@@ -1521,7 +1943,10 @@ public final class AccountModel: Identifiable {
     /// A new message with what it starts with, such as a mailto: link's fields. Not stored: the composer writes it
     /// once something is typed (`ComposerSession.changed`).
     public func newDraft(to: [EmailAddress] = [], cc: [EmailAddress] = [], subject: String = "", body: String = "") -> Draft {
-        Draft(identityId: identities.first?.id, to: to, cc: cc, subject: subject, body: body)
+        let identityId = identities.first?.id
+        let sig = identityId.map { signature(for: $0).text } ?? ""
+        let initialBody = body.isEmpty ? Self.appendingSignature(sig, to: "", isReply: false) : body
+        return Draft(identityId: identityId, to: to, cc: cc, subject: subject, body: initialBody)
     }
 
     /// The last draft deleted, while its Undo shows.
@@ -1791,9 +2216,9 @@ public final class AccountModel: Identifiable {
 
     /// A reply to the newest message of any thread of the account, such as a row held in the list.
     /// `draftId`: the draft's id, when the caller names it (an alert's reply).
-    public func replyDraft(threadId: String, messageId: String? = nil, draftId: String? = nil) async -> Draft? {
+    public func replyDraft(threadId: String, all: Bool = false, messageId: String? = nil, draftId: String? = nil) async -> Draft? {
         guard let found = await newestMessage(threadId, messageId: messageId) else { return nil }
-        return reply(to: found.0, body: found.1, thread: threadId, draftId: draftId)
+        return reply(to: found.0, body: found.1, thread: threadId, all: all, draftId: draftId)
     }
 
     private func reply(to last: MessageSummary, body: MessageBody?, thread: String, all: Bool = false, draftId: String? = nil) -> Draft {
@@ -1845,8 +2270,11 @@ public final class AccountModel: Identifiable {
             .map { "> \($0)" }.joined(separator: "\n")
         let who = last.from.first?.displayName ?? "someone"
         let date = last.receivedAt.formatted(date: .abbreviated, time: .shortened)
-        var d = Draft(identityId: identity(for: last), to: to, cc: cc, subject: subject,
-                      body: "\n\nOn \(date), \(who) wrote:\n\(quoted)\n", inReplyTo: last.messageId,
+        let chosenIdentity = identity(for: last)
+        let sig = chosenIdentity.map { signature(for: $0).text } ?? ""
+        let quotedBody = "\n\nOn \(date), \(who) wrote:\n\(quoted)\n"
+        var d = Draft(identityId: chosenIdentity, to: to, cc: cc, subject: subject,
+                      body: Self.appendingSignature(sig, to: quotedBody, isReply: true), inReplyTo: last.messageId,
                       references: last.references + [last.messageId].compactMap { $0 })
         d.replyOf = last.id
         d.replyAll = all
@@ -2203,7 +2631,8 @@ public final class AccountModel: Identifiable {
     }
 
     /// How the send ended, nil when it never started (no recipients, say: `lastError` says why).
-    private func submit(_ d: Draft, label: String?, onSaved: (() -> Void)? = nil,
+    private func submit(_ d: Draft, label: String?, sendAt: Date? = nil, remindIfNoReply: Date? = nil,
+                        onSaved: (() -> Void)? = nil,
                         markingDone: (thread: String, inbox: Set<String>)? = nil) async -> SendIntent? {
         await lastOperation?.value
         guard !isSending(d.id) else { lastError = Self.describe(SendError.alreadySending); return nil }
@@ -2239,8 +2668,8 @@ public final class AccountModel: Identifiable {
                 handedOff = true
                 onSaved()
             }
-            let delay = (label == nil && undoSendSeconds > 0) ? undoSendSeconds : nil
-            let intent = try await context.send(draftId: d.id, holdFor: delay)
+            let delay = (label == nil && sendAt == nil && undoSendSeconds > 0) ? undoSendSeconds : nil
+            let intent = try await context.send(draftId: d.id, holdFor: delay, sendAt: sendAt, remindIfNoReply: remindIfNoReply)
             outcome = intent
             switch intent.state {
             case .queued:
@@ -2249,7 +2678,12 @@ public final class AccountModel: Identifiable {
                 show(notice: label.map { "\($0): will send when you're online" } ?? "Will send when you're online")
             case .submitted:
                 replyThreads[d.id] = nil
-                if let delay, let subId = intent.submissionId, await context.maxDelayedSend() >= delay {
+                if let sendAt {
+                    reloadScheduledSends()
+                    if remindIfNoReply != nil { reloadSnoozed() }
+                    show(notice: "Scheduled for \(RowDate.when(sendAt))")
+                } else if let delay, let subId = intent.submissionId, await context.maxDelayedSend() >= delay {
+                    if remindIfNoReply != nil { reloadSnoozed() }
                     guard latestSend == d.id else { break }
                     let pending = PendingUndoSend(id: intent.id, submissionId: subId, emailId: intent.emailId, draft: d)
                     undoSend = pending
@@ -2258,6 +2692,7 @@ public final class AccountModel: Identifiable {
                         if self?.undoSend?.id == id { self?.undoSend = nil }
                     }
                 } else {
+                    if remindIfNoReply != nil { reloadSnoozed() }
                     // With the outbound extension the server reports the outcome later (`SendIssuesView`).
                     let pending = (try? context.work.intents().contains { $0.id == intent.id }) == true
                     show(notice: label.map { "\($0): \(pending ? "sending…" : "sent")" } ?? (pending ? "Sending…" : "Sent"))
@@ -2281,14 +2716,15 @@ public final class AccountModel: Identifiable {
         await sendComposed(d, done: true, onSaved: nil)
     }
 
-    func sendComposed(_ d: Draft, done: Bool, onSaved: (() -> Void)?) async -> Bool {
+    func sendComposed(_ d: Draft, done: Bool, sendAt: Date? = nil, remindIfNoReply: Date? = nil, onSaved: (() -> Void)?) async -> Bool {
         // Capture before the first await. New mail in this conversation stays in the inbox.
         var target: (thread: String, inbox: Set<String>)?
         if done, access.canDismiss, let thread = sourceThread(d),
            let inbox = try? context.inboxEmailIds(threadIds: [thread]), !inbox.isEmpty {
             target = (thread, inbox)
         }
-        guard let intent = await submit(d, label: nil, onSaved: onSaved, markingDone: target) else { return false }
+        guard let intent = await submit(d, label: nil, sendAt: sendAt, remindIfNoReply: remindIfNoReply,
+                                        onSaved: onSaved, markingDone: target) else { return false }
         return intent.state != .failed
     }
 

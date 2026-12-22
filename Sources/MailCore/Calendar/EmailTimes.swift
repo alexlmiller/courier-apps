@@ -64,7 +64,7 @@ public enum EmailTimes {
                 guard let day = group("d1") ?? group("d2"), let time = group("t1") ?? group("t2") else { continue }
                 // "3 available on the 6th" could be a quantity. Require a clock in that form.
                 if group("gap") != nil, Int(time) != nil { continue }
-                let zone = (group("z1") ?? group("z2")).flatMap { TimeText.zones[$0] }.flatMap(TimeZone.init(identifier:))
+                let zone = (group("z1") ?? group("z2")).flatMap { TimeText.timeZone($0) }
                 guard let result = resolve(day: day, time: time, zone: zone, sent: message.sent, calendar: calendar),
                       result.start > now else { continue }
                 let found = Found(start: result.start, part: result.part, phrase: phrase(result.start, calendar, relativeTo: now),

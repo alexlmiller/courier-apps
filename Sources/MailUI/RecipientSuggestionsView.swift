@@ -39,6 +39,9 @@ public struct RecipientSuggestionsView: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        #endif
                         .background(highlighted == i ? Theme.selection : .clear, in: RoundedRectangle(cornerRadius: 6))
                         .padding(.horizontal, 4)
                         .contentShape(Rectangle())

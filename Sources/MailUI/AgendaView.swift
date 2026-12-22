@@ -11,8 +11,8 @@ public struct AgendaView: View {
 
     public var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
-            // One event on several calendars shows once (CalendarGrid.merge).
-            let items = CalendarGrid.merge(model.agenda, calendars: model.calendars).map(\.item)
+            // One event on several calendars shows once (CalendarGrid.merge), respecting hidden calendars.
+            let items = CalendarGrid.merge(model.agenda, calendars: model.calendars, hidden: model.hiddenCalendars).map(\.item)
             let all = Self.days(items, now: context.date)
             let days = model.agendaFocus.map { f in all.filter { $0.day >= Calendar.current.startOfDay(for: f) } } ?? all
             List {
