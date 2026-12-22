@@ -123,6 +123,7 @@ class Build(unittest.TestCase):
                         schemes = {s for route in props["CFBundleURLTypes"] for s in route["CFBundleURLSchemes"]}
                         self.assertEqual(schemes, {apple.BASE, "mailto", "webcal", "webcals"})
                         self.assertIn("com.apple.ical.ics", props["CFBundleDocumentTypes"][0]["LSItemContentTypes"])
+                        self.assertIn("INSendMessageIntent", props.get("NSUserActivityTypes", []))
                         if not mac:
                             self.assertIs(props["CourierDefaultMailEnabled"], mail)
                         resources = root / ("Resources" if mac else "")
@@ -131,8 +132,13 @@ class Build(unittest.TestCase):
                     else:
                         self.assertNotIn("CFBundleURLTypes", props)
                         self.assertNotIn("CourierDefaultMailEnabled", props)
+                        if name == "CourierNotifications":
+                            self.assertEqual(props["NSExtension"]["NSExtensionAttributes"]["IntentsSupported"],
+                                             ["INSendMessageIntent"])
                     ent = read(folder / (name + ".entitlements"))
                     self.assertEqual(apple.MAIL_CLIENT in ent, mail and name == app)
+                    self.assertEqual(ent.get("com.apple.developer.usernotifications.communication") is True,
+                                     name != "CourierNotificationContent")
                     ent["com.apple.developer.team-identifier"] = apple.TEAM
                     ent["com.apple.application-identifier" if mac else "application-identifier"] = apple.TEAM + "." + props["CFBundleIdentifier"]
                     grants[str(product)] = ent
@@ -160,6 +166,11 @@ class Build(unittest.TestCase):
                     grants[str(bundle)][apple.PUSH_MAC if mac else apple.PUSH_IOS] = "development"
                     with self.assertRaisesRegex(SystemExit, "push"):
                         apple.verify(bundle, release=True)
+                    grants[str(bundle)][apple.PUSH_MAC if mac else apple.PUSH_IOS] = "production"
+                    del grants[str(service)]["com.apple.developer.usernotifications.communication"]
+                    with self.assertRaisesRegex(SystemExit, "Communication Notifications"):
+                        apple.verify(bundle, release=True)
+                    grants[str(service)]["com.apple.developer.usernotifications.communication"] = True
 
 
 if __name__ == "__main__":

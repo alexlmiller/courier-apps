@@ -37,8 +37,10 @@
 		<key>LSHandlerRank</key><string>Alternate</string>
 		<key>LSItemContentTypes</key><array><string>com.apple.ical.ics</string></array>
 	</dict></array>
+	<!-- Alerts are communication notifications, so calendar alerts show a calendar icon and mail alerts show sender avatars. -->
 	<key>NSUserActivityTypes</key>
 	<array>
+		<string>INSendMessageIntent</string>
 		<string>net.alexmiller.courier.activity.thread</string>
 		<string>net.alexmiller.courier.activity.compose</string>
 		<string>net.alexmiller.courier.activity.calendar</string>

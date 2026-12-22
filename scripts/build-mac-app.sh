@@ -50,7 +50,7 @@ xcrun actool "$PWD/Resources/AppIcon.icon" --compile "$APP/Contents/Resources" -
 cp Resources/Sounds/*.caf Resources/PrivacyInfo.xcprivacy THIRD_PARTY.md "$APP/Contents/Resources/"
 /usr/libexec/PlistBuddy -c "Merge .build/AppIcon-mac.plist" "$APP/Contents/Info.plist"
 # A development profile for the app that lists this Mac and whose certificate is in the Keychain, the latest to expire.
-PROFILE="" IDENTITY="" TEAM="" BEST=""
+PROFILE="" IDENTITY="" TEAM="" BEST="" PROFILE_ENT=""
 if [[ ${COURIER_AD_HOC:-0} != 1 ]]; then
   MAC_UDID=$(system_profiler SPHardwareDataType | awk '/Provisioning UDID/{print $3}')
   IDENTITIES=$(security find-identity -v -p codesigning)
@@ -68,6 +68,7 @@ if [[ ${COURIER_AD_HOC:-0} != 1 ]]; then
       sha=$(base64 -D <<<"$der" | shasum -a 1 | cut -c1-40 | tr a-f A-F)
       if [[ "$IDENTITIES" == *"$sha"* ]]; then
         PROFILE=$f IDENTITY=$sha TEAM=${appid%%.*} BEST=$exp
+        PROFILE_ENT=$(plutil -extract Entitlements xml1 -o - - <<<"$p")
         break
       fi
       (( i += 1 ))
@@ -80,11 +81,14 @@ if [[ -n "$PROFILE" ]]; then
   cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
   ENT=.build/courier-mac.entitlements
   # A debug build can be attached to (lldb), as Xcode's development signing allows.
-  DEBUGGABLE=""
-  [[ $CONFIG == debug ]] && DEBUGGABLE="<key>com.apple.security.get-task-allow</key><true/>"
+  EXTRA=""
+  [[ $CONFIG == debug ]] && EXTRA+="<key>com.apple.security.get-task-allow</key><true/>"
+  if plutil -extract 'com\.apple\.developer\.usernotifications\.communication' raw -o - - <<<"$PROFILE_ENT" 2>/dev/null | grep -q true; then
+    EXTRA+="<key>com.apple.developer.usernotifications.communication</key><true/>"
+  fi
   print -r -- '<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' > "$ENT"
-  print -r -- "<plist version=\"1.0\"><dict><key>com.apple.application-identifier</key><string>$TEAM.$BUNDLE</string><key>com.apple.developer.team-identifier</key><string>$TEAM</string>$DEBUGGABLE</dict></plist>" >> "$ENT"
+  print -r -- "<plist version=\"1.0\"><dict><key>com.apple.application-identifier</key><string>$TEAM.$BUNDLE</string><key>com.apple.developer.team-identifier</key><string>$TEAM</string>$EXTRA</dict></plist>" >> "$ENT"
   codesign --force --options runtime --sign "$IDENTITY" --entitlements "$ENT" "$APP"
   echo "Built $APP (${CONFIG}, signed for team $TEAM with ${PROFILE:t})"
 else

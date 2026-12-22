@@ -73,29 +73,16 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         if !live { work.cancel() }
     }
 
-    #if os(iOS)
-    /// The alert with its avatar: the sender's monogram, or for an invitation the event's date tile.
+    /// The alert with its avatar on both iOS (including mirrored Watch) and macOS: calendar icon for invitations,
+    /// sender monogram for mail.
     static func decorated(_ content: UNMutableNotificationContent, _ payload: AlertPayload) -> UNNotificationContent {
-        if payload.kind == .invite, let start = payload.inviteStart {
-            return AlertArt.communicate(content, avatar: .dateTile(start: start, color: nil), name: content.title, email: nil, person: false)
-        }
-        guard payload.from != nil || payload.fromName != nil else { return content }
-        // A code or link alert isn't from a person: no address for Contacts to match and rename it by, no donation.
-        let person = payload.kind != .code && payload.kind != .link
-        return AlertArt.communicate(content, avatar: .monogram(name: payload.fromName, email: payload.from), name: content.title,
-                                    email: person ? payload.from : nil, person: person)
+        AlertArt.decorate(content, payload: payload, waitForDonation: true)
     }
 
-    /// An event alert with the event's date tile in its calendar's color.
+    /// An event alert with its calendar icon in the calendar's color.
     static func decorated(_ content: UNMutableNotificationContent, _ payload: EventAlertPayload) -> UNNotificationContent {
-        AlertArt.communicate(content, avatar: .dateTile(start: payload.start, color: payload.calendarColor), name: content.title,
-                             email: nil, person: false)
+        AlertArt.decorate(content, event: payload, waitForDonation: true)
     }
-
-    #else
-    static func decorated(_ content: UNMutableNotificationContent, _ payload: AlertPayload) -> UNNotificationContent { content }
-    static func decorated(_ content: UNMutableNotificationContent, _ payload: EventAlertPayload) -> UNNotificationContent { content }
-    #endif
 
     private static func redact(_ content: UNMutableNotificationContent, kind: AlertKind) {
         content.title = switch kind {
@@ -190,7 +177,9 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             for (k, v) in payload.userInfo { info[k] = v }
             content.userInfo = info
             return taken.deliver(Self.decorated(content, payload))
-        } else if !Self.placed(taken.payload) {
+        } else if Self.placed(taken.payload) {
+            return taken.deliver(Self.decorated(content, taken.payload))
+        } else {
             content.categoryIdentifier = ""
         }
         taken.deliver(content)
@@ -241,7 +230,11 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             for (k, v) in payload.userInfo { info[k] = v }
             content.userInfo = info
             return taken.deliver(Self.decorated(content, payload))
-        } else if !Self.placed(taken.payload) {
+        } else if Self.placed(taken.payload) {
+            if taken.payload.kind == .invite {
+                return taken.deliver(Self.decorated(content, taken.payload))
+            }
+        } else {
             // The list changed while the message was fetched: the generic alert can't be placed, so it has no buttons.
             content.categoryIdentifier = ""
         }

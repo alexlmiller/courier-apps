@@ -730,10 +730,11 @@ struct PushComposerAndResourceTests {
             CourierActivityType.viewCalendar,
         ]))
 
-        // macOS Info.plist Handoff
+        // macOS Info.plist Communication Notifications & Handoff
         let macPlist = try plist("Info.plist")
         let macActivities = Set(try #require(macPlist["NSUserActivityTypes"] as? [String]))
         #expect(macActivities.isSuperset(of: [
+            "INSendMessageIntent",
             CourierActivityType.viewThread,
             CourierActivityType.composeDraft,
             CourierActivityType.viewCalendar,

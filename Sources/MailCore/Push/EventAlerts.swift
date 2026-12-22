@@ -179,14 +179,18 @@ public struct EventAlertEvent: Sendable, Equatable {
     public var join: URL?
     /// Everyone on the event but this account: Email guests writes to them.
     public var guests: [EmailAddress]
+    /// The calendar's hex color (`#RRGGBB`), when known from the local store.
+    public var calendarColor: String?
 
-    public init(summary: String, start: Date, end: Date, location: String? = nil, join: URL? = nil, guests: [EmailAddress] = []) {
+    public init(summary: String, start: Date, end: Date, location: String? = nil, join: URL? = nil, guests: [EmailAddress] = [],
+                calendarColor: String? = nil) {
         self.summary = summary
         self.start = start
         self.end = end
         self.location = location
         self.join = join
         self.guests = guests
+        self.calendarColor = calendarColor
     }
 
     /// The occurrence starting at `payload.start` in a resource's VEVENTs: its own override (by RECURRENCE-ID or
@@ -334,9 +338,17 @@ extension AccountContext {
 
     /// The occurrence an event alert names, from the store: no network.
     public nonisolated func eventAlertEvent(_ payload: EventAlertPayload) -> EventAlertEvent? {
-        guard let ics = try? mail.read({ try String.fetchOne($0, sql: "SELECT ics FROM event WHERE href = ?", arguments: [payload.eventHref]) })
+        guard let row = try? mail.read({ db in
+            try Row.fetchOne(db, sql: """
+                SELECT e.ics, c.color FROM event e
+                LEFT JOIN calendar c ON c.href = e.calendar_href
+                WHERE e.href = ?
+                """, arguments: [payload.eventHref])
+        }), let ics: String = row["ics"],
+        var picked = EventAlertEvent.pick(ICal.events(ics), for: payload, me: localCalendarMe())
         else { return nil }
-        return EventAlertEvent.pick(ICal.events(ics), for: payload, me: localCalendarMe())
+        picked.calendarColor = row["color"]
+        return picked
     }
 }
 

@@ -1,4 +1,5 @@
 import MailCore
+import PushCrypto
 import SwiftUI
 import UserNotifications
 #if os(iOS)
@@ -110,6 +111,7 @@ extension AlertCenter {
         payload.localAccountId = model.id
         payload.join = event.join
         payload.location = event.location
+        if payload.calendarColor == nil { payload.calendarColor = event.calendarColor }
         let c = UNMutableNotificationContent()
         c.title = text.title
         c.subtitle = text.subtitle
@@ -119,8 +121,9 @@ extension AlertCenter {
         c.userInfo = payload.userInfo
         c.sound = replacing ? nil : UNNotificationSound(named: UNNotificationSoundName("calendar.caf"))
         c.interruptionLevel = .timeSensitive
+        let finalContent = await AlertArt.decorateAsync(c, event: payload)
         let id = EventAlertPayload.notificationId(local: model.id, href: payload.eventHref, start: payload.start)
-        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
+        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: finalContent, trigger: nil))
         if replacing {
             let center = UNUserNotificationCenter.current()
             let stale = await center.deliveredNotifications().filter { n in
@@ -193,6 +196,7 @@ extension AlertCenter {
         if let event {
             payload.join = event.join
             payload.location = event.location
+            if payload.calendarColor == nil { payload.calendarColor = event.calendarColor }
         }
         let c = UNMutableNotificationContent()
         c.title = text.title
@@ -203,8 +207,9 @@ extension AlertCenter {
         c.userInfo = payload.userInfo
         c.sound = UNNotificationSound(named: UNNotificationSoundName("calendar.caf"))
         c.interruptionLevel = .timeSensitive
+        let finalContent = await AlertArt.decorateAsync(c, event: payload)
         let id = "\(EventAlertPayload.notificationId(local: model.id, href: payload.eventHref, start: payload.start))/snooze-\(minutes)"
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: TimeInterval(max(1, minutes) * 60), repeats: false)
-        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: trigger))
+        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: finalContent, trigger: trigger))
     }
 }

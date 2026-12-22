@@ -793,6 +793,7 @@ public final class AlertCenter {
             var info = content.userInfo
             info["localAccountId"] = local
             info["enriched"] = "1"
+            var updatedEvent = event
             if event.title != nil {
                 let text = EventAlertText.served(event, subtitle: content.subtitle, body: content.body, account: account)
                 content.title = text.title
@@ -807,6 +808,10 @@ public final class AlertCenter {
                 content.categoryIdentifier = EventAlertPayload.category(join: stored.join, location: stored.location)
                 if let join = stored.join { info["join"] = join.absoluteString }
                 if let location = stored.location { info["location"] = location }
+                if updatedEvent.calendarColor == nil, let color = stored.calendarColor {
+                    updatedEvent.calendarColor = color
+                    info["calendarColor"] = color
+                }
             } else if !event.enriched && content.title.isEmpty {
                 return nil
             }
@@ -814,8 +819,9 @@ public final class AlertCenter {
             content.threadIdentifier = "\(local)/calendar"
             content.interruptionLevel = .timeSensitive
             if replacing != nil { content.sound = nil }
+            let finalContent = AlertArt.decorate(content, event: updatedEvent)
             let id = replacing ?? EventAlertPayload.notificationId(local: local, href: event.eventHref, start: event.start)
-            return UNNotificationRequest(identifier: id, content: content, trigger: nil)
+            return UNNotificationRequest(identifier: id, content: finalContent, trigger: nil)
         }
         guard let payload = AlertPayload(userInfo: content.userInfo), payload.enriched,
               let local = payload.localAccountId, let device = payload.deviceId,
@@ -826,8 +832,9 @@ public final class AlertCenter {
               PushEnvelope.place(payload, in: content, directory: .load(from: directoryURL), access: model.access),
               !model.context.handledAlertMessages([payload.emailId]).contains(payload.emailId) else { return nil }
         if replacing != nil { content.sound = nil }
+        let finalContent = AlertArt.decorate(content, payload: payload)
         let id = replacing ?? AlertPayload.notificationId(local: local, emailId: payload.emailId)
-        return UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        return UNNotificationRequest(identifier: id, content: finalContent, trigger: nil)
     }
     #endif
 
@@ -865,6 +872,13 @@ public final class AlertCenter {
         payload.link = text.link
         payload.enriched = true
         payload.localAccountId = model.id
+        if payload.from == nil { payload.from = message.from?.email }
+        if payload.fromName == nil { payload.fromName = message.from?.name }
+        if payload.kind == .invite, payload.inviteStart == nil,
+           let item = model.context.alertInvitation(emailId: payload.emailId)?.item {
+            payload.inviteStart = item.start
+            payload.inviteEnd = item.end
+        }
         await post(text, payload: payload, badge: badge, sound: !replacing)
         if replacing {
             // The system may show its alert a moment after the app hears of the push.
@@ -896,8 +910,9 @@ public final class AlertCenter {
         c.interruptionLevel = signIn ? .timeSensitive : payload.quiet ? .passive : .active
         c.sound = sound && !payload.quiet ? UNNotificationSound(named: UNNotificationSoundName(payload.kind == .invite ? "calendar.caf" : "mail.caf")) : nil
         c.badge = badge.map { NSNumber(value: $0) }
+        let finalContent = await AlertArt.decorateAsync(c, payload: payload)
         let id = AlertPayload.notificationId(local: local, emailId: payload.emailId)
-        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
+        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: finalContent, trigger: nil))
     }
 
     /// The account a delivered alert is for: the one it names, else the one `model(for:)` is sure of.

@@ -3,14 +3,16 @@ import Foundation
 /// The picture beside an alert (design.md "Push"): the sender's monogram for mail, a date tile for the calendar. The
 /// notification extension draws it; nothing about it comes from the network or from the message's content.
 public enum AlertAvatar: Sendable, Equatable {
-    /// One or two letters on a color picked from the address, so a sender always gets the same color.
+    /// Monogram letters on a color picked from the address, so a sender always gets the same color.
     case monogram(letters: String, color: UInt32)
-    /// Weekday over day of month on the calendar's color; gray and struck through for a cancelled event.
+    /// Calendar icon with weekday over day of month in the calendar's color; gray and struck through when cancelled.
     case dateTile(weekday: String, day: String, color: UInt32, cancelled: Bool)
+    /// Generic calendar icon when a calendar alert (such as an undated invitation) has no specific instant.
+    case calendar(color: UInt32, cancelled: Bool)
 
     /// Monogram colors: mid-tone, so white letters read on each in light and dark.
     public static let palette: [UInt32] = [0x2f6fde, 0x1f9d8a, 0xc2410c, 0x7c3aed, 0xb91c5c, 0x0e7490, 0x4d7c0f, 0x9a6b16]
-    /// The tile's color when the calendar has none.
+    /// The calendar icon's accent color when the calendar has none.
     public static let calendarDefault: UInt32 = 0x2f6fde
     public static let cancelledGray: UInt32 = 0x8a8f98
 
@@ -25,6 +27,10 @@ public enum AlertAvatar: Sendable, Equatable {
         day.timeZone = zone
         return .dateTile(weekday: start.formatted(weekday).uppercased(), day: start.formatted(day),
                          color: cancelled ? cancelledGray : (hex.flatMap(rgb) ?? calendarDefault), cancelled: cancelled)
+    }
+
+    public static func calendar(color hex: String? = nil, cancelled: Bool = false) -> AlertAvatar {
+        .calendar(color: cancelled ? cancelledGray : (hex.flatMap(rgb) ?? calendarDefault), cancelled: cancelled)
     }
 
     /// The first letters of the first two words of the name, else the address's first letter.
@@ -56,7 +62,8 @@ public enum AlertAvatar: Sendable, Equatable {
     public var key: String {
         switch self {
         case .monogram(let l, let c): "m:\(l):\(String(c, radix: 16))"
-        case .dateTile(let w, let d, _, let x): "d:\(w)\(d)\(x ? ":x" : "")"
+        case .dateTile(let w, let d, let c, let x): "d:\(w)\(d):\(String(c, radix: 16))\(x ? ":x" : "")"
+        case .calendar(let c, let x): "c:\(String(c, radix: 16))\(x ? ":x" : "")"
         }
     }
 }
