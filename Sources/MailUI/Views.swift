@@ -586,6 +586,14 @@ struct LabelChip: View {
     }
 }
 
+extension MessageSummary {
+    /// Only addresses on this message. Never infer recipients from the rest of the thread.
+    var addressFields: [(label: String, addresses: [EmailAddress])] {
+        [("From", from), ("To", to), ("Cc", cc), ("Bcc", bcc), ("Reply-To", replyTo)]
+            .filter { !$0.1.isEmpty }
+    }
+}
+
 struct MessageView<Files: View>: View {
     let message: MessageSummary
     /// The stored body, or nil until it has been fetched.
@@ -625,7 +633,7 @@ struct MessageView<Files: View>: View {
     var foldsQuote = false
     var toggle: () -> Void = {}
     @ViewBuilder var attachments: () -> Files
-    /// The iPhone header shows every address and the full date.
+    /// This message's header shows every address and the full date.
     @State private var details = false
     /// Show Original from the message's menu: nil follows whether the mail is designed (`MailDocument.isDesigned`).
     @State private var originalPick: Bool?
@@ -742,36 +750,54 @@ struct MessageView<Files: View>: View {
         .onTapGesture(perform: toggle)
     }
 
+    private func toggleDetails() {
+        withAnimation(.snappy(duration: 0.2)) { details.toggle() }
+    }
+
+    /// A name opens the contact. The address and recipient summary open this message's details.
+    @ViewBuilder private var addressHeader: some View {
+        let from = message.from.first
+        let hasName = !fromMe && from != nil && sender != from?.email && !sender.contains("@")
+        let summary = recipients
+        if hasName, let from {
+            Button { contact(from) } label: {
+                Text(sender).scaledFont(14, weight: .semibold).foregroundStyle(Theme.ink).lineLimit(1)
+            }
+            .buttonStyle(.plain)
+        }
+        Button(action: toggleDetails) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if !hasName {
+                    Text(fromMe ? Self.you : sender).scaledFont(14, weight: .semibold).foregroundStyle(Theme.ink)
+                }
+                #if os(macOS)
+                if hasName, let from { Text(from.email) }
+                #endif
+                if !summary.isEmpty { Text(summary) }
+                Image(systemName: "chevron.down").scaledFont(10, weight: .semibold)
+                    .rotationEffect(.degrees(details ? 180 : 0))
+            }
+            .scaledFont(13).foregroundStyle(Theme.secondary).lineLimit(1)
+            #if os(iOS)
+            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+            #endif
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(details ? "Hide details" : "Show details")
+        .accessibilityValue([fromMe ? Self.you : from?.email, summary].compactMap { $0 }.joined(separator: ", "))
+        #if os(iOS)
+        .padding(.vertical, -10)
+        #else
+        .help(details ? "Hide message details" : "Show message details")
+        #endif
+    }
+
     private var full: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if let from = message.from.first, !fromMe {
-                        Button { contact(from) } label: { Text(sender).scaledFont(14, weight: .semibold).foregroundStyle(Theme.ink) }
-                            .buttonStyle(.plain)
-                    } else {
-                        Text(sender == "me" ? Self.you : sender).scaledFont(14, weight: .semibold)
-                    }
-                    if let from = message.from.first, from.name != nil, !fromMe {
-                        Text(from.email).scaledFont(13).foregroundStyle(Theme.secondary).lineLimit(1)
-                            #if os(iOS)
-                            .hidden().frame(width: 0)
-                            #endif
-                    }
-                    #if os(iOS)
-                    Button { withAnimation(.snappy(duration: 0.2)) { details.toggle() } } label: {
-                        HStack(spacing: 3) {
-                            Text(recipients).lineLimit(1)
-                            Image(systemName: "chevron.down").scaledFont(10, weight: .semibold)
-                                .rotationEffect(.degrees(details ? 180 : 0))
-                        }
-                        .scaledFont(13).foregroundStyle(Theme.secondary).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(details ? "Hide details" : "Show details")
-                    #else
-                    Text(recipients).scaledFont(13).foregroundStyle(Theme.secondary).lineLimit(1)
-                    #endif
+                    addressHeader
                     if message.isDraft { Text("Draft").scaledFont(13).foregroundStyle(Theme.danger) }
                     if let editDraft {
                         Button("Edit", action: editDraft)
@@ -781,26 +807,37 @@ struct MessageView<Files: View>: View {
                         Button("Delete", action: deleteDraft)
                             .buttonStyle(.plain).scaledFont(13).foregroundStyle(Theme.secondary)
                     }
-                    Spacer(minLength: 8)
+                    // Keep collapse off the parent so it never competes with the address buttons.
+                    Spacer(minLength: 8).frame(height: 18).layoutPriority(-1)
+                        .contentShape(Rectangle()).onTapGesture(perform: toggle)
                     if message.unsubscribed {
                         Text("Unsubscribed").scaledFont(12).foregroundStyle(Theme.secondary)
                     } else if let u = Unsubscribe(header: message.listUnsubscribe) {
                         UnsubscribeButton(header: u, content: content, perform: oneClick, open: unsubscribe)
                             .id(message.id)
                     }
-                    if opened != nil { DoubleCheck() }
-                    Text(RowDate.format(message.receivedAt)).scaledFont(12).foregroundStyle(Theme.secondary)
+                    Button(action: toggle) {
+                        HStack(spacing: 6) {
+                            if opened != nil { DoubleCheck() }
+                            Text(RowDate.format(message.receivedAt)).scaledFont(12).foregroundStyle(Theme.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Collapse message")
                 }
-                .contentShape(Rectangle())
-                .onTapGesture(perform: toggle)
                 .contextMenu { followUps }
-                #if os(iOS)
                 if details { detailRows.padding(.top, 6).transition(.opacity) }
-                #endif
                 // Shown whenever it differs from the sender, because Reply goes there (not for one's own sent mail).
                 if !details, !ownSent, !message.replyTo.isEmpty, Set(message.replyTo.map { $0.email.lowercased() }) != Set(message.from.map { $0.email.lowercased() }) {
-                    Text("Replies go to " + message.replyTo.map { a in a.name.map { "\($0) <\(a.email)>" } ?? a.email }.joined(separator: ", "))
-                        .font(.caption).foregroundStyle(Theme.warning).lineLimit(2)
+                    let targets = message.replyTo.map { a in
+                        a.displayName == a.email ? a.email : "\(a.displayName) <\(a.email)>"
+                    }
+                    Button(action: toggleDetails) {
+                        Text("Replies go to " + targets.joined(separator: ", "))
+                            .font(.caption).foregroundStyle(Theme.warning).lineLimit(2)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             if blocked { imagesStrip }
@@ -832,26 +869,27 @@ struct MessageView<Files: View>: View {
         }
     }
 
-    /// From, To, Cc, Bcc and Reply-To with every address, then the full date. Tapping them folds them.
-    private var detailFields: [(label: String, addresses: [EmailAddress])] {
-        [("From", message.from), ("To", message.to), ("Cc", message.cc), ("Bcc", message.bcc), ("Reply-To", message.replyTo)]
-            .filter { !$0.1.isEmpty }
-    }
-
     /// A name in ink and its address beside it, or the address alone.
     private func addressLine(_ a: EmailAddress) -> Text {
-        guard let name = a.name, !name.isEmpty else { return Text(a.email).foregroundStyle(Theme.ink) }
+        let name = a.displayName
+        guard name != a.email else { return Text(a.email).foregroundStyle(Theme.ink) }
         let address = Text(" " + a.email).foregroundStyle(Theme.secondary)
         return Text("\(Text(name).foregroundStyle(Theme.ink))\(address)")
     }
 
     private var detailRows: some View {
         Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 5) {
-            ForEach(detailFields, id: \.label) { field in
+            ForEach(message.addressFields, id: \.label) { field in
                 GridRow {
                     Text(field.label).foregroundStyle(Theme.secondary).gridColumnAlignment(.trailing)
                     VStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(field.addresses.enumerated()), id: \.offset) { _, a in addressLine(a) }
+                        ForEach(Array(field.addresses.enumerated()), id: \.offset) { _, a in
+                            addressLine(a)
+                                .contextMenu {
+                                    Button("Copy address") { Pasteboard.copy(a.email) }
+                                    Button("Show contact") { contact(a) }
+                                }
+                        }
                     }
                 }
             }
@@ -861,10 +899,10 @@ struct MessageView<Files: View>: View {
             }
         }
         .scaledFont(13)
+        .lineLimit(nil)
+        .fixedSize(horizontal: false, vertical: true)
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .onTapGesture { withAnimation(.snappy(duration: 0.2)) { details = false } }
     }
 
     private var messageToggle: some View {
