@@ -30,18 +30,28 @@ import Testing
         }
     }
 
-    /// The iPhone's header details list a sent message's Bcc, so the summary carries it.
-    @Test func aMessageSummaryCarriesItsBcc() throws {
+    @Test func addressDetailsBelongToOneMessageOnly() throws {
         let s = try store()
+        let me = EmailAddress(email: "me@example.test")
+        let dana = EmailAddress(name: "Dana", email: "dana@example.test")
+        let lee = EmailAddress(email: "lee@example.test")
+        let team = EmailAddress(email: "team@example.test")
+        let sam = EmailAddress(name: "Sam", email: "sam@example.test")
         try s.write { db in
-            var e = EmailDTO(id: "sent", threadId: "t-sent", mailboxIds: ["mb-inbox": true], keywords: [:], receivedAt: now,
-                             from: [EmailAddress(email: "me@example.test")], to: [EmailAddress(email: "dana@example.test")],
-                             subject: "Lease", preview: "")
-            e.bcc = [EmailAddress(name: "Sam", email: "sam@example.test")]
-            try db.rebuildThreads([try db.upsertEmail(e)])
+            let sent = EmailDTO(id: "sent", threadId: "t", mailboxIds: ["mb-inbox": true], keywords: [:], receivedAt: now,
+                                from: [me], to: [dana, lee], cc: [team], bcc: [sam], subject: "Lease", preview: "")
+            let reply = EmailDTO(id: "reply", threadId: "t", mailboxIds: ["mb-inbox": true], keywords: [:],
+                                 receivedAt: now.addingTimeInterval(60), from: [dana], to: [me], replyTo: [team],
+                                 subject: "Re: Lease", preview: "")
+            try db.rebuildThreads([try db.upsertEmail(sent), try db.upsertEmail(reply)])
         }
-        let m = try #require(try s.read { try $0.messages(inThread: "t-sent") }.first)
-        #expect(m.bcc.map(\.email) == ["sam@example.test"])
+        let messages = try s.read { try $0.messages(inThread: "t") }
+        let sent = try #require(messages.first { $0.id == "sent" }).addressFields
+        let reply = try #require(messages.first { $0.id == "reply" }).addressFields
+        #expect(sent.map { $0.label } == ["From", "To", "Cc", "Bcc"])
+        #expect(sent.map { $0.addresses } == [[me], [dana, lee], [team], [sam]])
+        #expect(reply.map { $0.label } == ["From", "To", "Reply-To"])
+        #expect(reply.map { $0.addresses } == [[dana], [me], [team]])
     }
 
     // MARK: Sign-in codes
