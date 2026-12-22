@@ -23,6 +23,25 @@ struct ReadingBodyTests {
         #expect(reading.visible(expanded: true).utf8.elementsEqual(source.utf8))
     }
 
+    @Test func courierReplyFoldsAcrossNumericLinesAndNestedSignatures() throws {
+        let reply = "Yes, sounds good 👋"
+        let draft = reply + "\n\nOn Dec 18, 2026 at 2:15\u{202F}PM, Sample Name wrote:\n"
+            + "> Do you have time?\n> 1:45 on the 6th works here.\n> \n> -- \n> Sample Name\n"
+            + "> 123 Example Street\n> Example City\n> \n> On Dec 17, Another Person wrote:\n"
+            + "> > Earlier message\n> > -- \n> > Another Person\n"
+        let parts = MessageParts.make(body: draft, format: nil, links: nil, includeHTML: true)
+        let rich = try #require(parts.html)
+        let reading = html(rich)
+        #expect(reading.visible(expanded: false) == "<div dir=\"ltr\" style=\"white-space:pre-wrap\">\(reply)</div>")
+        #expect(reading.visible(expanded: true).utf8.elementsEqual(rich.utf8))
+        for separator in ["\n", "\r\n", "\r"] {
+            let source = parts.text.replacingOccurrences(of: "\n", with: separator)
+            let reading = text(source)
+            #expect(reading.visible(expanded: false) == reply)
+            #expect(reading.visible(expanded: true).utf8.elementsEqual(source.utf8))
+        }
+    }
+
     @Test func htmlSignatureWithAnImageBeforeNestedGmailQuotes() {
         let reply = "<div dir=ltr>Yes 👍<br>See you then!</div>"
         let signature = "<div class='gmail_signature' data-smartmail='gmail_signature'><table role=presentation><tr><td>Sam</td><td><img src='cid:logo'></td></tr></table></div>"
