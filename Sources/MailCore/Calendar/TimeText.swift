@@ -65,6 +65,7 @@ public enum TimeText {
                                              "mo": "M", "mos": "M", "month": "M", "months": "M", "y": "y", "yr": "y", "yrs": "y", "year": "y", "years": "y"]
     static let days: [String: Day] = ["today": .today, "tonight": .tonight, "tomorrow": .tomorrow, "tmrw": .tomorrow, "yesterday": .yesterday]
     private static let clockRe = try! NSRegularExpression(pattern: #"^(\d{1,2})(?::(\d{2}))?(am|pm|a|p)?$"#)
+    private static let compactClockRe = try! NSRegularExpression(pattern: #"^(\d{3,4})(am|pm|a|p)?$"#)
     private static let offsetZoneRe = try! NSRegularExpression(pattern: #"^(?:utc|gmt)([+-])(?:(\d{1,2}):(\d{2})|(\d{2})(\d{2})|(\d{1,2}))$"#)
     private static let spanRe = try! NSRegularExpression(
         pattern: #"(\d+(?:\.\d+)?)(months|month|mos|mo|minutes|minute|mins|min|m|hours|hour|hrs|hr|h|days|day|d|weeks|week|wks|wk|w|years|year|yrs|yr|y)"#)
@@ -113,15 +114,36 @@ public enum TimeText {
 
     static func clock(_ tok: String) -> Clock? {
         switch tok { case "noon": return (12, 0, true); case "midnight": return (0, 0, true); case "eod": return (17, 0, true); default: break }
-        guard let g = groups(clockRe, tok), let h = Int(g[1] ?? "") else { return nil }
-        let m = g[2].flatMap { Int($0) } ?? 0
+        if let g = groups(clockRe, tok), let h = Int(g[1] ?? "") {
+            let m = g[2].flatMap { Int($0) } ?? 0
+            guard m < 60 else { return nil }
+            if let half = g[3] {
+                guard (1...12).contains(h) else { return nil }
+                return (h % 12 + (half.hasPrefix("p") ? 12 : 0), m, true)
+            }
+            guard h < 24 else { return nil }
+            return (h, m, h == 0 || h > 12)
+        }
+        guard let g = groups(compactClockRe, tok), let digits = g[1] else { return nil }
+        let half = g[2]
+        let h: Int, m: Int
+        if digits.count == 3 {
+            guard !digits.hasPrefix("0"), let hh = Int(digits.prefix(1)), let mm = Int(digits.suffix(2)) else { return nil }
+            (h, m) = (hh, mm)
+        } else {
+            // Bare 2000–2100 tokens are years ("12/31 2026", "from 2025 to 2026"), not 8:xx PM.
+            if half == nil, let full = Int(digits), (2000...2100).contains(full) { return nil }
+            guard let hh = Int(digits.prefix(2)), let mm = Int(digits.suffix(2)) else { return nil }
+            (h, m) = (hh, mm)
+        }
         guard m < 60 else { return nil }
-        if let half = g[3] {
+        if let half {
             guard (1...12).contains(h) else { return nil }
             return (h % 12 + (half.hasPrefix("p") ? 12 : 0), m, true)
         }
         guard h < 24 else { return nil }
-        return (h, m, h == 0 || h > 12)
+        let leadingZero = digits.count == 4 && digits.hasPrefix("0")
+        return (h, m, leadingZero || h == 0 || h > 12)
     }
 
     static func dayNumber(_ tok: String) -> Int? {

@@ -196,6 +196,53 @@ private func at(_ cal: Calendar, _ y: Int, _ m: Int, _ d: Int, _ h: Int = 0, _ m
         #expect(read("Call in 2 hours").start == now.addingTimeInterval(7200))
     }
 
+    @Test func colonlessTimesAndGuards() {
+        // Exact user phrasing and common range/single-time variations without colons.
+        for line in ["Gabe from 240 to 330 on 12/31", "Gabe 240 to 330 on 12/31", "Gabe 240-330 on 12/31",
+                     "Gabe 12/31 240 to 330", "Gabe 12/31 240-330", "Gabe 240 to 330pm on 12/31",
+                     "Gabe 240pm to 330 on 12/31", "Gabe 240 pm to 330 on 12/31", "Gabe 240-330pm on 12/31",
+                     "Gabe from 240 to 3:30 on 12/31"] {
+            let r = read(line)
+            #expect(r.title == "Gabe", "\(line)")
+            #expect(r.start == at(cal, 2026, 12, 31, 14, 40) && r.end == at(cal, 2026, 12, 31, 15, 30), "\(line)")
+            #expect(!r.isAllDay && r.problem == nil, "\(line)")
+        }
+        // Single colonless times, AM/PM crossover, 24-hour/military notation, and evening bias.
+        #expect(read("Gabe 12/31 240").start == at(cal, 2026, 12, 31, 14, 40))
+        #expect(read("Gabe 240pm").start == at(cal, 2026, 12, 7, 14, 40))
+        #expect(read("Gabe 240 pm").start == at(cal, 2026, 12, 7, 14, 40))
+        #expect(read("Gabe at 240").start == at(cal, 2026, 12, 7, 14, 40))
+        let noonCross = read("Gabe 1130 to 130 on 12/31")
+        #expect(noonCross.start == at(cal, 2026, 12, 31, 11, 30) && noonCross.end == at(cal, 2026, 12, 31, 13, 30))
+        let morning = read("Gabe 930 to 1030 on 12/31")
+        #expect(morning.start == at(cal, 2026, 12, 31, 9, 30) && morning.end == at(cal, 2026, 12, 31, 10, 30))
+        let military = read("Gabe from 1430 to 1530 on 12/31")
+        #expect(military.start == at(cal, 2026, 12, 31, 14, 30) && military.end == at(cal, 2026, 12, 31, 15, 30))
+        let leadingZeroAM = read("Gabe from 0130 to 0230 on 12/31")
+        #expect(leadingZeroAM.start == at(cal, 2026, 12, 31, 1, 30) && leadingZeroAM.end == at(cal, 2026, 12, 31, 2, 30))
+        let tonight = read("Gabe tonight 830")
+        #expect(tonight.start == at(cal, 2026, 12, 7, 20, 30) && tonight.title == "Gabe")
+
+        // Guardrails: years, bare numbers in titles, street addresses, and durations must not misparse as times.
+        let yearAfterSlash = read("Offsite 12/31 2026")
+        #expect(yearAfterSlash.isAllDay && yearAfterSlash.start == at(cal, 2026, 12, 31) && yearAfterSlash.title == "Offsite")
+        let yearRange = read("Taxes from 2025 to 2026")
+        #expect(yearRange.isAllDay && yearRange.title == "Taxes from 2025 to 2026")
+        let flight = read("Flight 330 fri 2pm")
+        #expect(flight.title == "Flight 330" && flight.start == at(cal, 2026, 12, 11, 14))
+        #expect(read("Order 1430").isAllDay && read("Order 1430").title == "Order 1430")
+        #expect(read("Pages 240-330").isAllDay && read("Pages 240-330").title == "Pages 240-330")
+        #expect(read("Read 2 to 3 chapters").isAllDay && read("Read 2 to 3 chapters").title == "Read 2 to 3 chapters")
+        let mainSt = read("Dinner at 330 Main St fri 7pm")
+        #expect(mainSt.place == "330 Main St" && mainSt.start == at(cal, 2026, 12, 11, 19) && mainSt.title == "Dinner")
+        let marketAve = read("Meet at 1230 West Market Ave fri 2pm")
+        #expect(marketAve.place == "1230 West Market Ave" && marketAve.start == at(cal, 2026, 12, 11, 14) && marketAve.title == "Meet")
+        let broadway = read("Coffee at 420 Broadway fri 10am")
+        #expect(broadway.place == "420 Broadway" && broadway.start == at(cal, 2026, 12, 11, 10) && broadway.title == "Coffee")
+        let duration = read("Meeting tomorrow 120 min")
+        #expect(duration.isAllDay && duration.start == at(cal, 2026, 12, 8) && duration.title == "Meeting")
+    }
+
     @Test func lengths() {
         #expect(read("X fri 3pm 1.5h").end == at(cal, 2026, 12, 11, 16, 30))
         #expect(read("X fri 3pm for 2 hours").end == at(cal, 2026, 12, 11, 17))
@@ -312,7 +359,9 @@ extension QuickAddTests {
                     && starts("tomorrow 3pm for 1 hour 15 min", on(11, 25, 15), minutes: 75), "lengths add up")
             #expect(problem("monday") == .needsTime && problem("tomorrow") == .needsTime && problem("next week") == .needsTime && problem("45m") == .needsTime, "a day without a time asks for one")
             #expect(starts("wed 2-3", on(11, 25, 14), minutes: 60) && starts("fri 10-10:30", on(11, 27, 10)) && starts("wed 2-3pm", on(11, 25, 14), minutes: 60)
-                    && starts("thu 11-1", on(11, 26, 11), minutes: 120) && starts("thu 10am to 11:30am", on(11, 26, 10), minutes: 90), "time ranges")
+                    && starts("thu 11-1", on(11, 26, 11), minutes: 120) && starts("thu 10am to 11:30am", on(11, 26, 10), minutes: 90)
+                    && starts("from 240 to 330 on 12/31", on(12, 31, 14, 40), minutes: 50)
+                    && starts("thu 930-1030", on(11, 26, 9, 30), minutes: 60), "time ranges")
             #expect(slot("in 2 hours").map { $0.0 == now.addingTimeInterval(7200) } == true && slot("asdf") == nil && problem("asdf") == .unreadable, "in 2 hours; nonsense is not a time")
             let ny = zoned("America/New_York")
             let tomorrowET = ny.date(bySettingHour: 15, minute: 0, second: 0, of: ny.date(byAdding: .day, value: 1, to: ny.startOfDay(for: now))!)!
@@ -344,7 +393,13 @@ extension QuickAddTests {
             #expect(day("3pm") == nil && day("lorem") == nil, "a time or words that aren't a day are not one")
             #expect(TimeText.time("3pm").map { $0 == (15, 0) } == true && TimeText.time("15:30").map { $0 == (15, 30) } == true && TimeText.time("10:00 AM").map { $0 == (10, 0) } == true
                     && TimeText.time("9").map { $0 == (9, 0) } == true && TimeText.time("2").map { $0 == (14, 0) } == true && TimeText.time("noon").map { $0 == (12, 0) } == true
-                    && TimeText.time("tomorrow") == nil && TimeText.time("3pm mt") == nil, "3pm, 15:30, what the field shows, an hour alone as everywhere; no day, no zone")
+                    && TimeText.time("240").map { $0 == (14, 40) } == true && TimeText.time("330").map { $0 == (15, 30) } == true
+                    && TimeText.time("930").map { $0 == (9, 30) } == true && TimeText.time("1045").map { $0 == (10, 45) } == true
+                    && TimeText.time("1430").map { $0 == (14, 30) } == true && TimeText.time("0130").map { $0 == (1, 30) } == true
+                    && TimeText.time("930am").map { $0 == (9, 30) } == true && TimeText.time("240pm").map { $0 == (14, 40) } == true
+                    && TimeText.time("2026") == nil && TimeText.time("260") == nil && TimeText.time("045") == nil
+                    && TimeText.time("2400") == nil && TimeText.time("1330pm") == nil
+                    && TimeText.time("tomorrow") == nil && TimeText.time("3pm mt") == nil, "3pm, 15:30, colonless times, what the field shows, an hour alone as everywhere; no day, no zone")
         }
     }
 }

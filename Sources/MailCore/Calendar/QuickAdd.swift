@@ -200,6 +200,9 @@ public struct QuickAdd {
                                  "hong kong": "Asia/Hong_Kong", "bangalore": "Asia/Kolkata", "bengaluru": "Asia/Kolkata",
                                  "mumbai": "Asia/Kolkata", "delhi": "Asia/Kolkata", "india": "Asia/Kolkata"]
     private static let joining: Set<String> = ["with", "w/", "at", "@", "in", "on", "and", "&", "for", "from", "-", "by"]
+    private static let streetWords: Set<String> = ["st", "street", "ave", "avenue", "blvd", "boulevard", "rd", "road", "dr", "drive",
+                                                   "ln", "lane", "way", "pl", "place", "ct", "court", "pkwy", "parkway", "hwy", "highway",
+                                                   "ter", "terrace", "cir", "circle", "sq", "square", "broadway"]
     private static let emailRe = try! NSRegularExpression(pattern: #"^[^@\s]+@[^@\s]+\.[a-z]{2,}$"#)
 
     private static func words(_ text: String, kept: [Range<String.Index>]) -> [Word] {
@@ -325,31 +328,46 @@ public struct QuickAdd {
             return Match(kind: .day, count: j - i + n, effect: .day(d))
         }
 
-        // A time: "3pm", "15:00", "noon", "10-10:30", "3 to 4", "at 2". A bare hour needs a day or "at" before it.
+        // A time: "3pm", "15:00", "240", "noon", "10-10:30", "240 to 330", "3 to 4", "at 2". A bare number needs context.
         func matchTime(_ i: Int, after: Kind?) -> Match? {
             guard start == nil, startsIn == nil else { return nil }
-            var j = i, filler = false
-            if let t = key(j), ["at", "@", "from", "by"].contains(t) { j += 1; filler = true }
+            var j = i, fillerWord: String?
+            if let t = key(j), ["at", "@", "from", "by"].contains(t) { fillerWord = t; j += 1 }
             guard let t = key(j) else { return nil }
-            let context = filler || after == .day || after == .repeat
+            let context = fillerWord != nil || after == .day || after == .repeat
             func bare(_ s: String) -> Bool { s.allSatisfy(\.isNumber) }
+            // Leave durations ("tomorrow 120 min", "fri 2 hours") to `matchLength`.
+            if bare(t), let next = key(j + 1), TimeText.units[next] != nil { return nil }
             let parts = t.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
             if parts.count == 2, let a = TimeText.clock(parts[0]), var b = TimeText.clock(parts[1]) {
                 var used = 1
                 if !b.explicit, let half = key(j + 1), ["am", "pm"].contains(half), let c = TimeText.clock(parts[1] + half) { b = c; used = 2 }
-                guard context || !(bare(parts[0]) && bare(parts[1]) && used == 1) else { return nil }
+                let bareRange = bare(parts[0]) && bare(parts[1]) && used == 1
+                guard context || !bareRange || matchDay(j + used) != nil else { return nil }
                 return Match(kind: .time, count: j - i + used, effect: .clock(a, b))
             }
             guard var c = TimeText.clock(t) else { return nil }
             var used = 1
             if !c.explicit, let half = key(j + 1), ["am", "pm", "a", "p"].contains(half), let both = TimeText.clock(t + half) { c = both; used = 2 }
-            guard context || !(bare(t) && used == 1) else { return nil }
+            let startHasQualifier = !bare(t) || used > 1
             var e: TimeText.Clock?
-            if let sep = key(j + used), ["to", "until", "til", "-"].contains(sep), var c2 = key(j + used + 1).flatMap(TimeText.clock) {
+            var endHasQualifier = false
+            if let sep = key(j + used), ["to", "until", "til", "-"].contains(sep), let endRaw = key(j + used + 1), var c2 = TimeText.clock(endRaw) {
                 var more = 2
-                if !c2.explicit, let half = key(j + used + 2), ["am", "pm"].contains(half), let both = key(j + used + 1).flatMap({ TimeText.clock($0 + half) }) { c2 = both; more = 3 }
-                e = c2; used += more
+                if !c2.explicit, let half = key(j + used + 2), ["am", "pm"].contains(half), let both = TimeText.clock(endRaw + half) { c2 = both; more = 3 }
+                e = c2
+                endHasQualifier = !bare(endRaw) || more > 2
+                used += more
             }
+            // Leave street addresses ("at 330 Main St", "@ 1230 Market Ave") to `matchPlace`.
+            if let fillerWord, (fillerWord == "at" || fillerWord == "@"), bare(t), t.count >= 3, used == 1, e == nil {
+                if key(j + 1) == "broadway"
+                    || key(j + 2).map({ Self.streetWords.contains($0) }) == true
+                    || key(j + 3).map({ Self.streetWords.contains($0) }) == true {
+                    return nil
+                }
+            }
+            guard context || startHasQualifier || (e != nil && (endHasQualifier || matchDay(j + used) != nil)) else { return nil }
             return Match(kind: .time, count: j - i + used, effect: .clock(c, e))
         }
 
