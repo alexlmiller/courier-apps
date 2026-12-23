@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="copper-bot" x1="366" y1="623" x2="905" y2="912" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EE9C70"/>
+      <stop offset="48%" stop-color="#D47B52"/>
+      <stop offset="100%" stop-color="#B85F3A"/>
+    </linearGradient>
+  </defs>
+  <path d="M366 623 L882 830 L905 912 L504 780 C452 763 406 722 366 623 Z" fill="url(#copper-bot)"/>
+</svg>
