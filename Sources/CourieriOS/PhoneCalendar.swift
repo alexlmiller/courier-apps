@@ -1541,12 +1541,18 @@ struct DayTimeline: View {
                 }
                 .offset(y: top + 1)
                 if hit >= 16 {
-                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    let service = (!item.cancelled && !item.declined && !tiny && w >= 54) ? item.joinURL.flatMap(MeetingLink.kind) : nil
+                    HStack(alignment: .top, spacing: 3) {
                         eventText(item.shownTitle, place: label?.place, twoLines: height >= 39)
                         if overlap != nil {
                             Image(systemName: "exclamationmark.circle.fill").font(.system(size: 11))
                         }
                         if w >= 82 { dots(b.item) }
+                        if let service {
+                            Spacer(minLength: 2)
+                            MeetingServiceBadge(service: service, size: height >= 26 ? 14 : 11)
+                                .padding(.top, height >= 26 ? 1 : 0)
+                        }
                     }
                     .font(.system(size: 13)).foregroundStyle(ink)
                     .strikethrough(item.cancelled || item.declined)
@@ -1722,8 +1728,13 @@ struct DaySchedule: View {
                 }
                 .frame(width: 3)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.shownTitle).scaledFont(16, weight: .medium)
-                        .foregroundStyle(past ? Theme.secondary : Theme.ink).strikethrough(item.cancelled || item.declined)
+                    HStack(spacing: 6) {
+                        Text(item.shownTitle).scaledFont(16, weight: .medium)
+                            .foregroundStyle(past ? Theme.secondary : Theme.ink).strikethrough(item.cancelled || item.declined)
+                        if let service = item.joinURL.flatMap(MeetingLink.kind), !item.cancelled, !item.declined {
+                            MeetingServiceBadge(service: service, size: 15)
+                        }
+                    }
                     if invited {
                         Text("Invited · RSVP").scaledFont(13, weight: .medium).foregroundStyle(Theme.accent)
                     } else if let o = overlaps.first {

@@ -206,14 +206,17 @@ struct QuickAddPanel: View {
                     HStack(spacing: 4) {
                         Text(word)
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Self.tint(token.kind))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         Image(systemName: "xmark")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(Theme.secondary)
                     }
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
-                    .background(Theme.fill, in: Capsule())
+                    .frame(maxWidth: 260)
+                    .background(Self.tint(token.kind), in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .help("Keep “\(word)” as title text")
@@ -259,7 +262,14 @@ struct QuickAddPanel: View {
         return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 8) {
             row("Title") { Text(r.title.isEmpty ? "New event" : r.title).fontWeight(.semibold) }
             row("When") { when(r) }
-            if let p = r.place { row("Where") { Text(p) } }
+            if let p = r.place {
+                row("Location") {
+                    HStack(spacing: 6) {
+                        if let service = MeetingLink.serviceKind(in: p) { MeetingServiceBadge(service: service, size: 14) }
+                        Text(p).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+            }
             if !r.guests.isEmpty {
                 row("Guests") {
                     HStack(spacing: 6) {
@@ -585,7 +595,7 @@ struct DetailsAnchorKey: PreferenceKey {
 struct EventEditorCard: View {
     @Bindable var screen: CalendarScreen
     @FocusState private var focus: Field?
-    enum Field { case title, when, guests, place, notes, video }
+    enum Field { case title, when, guests, place, notes }
 
     /// What was last shown: the card can be drawn once more as it closes, after the editor is gone.
     @State private var shown: EditorState?
@@ -697,7 +707,10 @@ struct EventEditorCard: View {
             field("Repeat") {
                 Picker("", selection: bind(\.fields.recurrence)) {
                     ForEach(Self.repeats, id: \.0) { t, r in Text(t).tag(r) }
-                    if let r = e.fields.recurrence, !Self.repeats.contains(where: { $0.1 == r }) { Text("Custom").tag(Optional(r)) }
+                    if let r = e.fields.recurrence, !Self.repeats.contains(where: { $0.1 == r }) {
+                        let words = AccountContext.repeatWords(r)
+                        Text(words.prefix(1).uppercased() + words.dropFirst()).tag(Optional(r))
+                    }
                 }
                 .labelsHidden().fixedSize()
                 .disabled(e.guestOnly)
@@ -725,11 +738,15 @@ struct EventEditorCard: View {
                 }
                 .disabled(e.guestOnly)
             }
-            field("Video") {
-                TextField("None", text: optional(\.url)).textFieldStyle(.plain).focused($focus, equals: .video).disabled(e.guestOnly)
-            }
-            field("Where") {
-                TextField("Add a place", text: optional(\.location)).textFieldStyle(.plain).focused($focus, equals: .place).disabled(e.guestOnly)
+            field("Location") {
+                HStack(spacing: 6) {
+                    if let service = MeetingLink.serviceKind(in: e.locationText) { MeetingServiceBadge(service: service, size: 14) }
+                    TextField("Add location or meeting link", text: Binding(
+                        get: { screen.editor?.locationText ?? "" },
+                        set: { screen.editor?.locationText = $0 }
+                    ))
+                    .textFieldStyle(.plain).focused($focus, equals: .place).disabled(e.guestOnly)
+                }
             }
             field("Calendar") {
                 HStack(spacing: 10) {

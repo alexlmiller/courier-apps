@@ -208,6 +208,26 @@ public struct EditorState {
     /// Save goes ahead: nothing typed is left unread.
     public var canSave: Bool { calendar != nil && !whenProblem && unmatchedGuests.isEmpty }
 
+    /// Unified editable location text: surfaces `fields.location`, or falls back to a legacy `fields.url` when
+    /// `location` is empty. Editing writes to `location` (for cross-calendar compatibility) and clears any superseded
+    /// legacy `url` meeting link so no stale URL lingers behind.
+    public var locationText: String {
+        get {
+            if let loc = fields.location, !loc.isEmpty { return loc }
+            if let url = fields.url, !url.isEmpty { return url }
+            return ""
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let wasShowingLegacyURL = (fields.location?.isEmpty ?? true) && !(fields.url?.isEmpty ?? true)
+            fields.location = trimmed.isEmpty ? nil : newValue
+            if wasShowingLegacyURL || (fields.url.flatMap(MeetingLink.serviceKind(in:)) != nil) {
+                fields.url = nil
+            }
+            closing = false
+        }
+    }
+
     /// All day on: the day or days the event covers. Off: 9 AM for an hour, as a new event starts.
     public mutating func setAllDay(_ on: Bool, _ cal: Calendar = .current) {
         guard on != fields.allDay else { return }

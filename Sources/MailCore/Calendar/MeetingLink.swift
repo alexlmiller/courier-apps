@@ -66,6 +66,54 @@ public enum MeetingLink {
         }
     }
 
+    /// Normalizes a typed or pasted meeting link (with `https://` or schemeless `host/path`) into a safe HTTPS
+    /// meeting URL, or nil when `raw` isn't a recognized meeting join/room link. Preserves exact case for passcodes
+    /// and tokens, strips accidental wrapping punctuation, and rejects bare hostnames without a room path/fragment.
+    public static func normalizedMeetingURL(from raw: String) -> URL? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        let pairs: [(Character, Character)] = [("<", ">"), ("(", ")"), ("[", "]"), ("\"", "\""), ("'", "'")]
+        var changed = true
+        while changed, !s.isEmpty {
+            changed = false
+            while let last = s.last, ",;.!".contains(last) {
+                s.removeLast()
+                changed = true
+            }
+            if s.last == "?", s.firstIndex(of: "?") == s.index(before: s.endIndex) {
+                s.removeLast()
+                changed = true
+            }
+            if s.count >= 2 {
+                for (open, close) in pairs where s.first == open && s.last == close {
+                    s.removeFirst()
+                    s.removeLast()
+                    changed = true
+                }
+            }
+        }
+        guard !s.isEmpty else { return nil }
+        let lower = s.lowercased()
+        let candidate: String
+        if lower.hasPrefix("https://") {
+            candidate = "https://" + s.dropFirst(8)
+        } else if !lower.contains("://"), s.contains("."), s.contains("/") {
+            candidate = "https://" + s
+        } else {
+            return nil
+        }
+        guard let url = URL(string: candidate), kind(url) != nil else { return nil }
+        let hasRoom = url.path.count > 1 || !(url.fragment ?? "").isEmpty
+        return hasRoom ? url : nil
+    }
+
+    /// First recognized meeting service in `text` (a single URL or a combined `"Room · URL"` location).
+    public static func serviceKind(in text: String?) -> Service? {
+        guard let text, !text.isEmpty else { return nil }
+        if let direct = normalizedMeetingURL(from: text) { return kind(direct) }
+        return ICalEvent.firstMeetingLink(text).flatMap(kind)
+    }
+
     /// Custom URL schemes registered by the Zoom client on Apple platforms.
     public enum ZoomScheme: String, Sendable {
         /// Primary scheme registered by Zoom Workplace on macOS (`zoommtg://`).

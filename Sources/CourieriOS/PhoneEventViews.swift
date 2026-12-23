@@ -374,6 +374,8 @@ struct PhoneQuickAdd: View {
                         Text(word)
                             .scaledFont(13, weight: .medium)
                             .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Theme.secondary)
@@ -439,7 +441,16 @@ struct PhoneQuickAdd: View {
                 }
             }
             .padding(14)
-            if let p = r.place { cardRow("mappin.and.ellipse") { Text(p) } }
+            if let p = r.place {
+                if let service = MeetingLink.serviceKind(in: p) {
+                    cardRow(nil) {
+                        MeetingServiceBadge(service: service, size: 16)
+                        Text(p).lineLimit(1).truncationMode(.middle)
+                    }
+                } else {
+                    cardRow("mappin.and.ellipse") { Text(p).lineLimit(1).truncationMode(.middle) }
+                }
+            }
             if !r.guests.isEmpty {
                 cardRow("person") {
                     Text(r.guests.map { $0.chosen?.name ?? $0.chosen?.email ?? $0.typed }.joined(separator: ", "))
@@ -652,8 +663,15 @@ struct PhoneEventEditor: View {
                     Section {
                         // Someone else's meeting: only the alert is the user's own.
                         Group {
-                            TextField("Where", text: optional(\.location))
-                            TextField("Video link", text: optional(\.url)).textInputAutocapitalization(.never).keyboardType(.URL)
+                            HStack(spacing: 8) {
+                                if let service = MeetingLink.serviceKind(in: e.locationText) {
+                                    MeetingServiceBadge(service: service, size: 18)
+                                }
+                                TextField("Location or meeting link", text: Binding(
+                                    get: { cal.editor?.locationText ?? "" },
+                                    set: { cal.editor?.locationText = $0 }
+                                ))
+                            }
                             Picker("Calendar", selection: bind(e, \.calendar)) {
                                 if e.calendar == nil { Text("Choose a calendar").tag(nil as String?) }
                                 ForEach(cal.model.calendars.filter { !$0.readOnly }) { c in Text(c.name).tag(Optional(c.href)) }

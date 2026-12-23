@@ -231,8 +231,13 @@ struct MeetingBarPanel: View {
             if answer {
                 Text("RSVP").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.emphasis)
             } else if let url = item.joinURL, !past {
-                Button(EventDetailsCard.host(url).replacingOccurrences(of: "Google ", with: "")) { MeetingLink.open(url); MeetingBar.shared.close() }
-                    .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+                Button { MeetingLink.open(url); MeetingBar.shared.close() } label: {
+                    HStack(spacing: 4) {
+                        if let service = MeetingLink.kind(url) { MeetingServiceBadge(service: service, size: 13) }
+                        Text(EventDetailsCard.host(url).replacingOccurrences(of: "Google ", with: ""))
+                    }
+                }
+                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.secondary)
             }
         }
         .padding(.horizontal, 14).frame(height: 26)

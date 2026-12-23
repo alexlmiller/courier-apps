@@ -96,4 +96,21 @@ extension CalendarTests {
         draft.read(parser)
         #expect(draft.result?.calendar == "work")
     }
+
+    @Test func editorLocationUnifiesLegacyURLWithoutDirtying() {
+        let start = now.addingTimeInterval(3600)
+        let end = start.addingTimeInterval(1800)
+        let legacy = EventFields(summary: "Sync", start: start, end: end, location: nil, url: "https://us02web.zoom.us/j/123456789")
+        var editor = EditorState(item: nil, fields: legacy, calendar: "/personal/")
+        #expect(editor.locationText == "https://us02web.zoom.us/j/123456789")
+        #expect(!editor.dirty, "surfacing a legacy url in Location must not mark the editor dirty")
+
+        editor.locationText = "https://meet.google.com/abc-defg-hij"
+        #expect(editor.fields.location == "https://meet.google.com/abc-defg-hij")
+        #expect(editor.fields.url == nil, "replacing Location clears superseded legacy url")
+        #expect(editor.dirty)
+
+        editor.locationText = ""
+        #expect(editor.fields.location == nil && editor.fields.url == nil)
+    }
 }

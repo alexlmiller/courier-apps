@@ -150,6 +150,7 @@ public struct QuickAdd {
         /// "MO", or "3TH" / "-1FR" for a monthly weekday.
         var byDay: [String] = []
         var byMonthDay: Int?
+        var byMonth: Int?
         var count: Int?
         var until: TimeText.Day?
         var unreadable = false
@@ -164,6 +165,7 @@ public struct QuickAdd {
         case length([TimeText.Span])
         case zone(TimeZone)
         case place(String)
+        case meetingLink(String)
         case guests([Guest], title: [Int])
         case email(Guest)
         case `repeat`(Repeat)
@@ -181,7 +183,29 @@ public struct QuickAdd {
     }
 
     private static let weekdayCodes = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"]
-    private static let ordinals = ["first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "last": -1]
+    private static let ordinals = ["first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "5th": 5, "last": -1]
+    private static let numberWords = ["two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12]
+    private static let ordinalIntervals = ["2nd": 2, "second": 2, "3rd": 3, "third": 3, "4th": 4, "fourth": 4, "5th": 5, "fifth": 5, "6th": 6, "sixth": 6]
+    /// Unambiguous plural weekday forms ("Thursdays", "Mondays", "Fris"). Excludes "tues", "weds", "thurs", which are singular abbreviations.
+    private static let pluralWeekdays = [
+        "sundays": "SU", "mondays": "MO", "tuesdays": "TU", "wednesdays": "WE", "thursdays": "TH", "fridays": "FR", "saturdays": "SA",
+        "suns": "SU", "mons": "MO", "fris": "FR", "sats": "SA",
+    ]
+    private static let weekdayBundles: [String: [String]] = [
+        "mwf": ["MO", "WE", "FR"], "tth": ["TU", "TH"], "tuth": ["TU", "TH"],
+        "mtwtf": ["MO", "TU", "WE", "TH", "FR"], "m-f": ["MO", "TU", "WE", "TH", "FR"],
+    ]
+    private static let slashWeekdayTokens: [String: String] = [
+        "su": "SU", "sun": "SU", "sunday": "SU", "sundays": "SU",
+        "m": "MO", "mo": "MO", "mon": "MO", "monday": "MO", "mondays": "MO",
+        "t": "TU", "tu": "TU", "tue": "TU", "tues": "TU", "tuesday": "TU", "tuesdays": "TU",
+        "w": "WE", "we": "WE", "wed": "WE", "weds": "WE", "wednesday": "WE", "wednesdays": "WE",
+        "r": "TH", "th": "TH", "thu": "TH", "thur": "TH", "thurs": "TH", "thursday": "TH", "thursdays": "TH",
+        "f": "FR", "fr": "FR", "fri": "FR", "friday": "FR", "fridays": "FR",
+        "sa": "SA", "sat": "SA", "saturday": "SA", "saturdays": "SA",
+    ]
+    private static let meetingPrepositions: Set<String> = ["at", "@", "in", "on", "via"]
+    private static let meetingServiceWords: Set<String> = ["zoom", "meet", "teams", "webex", "facetime", "whereby", "jitsi"]
     private static let cities = ["london": "Europe/London", "paris": "Europe/Paris", "berlin": "Europe/Berlin", "amsterdam": "Europe/Amsterdam",
                                  "lisbon": "Europe/Lisbon", "dublin": "Europe/Dublin", "madrid": "Europe/Madrid", "rome": "Europe/Rome",
                                  "zurich": "Europe/Zurich", "stockholm": "Europe/Stockholm", "warsaw": "Europe/Warsaw",
@@ -238,7 +262,7 @@ public struct QuickAdd {
         var day: TimeText.Day?, lastDay: TimeText.Day?, daysAhead: [TimeText.Span]?, startsIn: TimeInterval?
         var start: TimeText.Clock?, end: TimeText.Clock?, spans: [TimeText.Span] = [], zone: TimeZone?
         var explicitAllDay = false
-        var place: String?, guests: [Guest] = [], rep: Repeat?, until: TimeText.Day?, count: Int?
+        var place: String?, meetingLink: String?, guests: [Guest] = [], rep: Repeat?, until: TimeText.Day?, count: Int?
         var video: String?, calendarName: String?, alert: TimeInterval?
         var tokens: [Token] = [], titleWords: [Int] = []
 
@@ -258,8 +282,106 @@ public struct QuickAdd {
         }
 
         func weekdayCode(_ t: String) -> String? {
-            let name = t.count > 3 && t.hasSuffix("s") ? String(t.dropLast()) : t
+            if let plural = Self.pluralWeekdays[t] { return plural }
+            let name = t.count > 3 && t.hasSuffix("s") && t != "tues" && t != "weds" && t != "thurs" ? String(t.dropLast()) : t
             return TimeText.name(name, in: TimeText.weekdays).map { Self.weekdayCodes[$0] }
+        }
+
+        func expandWeekdayRange(from startCode: String, to endCode: String) -> [String]? {
+            guard startCode != endCode,
+                  let a = Self.weekdayCodes.firstIndex(of: startCode),
+                  let b = Self.weekdayCodes.firstIndex(of: endCode) else { return nil }
+            var out: [String] = []
+            var idx = a
+            while true {
+                out.append(Self.weekdayCodes[idx])
+                if idx == b { break }
+                idx = (idx + 1) % 7
+            }
+            return out
+        }
+
+        /// Compact or slash-delimited multi-weekday bundles: "mwf", "tth", "m/w/f", "mon/wed/fri", "tue/thu".
+        func weekdayBundle(_ t: String) -> [String]? {
+            if let preset = Self.weekdayBundles[t] { return preset }
+            guard t.contains("/") else { return nil }
+            let parts = t.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2 else { return nil }
+            var out: [String] = []
+            for p in parts {
+                guard let code = Self.slashWeekdayTokens[p] else { return nil }
+                if !out.contains(code) { out.append(code) }
+            }
+            return out.count >= 2 ? out : nil
+        }
+
+        /// Hyphenated weekday range: "mon-fri", "tue-thu", "saturday-sunday".
+        func weekdayHyphenRange(_ t: String) -> [String]? {
+            guard t.contains("-") else { return nil }
+            let parts = t.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == 2, let a = weekdayCode(parts[0]), let b = weekdayCode(parts[1]) else { return nil }
+            return expandWeekdayRange(from: a, to: b)
+        }
+
+        /// Reads one or more weekdays (lists, slash bundles, or optional ranges) starting at `startIdx`.
+        func readWeekdayList(_ startIdx: Int, allowRange: Bool) -> (days: [String], count: Int, hasPluralOrBundle: Bool)? {
+            guard let first = key(startIdx) else { return nil }
+            var out: [String] = []
+            var j = startIdx
+            var strong = false
+            if let b = weekdayBundle(first) {
+                out = b; j += 1; strong = true
+            } else if allowRange, let r = weekdayHyphenRange(first) {
+                out = r; j += 1; strong = true
+            } else if let code = weekdayCode(first) {
+                out = [code]; j += 1; strong = Self.pluralWeekdays[first] != nil
+            } else {
+                return nil
+            }
+            if allowRange, out.count == 1, let sep = key(j), ["to", "through", "thru", "-"].contains(sep),
+               let endTok = key(j + 1), let endCode = weekdayCode(endTok),
+               let expanded = expandWeekdayRange(from: out[0], to: endCode) {
+                return (expanded, j + 2 - startIdx, true)
+            }
+            while true {
+                if w[j - 1].comma, let nextTok = key(j) {
+                    if (nextTok == "and" || nextTok == "&"), let after = key(j + 1), let c = weekdayCode(after) {
+                        if !out.contains(c) { out.append(c) }
+                        if Self.pluralWeekdays[after] != nil { strong = true }
+                        j += 2; continue
+                    }
+                    if let c = weekdayCode(nextTok) {
+                        if !out.contains(c) { out.append(c) }
+                        if Self.pluralWeekdays[nextTok] != nil { strong = true }
+                        j += 1; continue
+                    }
+                }
+                if let sep = key(j), sep == "and" || sep == "&", let after = key(j + 1), let c = weekdayCode(after) {
+                    if !out.contains(c) { out.append(c) }
+                    if Self.pluralWeekdays[after] != nil { strong = true }
+                    j += 2; continue
+                }
+                break
+            }
+            return (out, j - startIdx, strong || out.count >= 2)
+        }
+
+        func repeatNumber(_ t: String?) -> Int? {
+            guard let t else { return nil }
+            if let n = Int(t), (2...99).contains(n) { return n }
+            return Self.numberWords[t]
+        }
+
+        func ordinalDayNumber(_ t: String) -> Int? {
+            guard ["st", "nd", "rd", "th"].contains(where: { t.hasSuffix($0) && t.count > 2 }) else { return nil }
+            return TimeText.dayNumber(t)
+        }
+
+        func skipOfMonth(_ idx: Int) -> Int {
+            guard key(idx) == "of" else { return idx }
+            if let next = key(idx + 1), ["the", "every", "each"].contains(next), key(idx + 2) == "month" { return idx + 3 }
+            if key(idx + 1) == "month" { return idx + 2 }
+            return idx
         }
 
         // Keep invalid numeric days in the match so resolve rejects the whole date instead of losing it.
@@ -294,7 +416,7 @@ public struct QuickAdd {
         // Match the whole range before committing to a year for the first day.
         func matchDay(_ i: Int) -> Match? {
             guard let word = key(i) else { return nil }
-            let j = ["from", "on", "this"].contains(word) ? i + 1 : i
+            let j = ["from", "on", "this", "starting", "beginning"].contains(word) ? i + 1 : i
             guard let t = key(j) else { return nil }
             // An explicit date can qualify a weekday ("Friday, Dec 11").
             let dateOK = if case .weekday = day { daysAhead == nil } else { !hasDay() }
@@ -343,7 +465,7 @@ public struct QuickAdd {
                 var used = 1
                 if !b.explicit, let half = key(j + 1), ["am", "pm"].contains(half), let c = TimeText.clock(parts[1] + half) { b = c; used = 2 }
                 let bareRange = bare(parts[0]) && bare(parts[1]) && used == 1
-                guard context || !bareRange || matchDay(j + used) != nil else { return nil }
+                guard context || !bareRange || matchDay(j + used) != nil || matchRepeat(j + used) != nil else { return nil }
                 return Match(kind: .time, count: j - i + used, effect: .clock(a, b))
             }
             guard var c = TimeText.clock(t) else { return nil }
@@ -367,7 +489,7 @@ public struct QuickAdd {
                     return nil
                 }
             }
-            guard context || startHasQualifier || (e != nil && (endHasQualifier || matchDay(j + used) != nil)) else { return nil }
+            guard context || startHasQualifier || (e != nil && (endHasQualifier || matchDay(j + used) != nil || matchRepeat(j + used) != nil)) else { return nil }
             return Match(kind: .time, count: j - i + used, effect: .clock(c, e))
         }
 
@@ -446,74 +568,229 @@ public struct QuickAdd {
             return Match(kind: .alert, count: j - i, effect: .alert(secs))
         }
 
-        // "every weekday", "every other thu", "every 2 weeks", "every mon and wed", "every 3rd thu", "monthly on the 1st".
+        // "every weekday", "on Thursdays", "Thursdays", "biweekly on Mon and Wed", "every 3rd thu", "on the 1st of every month",
+        // "monthly on the last day", "quarterly", "once a week on Fri", "repeats every 2 weeks", "M/W/F", "every Mon-Fri".
         func matchRepeat(_ i: Int) -> Match? {
-            guard rep == nil, let t = key(i) else { return nil }
-            var r = Repeat(), j = i + 1
-            switch t {
-            case "daily": r.freq = "DAILY"
-            case "weekly": r.freq = "WEEKLY"
-            case "monthly": r.freq = "MONTHLY"
-            case "yearly", "annually": r.freq = "YEARLY"
-            case "weekdays": r.freq = "WEEKLY"; r.byDay = ["MO", "TU", "WE", "TH", "FR"]
-            case "every":
-                if key(j) == "other" { r.interval = 2; j += 1 }
-                else if let n = key(j).flatMap({ Int($0) }), (2...99).contains(n) { r.interval = n; j += 1 }
-                guard let u = key(j) else { r.unreadable = true; break }
-                switch u {
-                case "day", "days": r.freq = "DAILY"; j += 1
-                case "weekday", "weekdays": r.freq = "WEEKLY"; r.byDay = ["MO", "TU", "WE", "TH", "FR"]; j += 1
-                case "weekend", "weekends": r.freq = "WEEKLY"; r.byDay = ["SA", "SU"]; j += 1
-                case "week", "weeks", "wk", "wks": r.freq = "WEEKLY"; j += 1
-                case "month", "months": r.freq = "MONTHLY"; j += 1
-                case "year", "years": r.freq = "YEARLY"; j += 1
-                default:
-                    if let n = Self.ordinals[u], r.interval == 1, let code = key(j + 1).flatMap(weekdayCode) {
-                        r.freq = "MONTHLY"; r.byDay = ["\(n)\(code)"]; j += 2
-                    } else if let code = weekdayCode(u) {
-                        r.freq = "WEEKLY"; r.byDay = [code]; j += 1
-                        while true {
-                            if let c = key(j).flatMap(weekdayCode), w[j - 1].comma { r.byDay.append(c); j += 1 }
-                            else if let a = key(j), a == "and" || a == "&", let c = key(j + 1).flatMap(weekdayCode) { r.byDay.append(c); j += 2 }
-                            else { break }
-                        }
-                    } else {
-                        r.unreadable = true
-                        if u.allSatisfy(\.isLetter), !Self.joining.contains(u) { j += 1 }
-                    }
+            guard rep == nil, let firstWord = key(i) else { return nil }
+            var j = i
+            let hasIntro = ["repeat", "repeats", "repeating", "recurring"].contains(firstWord)
+            if hasIntro { j += 1 }
+            guard let t = key(j) else { return nil }
+            var r = Repeat()
+
+            func parseEvery(from startAt: Int, strictFallback: Bool) -> Int? {
+                var k = startAt
+                if key(k) == "single" { k += 1 }
+                else if key(k) == "other" { r.interval = 2; k += 1 }
+                else if let n = repeatNumber(key(k)) { r.interval = n; k += 1 }
+                else if let ord = key(k).flatMap({ Self.ordinalIntervals[$0] }),
+                        let nextU = key(k + 1),
+                        ["day", "days", "week", "weeks", "wk", "wks", "month", "months", "mo", "mos", "year", "years", "yr", "yrs", "quarter", "quarters"].contains(nextU) {
+                    r.interval = ord; k += 1
                 }
-            default: return nil
+                guard let u = key(k) else {
+                    if strictFallback { r.unreadable = true; return k }
+                    return nil
+                }
+                switch u {
+                case "day", "days": r.freq = "DAILY"; return k + 1
+                case "weekday", "weekdays", "workday", "workdays": r.freq = "WEEKLY"; r.byDay = ["MO", "TU", "WE", "TH", "FR"]; return k + 1
+                case "business":
+                    if let next = key(k + 1), next == "day" || next == "days" {
+                        r.freq = "WEEKLY"; r.byDay = ["MO", "TU", "WE", "TH", "FR"]; return k + 2
+                    }
+                    if strictFallback { r.unreadable = true; return k + 1 }
+                    return nil
+                case "weekend", "weekends": r.freq = "WEEKLY"; r.byDay = ["SA", "SU"]; return k + 1
+                case "week", "weeks", "wk", "wks": r.freq = "WEEKLY"; return k + 1
+                case "month", "months", "mo", "mos": r.freq = "MONTHLY"; return k + 1
+                case "quarter", "quarters": r.freq = "MONTHLY"; r.interval *= 3; return k + 1
+                case "year", "years", "yr", "yrs": r.freq = "YEARLY"; return k + 1
+                default:
+                    if u == "last", key(k + 1) == "day", r.interval == 1 {
+                        r.freq = "MONTHLY"; r.byMonthDay = -1
+                        return skipOfMonth(k + 2)
+                    }
+                    if let ord = Self.ordinals[u], r.interval == 1, let code = key(k + 1).flatMap(weekdayCode) {
+                        let next = k + 2
+                        if key(next) == "of", let mTok = key(next + 1), let m = TimeText.name(mTok, in: TimeText.months) {
+                            r.freq = "YEARLY"; r.byMonth = m + 1; r.byDay = ["\(ord)\(code)"]; return next + 2
+                        }
+                        r.freq = "MONTHLY"; r.byDay = ["\(ord)\(code)"]
+                        return skipOfMonth(next)
+                    }
+                    if r.interval == 1, let d = ordinalDayNumber(u) {
+                        if key(k + 1) == "of", let mTok = key(k + 2), let m = TimeText.name(mTok, in: TimeText.months) {
+                            r.freq = "YEARLY"; r.byMonth = m + 1; r.byMonthDay = d; return k + 3
+                        }
+                        r.freq = "MONTHLY"; r.byMonthDay = d
+                        return skipOfMonth(k + 1)
+                    }
+                    if r.interval == 1, let m = TimeText.name(u, in: TimeText.months), let d = key(k + 1).flatMap(TimeText.dayNumber) {
+                        r.freq = "YEARLY"; r.byMonth = m + 1; r.byMonthDay = d; return k + 2
+                    }
+                    if let list = readWeekdayList(k, allowRange: true) {
+                        r.freq = "WEEKLY"; r.byDay = list.days; return k + list.count
+                    }
+                    if strictFallback {
+                        r.unreadable = true
+                        if u.allSatisfy(\.isLetter), !Self.joining.contains(u) { return k + 1 }
+                        return k
+                    }
+                    return nil
+                }
             }
-            // "monthly on the 1st", "monthly on the first mon", "weekly on tue".
+
+            func parseOfEveryMonth(from startAt: Int) -> Int? {
+                var k = startAt
+                if key(k) == "the" { k += 1 }
+                guard let tok = key(k) else { return nil }
+                func everyMonthSuffix(_ pos: Int) -> Int? {
+                    guard key(pos) == "of", let q = key(pos + 1), (q == "every" || q == "each"), key(pos + 2) == "month" else { return nil }
+                    return pos + 3
+                }
+                if tok == "last", key(k + 1) == "day", let endPos = everyMonthSuffix(k + 2) {
+                    r.freq = "MONTHLY"; r.byMonthDay = -1; return endPos
+                }
+                if let ord = Self.ordinals[tok], let code = key(k + 1).flatMap(weekdayCode), let endPos = everyMonthSuffix(k + 2) {
+                    r.freq = "MONTHLY"; r.byDay = ["\(ord)\(code)"]; return endPos
+                }
+                if let d = TimeText.dayNumber(tok), let endPos = everyMonthSuffix(k + 1) {
+                    r.freq = "MONTHLY"; r.byMonthDay = d; return endPos
+                }
+                return nil
+            }
+
+            var allowDirectWeekday = false
+            switch t {
+            case "daily": r.freq = "DAILY"; j += 1
+            case "weekly": r.freq = "WEEKLY"; j += 1; allowDirectWeekday = true
+            case "biweekly", "bi-weekly", "fortnightly": r.freq = "WEEKLY"; r.interval = 2; j += 1; allowDirectWeekday = true
+            case "monthly": r.freq = "MONTHLY"; j += 1
+            case "bimonthly", "bi-monthly": r.freq = "MONTHLY"; r.interval = 2; j += 1
+            case "quarterly": r.freq = "MONTHLY"; r.interval = 3; j += 1
+            case "semiannually", "semi-annually", "biannually", "bi-annually": r.freq = "MONTHLY"; r.interval = 6; j += 1
+            case "yearly", "annually": r.freq = "YEARLY"; j += 1
+            case "weekdays": r.freq = "WEEKLY"; r.byDay = ["MO", "TU", "WE", "TH", "FR"]; j += 1
+            case "weekends": r.freq = "WEEKLY"; r.byDay = ["SA", "SU"]; j += 1
+            case "once":
+                if key(j + 1) == "every" || key(j + 1) == "each", let endPos = parseEvery(from: j + 2, strictFallback: false) {
+                    j = endPos
+                } else if let prep = key(j + 1), (prep == "a" || prep == "per"), let u = key(j + 2) {
+                    switch u {
+                    case "day": r.freq = "DAILY"; j += 3
+                    case "week", "wk": r.freq = "WEEKLY"; j += 3
+                    case "month", "mo": r.freq = "MONTHLY"; j += 3
+                    case "quarter": r.freq = "MONTHLY"; r.interval = 3; j += 3
+                    case "year", "yr": r.freq = "YEARLY"; j += 3
+                    default: return nil
+                    }
+                } else {
+                    return nil
+                }
+            case "every":
+                guard let endPos = parseEvery(from: j + 1, strictFallback: !hasIntro) else { return nil }
+                j = endPos
+            case "each":
+                guard let endPos = parseEvery(from: j + 1, strictFallback: false) else { return nil }
+                j = endPos
+            case "on":
+                let k = j + 1
+                if key(k) == "weekdays" {
+                    r.freq = "WEEKLY"; r.byDay = ["MO", "TU", "WE", "TH", "FR"]; j = k + 1
+                } else if key(k) == "weekends" {
+                    r.freq = "WEEKLY"; r.byDay = ["SA", "SU"]; j = k + 1
+                } else if let endPos = parseOfEveryMonth(from: k) {
+                    j = endPos
+                } else if let list = readWeekdayList(k, allowRange: true), (list.hasPluralOrBundle || hasIntro) {
+                    r.freq = "WEEKLY"; r.byDay = list.days; j = k + list.count
+                } else {
+                    return nil
+                }
+            default:
+                if let endPos = parseOfEveryMonth(from: j) {
+                    j = endPos
+                } else if let list = readWeekdayList(j, allowRange: hasIntro), (list.hasPluralOrBundle || hasIntro) {
+                    r.freq = "WEEKLY"; r.byDay = list.days; j += list.count
+                } else {
+                    return nil
+                }
+            }
+
+            // Trailing qualifiers: "monthly on the 1st", "monthly on the last day", "monthly on the first mon",
+            // "weekly on tue and thu", "every 2 weeks on thu", "yearly on Dec 25", "biweekly Thursdays".
             if key(j) == "on" {
                 var k = j + 1
                 if key(k) == "the" { k += 1 }
-                if r.freq == "MONTHLY", r.byDay.isEmpty, let o = key(k) {
-                    if let n = Self.ordinals[o], let code = key(k + 1).flatMap(weekdayCode) { r.byDay = ["\(n)\(code)"]; j = k + 2 }
+                if r.freq == "MONTHLY", r.byDay.isEmpty, r.byMonthDay == nil, let o = key(k) {
+                    if o == "last", key(k + 1) == "day" { r.byMonthDay = -1; j = k + 2 }
+                    else if let n = Self.ordinals[o], let code = key(k + 1).flatMap(weekdayCode) { r.byDay = ["\(n)\(code)"]; j = k + 2 }
                     else if let d = TimeText.dayNumber(o) { r.byMonthDay = d; j = k + 1 }
-                } else if r.freq == "WEEKLY", r.byDay.isEmpty, let code = key(k).flatMap(weekdayCode) {
-                    r.byDay = [code]; j = k + 1
+                } else if r.freq == "WEEKLY", r.byDay.isEmpty, let list = readWeekdayList(k, allowRange: true) {
+                    r.byDay = list.days; j = k + list.count
+                } else if r.freq == "YEARLY", r.byMonth == nil, r.byDay.isEmpty, r.byMonthDay == nil, let o = key(k) {
+                    if let n = Self.ordinals[o], let code = key(k + 1).flatMap(weekdayCode),
+                       key(k + 2) == "of", let mTok = key(k + 3), let m = TimeText.name(mTok, in: TimeText.months) {
+                        r.byMonth = m + 1; r.byDay = ["\(n)\(code)"]; j = k + 4
+                    } else if let m = TimeText.name(o, in: TimeText.months), let d = key(k + 1).flatMap(TimeText.dayNumber) {
+                        r.byMonth = m + 1; r.byMonthDay = d; j = k + 2
+                    } else if let d = TimeText.dayNumber(o), let mTok = key(k + 1), let m = TimeText.name(mTok, in: TimeText.months) {
+                        r.byMonth = m + 1; r.byMonthDay = d; j = k + 2
+                    }
                 }
+            } else if r.freq == "WEEKLY", r.byDay.isEmpty, let list = readWeekdayList(j, allowRange: false),
+                      (allowDirectWeekday || list.hasPluralOrBundle) {
+                r.byDay = list.days; j += list.count
             }
             return Match(kind: .repeat, count: j - i, effect: .repeat(r))
         }
 
-        // "until june", "until dec 12", "until 6/30"; "10 times".
+        // "until june", "until dec 12", "until 12 dec", "until 6/30", "until fri", "through dec 12", "10 times", "for 6 sessions", "6x".
         func matchRepeatEnd(_ i: Int) -> Match? {
             guard let t = key(i) else { return nil }
-            if t == "until", until == nil, let u = key(i + 1) {
+            let isUntilWord = t == "until" || (rep != nil && ["through", "thru", "ending"].contains(t))
+            if isUntilWord, until == nil, let u = key(i + 1) {
+                if let (d, n) = date(i + 1) { return Match(kind: .repeat, count: 1 + n, effect: .until(d)) }
                 if let m = TimeText.name(u, in: TimeText.months) {
-                    if let d = key(i + 2).flatMap(TimeText.dayNumber) {
-                        let y = TimeText.year(key(i + 3)); return Match(kind: .repeat, count: y == nil ? 3 : 4, effect: .until(.date(month: m + 1, day: d, year: y)))
-                    }
-                    let y = TimeText.year(key(i + 2)); return Match(kind: .repeat, count: y == nil ? 2 : 3, effect: .until(.month(m + 1, year: y)))
+                    let y = TimeText.year(key(i + 2))
+                    return Match(kind: .repeat, count: y == nil ? 2 : 3, effect: .until(.month(m + 1, year: y)))
                 }
-                if let d = TimeText.slashDate(u) { return Match(kind: .repeat, count: 2, effect: .until(d)) }
+                if rep != nil, let wd = TimeText.name(u, in: TimeText.weekdays) {
+                    return Match(kind: .repeat, count: 2, effect: .until(.weekday(wd + 1, next: false)))
+                }
             }
             if rep != nil, count == nil {
+                if t.hasSuffix("x"), t.count > 1, let n = Int(t.dropLast()), (1...999).contains(n) {
+                    return Match(kind: .repeat, count: 1, effect: .count(n))
+                }
                 var j = i
                 if t == "for" { j += 1 }
-                if let n = key(j).flatMap({ Int($0) }), (1...999).contains(n), key(j + 1) == "times" { return Match(kind: .repeat, count: j - i + 2, effect: .count(n)) }
+                if let n = key(j).flatMap({ Int($0) }), (1...999).contains(n),
+                   let unit = key(j + 1), ["times", "occurrences", "sessions"].contains(unit) {
+                    return Match(kind: .repeat, count: j - i + 2, effect: .count(n))
+                }
+            }
+            return nil
+        }
+
+        // A pasted or typed meeting URL ("https://us02web.zoom.us/j/...", "meet.google.com/abc-defg-hij", "at https://...", "on zoom https://...").
+        func matchMeetingLink(_ i: Int) -> Match? {
+            guard meetingLink == nil, let t = key(i) else { return nil }
+            if let url = MeetingLink.normalizedMeetingURL(from: w[i].raw) {
+                return Match(kind: .place, count: 1, effect: .meetingLink(url.absoluteString))
+            }
+            if Self.meetingPrepositions.contains(t), i + 1 < w.count, !w[i + 1].kept {
+                if let url = MeetingLink.normalizedMeetingURL(from: w[i + 1].raw) {
+                    return Match(kind: .place, count: 2, effect: .meetingLink(url.absoluteString))
+                }
+                if let svc = key(i + 1), Self.meetingServiceWords.contains(svc), i + 2 < w.count, !w[i + 2].kept,
+                   let url = MeetingLink.normalizedMeetingURL(from: w[i + 2].raw) {
+                    return Match(kind: .place, count: 3, effect: .meetingLink(url.absoluteString))
+                }
+            }
+            if i != firstFree, Self.meetingServiceWords.contains(t), i + 1 < w.count, !w[i + 1].kept,
+               let url = MeetingLink.normalizedMeetingURL(from: w[i + 1].raw) {
+                return Match(kind: .place, count: 2, effect: .meetingLink(url.absoluteString))
             }
             return nil
         }
@@ -525,7 +802,7 @@ public struct QuickAdd {
 
         // Everything but places and guests, which stop at any of these.
         func matchOther(_ i: Int, after: Kind?) -> Match? {
-            let tries: [() -> Match?] = [{ matchEmail(i) }, { matchCalendar(i) }, { matchAlert(i) }, { matchRepeat(i) }, { matchRepeatEnd(i) },
+            let tries: [() -> Match?] = [{ matchEmail(i) }, { matchMeetingLink(i) }, { matchCalendar(i) }, { matchAlert(i) }, { matchRepeat(i) }, { matchRepeatEnd(i) },
                                          { matchAllDay(i) }, { matchRelative(i) }, { matchDay(i) }, { matchTime(i, after: after) }, { matchZone(i, after: after) },
                                          { matchLength(i) }, { matchVideo(i) }]
             for t in tries { if let m = t() { return m } }
@@ -599,6 +876,7 @@ public struct QuickAdd {
             case let .length(s): spans += s; tokens.append(Token(kind: .length, range: r))
             case let .zone(z): zone = z; tokens.append(Token(kind: .zone, range: r))
             case let .place(p): place = p; tokens.append(Token(kind: .place, range: r))
+            case let .meetingLink(url): meetingLink = url; tokens.append(Token(kind: .place, range: r))
             case let .guests(g, title):
                 guests += g; titleWords += title
                 tokens += g.map { Token(kind: .guest, range: $0.range) }
@@ -621,11 +899,19 @@ public struct QuickAdd {
         var title = left.map { w[$0].raw }.joined(separator: " ")
         while let c = title.last, ",;:-".contains(c) { title.removeLast() }
 
+        let effectiveLink = meetingLink ?? (video != nil ? settings.videoLink : nil)
+        let resolvedPlace: String?
+        switch (place, effectiveLink) {
+        case let (p?, l?): resolvedPlace = "\(p) · \(l)"
+        case let (p?, nil): resolvedPlace = p
+        case let (nil, l?): resolvedPlace = l
+        case (nil, nil): resolvedPlace = nil
+        }
+
         var result = Result(text: text, title: title, tokens: tokens.sorted { $0.range.lowerBound < $1.range.lowerBound }, keptAsTitle: w.filter(\.kept).map(\.range),
-                            start: nil, end: nil, isAllDay: false, timeZone: zone, place: place, guests: guests, recurrence: nil,
-                            repeatNeedsEditor: rep?.unreadable == true, video: video, calendar: calendarName, alert: alert, problem: nil)
+                            start: nil, end: nil, isAllDay: false, timeZone: zone, place: resolvedPlace, guests: guests, recurrence: nil,
+                            repeatNeedsEditor: rep?.unreadable == true, video: video, videoLink: effectiveLink, calendar: calendarName, alert: alert, problem: nil)
         if rep == nil, until != nil || count != nil { result.repeatNeedsEditor = true }
-        if video != nil { result.videoLink = settings.videoLink }
         result.defaultAlert = settings.defaultAlert
 
         // When.
@@ -636,14 +922,17 @@ public struct QuickAdd {
 
         func fits(_ d: Date) -> Bool {
             guard let rep, rep.freq != nil else { return true }
+            if let month = rep.byMonth, cal.component(.month, from: d) != month { return false }
             let wd = Self.weekdayCodes[cal.component(.weekday, from: d) - 1]
             let dom = cal.component(.day, from: d)
-            if let n = rep.byMonthDay { return dom == n }
+            let daysIn = cal.range(of: .day, in: .month, for: d)?.count ?? 31
+            if let n = rep.byMonthDay {
+                return n < 0 ? dom == daysIn + 1 + n : dom == n
+            }
             if rep.byDay.isEmpty { return true }
             return rep.byDay.contains { code in
                 guard code.count > 2 else { return code == wd }
                 guard code.hasSuffix(wd), let n = Int(code.dropLast(2)) else { return false }
-                let daysIn = cal.range(of: .day, in: .month, for: d)?.count ?? 31
                 return n > 0 ? (dom - 1) / 7 + 1 == n : dom + 7 > daysIn
             }
         }
@@ -706,7 +995,7 @@ public struct QuickAdd {
                 }
                 first = begin
             } else {
-                for n in 0..<400 {
+                for n in 0..<1500 {
                     guard let d = cal.date(byAdding: .day, value: n, to: today), fits(d), let b = at(d) else { continue }
                     if clock == nil || b > now { first = b; break }
                 }
@@ -744,6 +1033,7 @@ public struct QuickAdd {
         guard let rep, let freq = rep.freq else { return result }
         var parts = ["FREQ=\(freq)"]
         if rep.interval > 1 { parts.append("INTERVAL=\(rep.interval)") }
+        if let m = rep.byMonth { parts.append("BYMONTH=\(m)") }
         if !rep.byDay.isEmpty { parts.append("BYDAY=\(rep.byDay.joined(separator: ","))") }
         if let d = rep.byMonthDay { parts.append("BYMONTHDAY=\(d)") }
         if let count { parts.append("COUNT=\(count)") }
@@ -761,6 +1051,8 @@ public struct QuickAdd {
                     if year == nil, d < today { d = cal.date(byAdding: .year, value: 1, to: d) ?? d }
                     lastDay = d
                 }
+            case .weekday:
+                lastDay = TimeText.resolve(until, today: today, cal)
             default: break
             }
             if let lastDay, lastDay >= (result.start.map { cal.startOfDay(for: $0) } ?? today) {
