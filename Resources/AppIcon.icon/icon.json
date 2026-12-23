@@ -1,8 +1,8 @@
 {
   "fill" : {
     "linear-gradient" : [
-      "srgb:0.16000,0.16000,0.17000,1.00000",
-      "srgb:0.01000,0.01000,0.01200,1.00000"
+      "srgb:0.21569,0.20392,0.18431,1.00000",
+      "srgb:0.06667,0.07059,0.05098,1.00000"
     ]
   },
   "groups" : [
@@ -10,18 +10,23 @@
       "layers" : [
         {
           "glass" : true,
-          "image-name" : "wing.svg",
-          "name" : "wing"
+          "image-name" : "blade-top.svg",
+          "name" : "blade-top"
         },
         {
           "glass" : true,
-          "image-name" : "keel.svg",
-          "name" : "keel"
+          "image-name" : "blade-mid.svg",
+          "name" : "blade-mid"
+        },
+        {
+          "glass" : true,
+          "image-name" : "blade-copper.svg",
+          "name" : "blade-copper"
         }
       ],
       "shadow" : {
         "kind" : "neutral",
-        "opacity" : 0.5
+        "opacity" : 0.55
       },
       "specular" : true,
       "translucency" : {
