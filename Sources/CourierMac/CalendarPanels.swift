@@ -206,14 +206,17 @@ struct QuickAddPanel: View {
                     HStack(spacing: 4) {
                         Text(word)
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Self.tint(token.kind))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         Image(systemName: "xmark")
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(Theme.secondary)
                     }
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
-                    .background(Theme.fill, in: Capsule())
+                    .frame(maxWidth: 260)
+                    .background(Self.tint(token.kind), in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .help("Keep “\(word)” as title text")
@@ -259,7 +262,8 @@ struct QuickAddPanel: View {
         return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 8) {
             row("Title") { Text(r.title.isEmpty ? "New event" : r.title).fontWeight(.semibold) }
             row("When") { when(r) }
-            if let p = r.place { row("Where") { Text(p) } }
+            if let p = r.place { row("Where") { Text(p).lineLimit(1).truncationMode(.middle) } }
+            if let link = r.videoLink { row("Video") { Text(link).lineLimit(1).truncationMode(.middle) } }
             if !r.guests.isEmpty {
                 row("Guests") {
                     HStack(spacing: 6) {
@@ -697,7 +701,10 @@ struct EventEditorCard: View {
             field("Repeat") {
                 Picker("", selection: bind(\.fields.recurrence)) {
                     ForEach(Self.repeats, id: \.0) { t, r in Text(t).tag(r) }
-                    if let r = e.fields.recurrence, !Self.repeats.contains(where: { $0.1 == r }) { Text("Custom").tag(Optional(r)) }
+                    if let r = e.fields.recurrence, !Self.repeats.contains(where: { $0.1 == r }) {
+                        let words = AccountContext.repeatWords(r)
+                        Text(words.prefix(1).uppercased() + words.dropFirst()).tag(Optional(r))
+                    }
                 }
                 .labelsHidden().fixedSize()
                 .disabled(e.guestOnly)

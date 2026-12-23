@@ -307,6 +307,226 @@ private func at(_ cal: Calendar, _ y: Int, _ m: Int, _ d: Int, _ h: Int = 0, _ m
         #expect(odd.repeatNeedsEditor && odd.recurrence == nil && odd.title == "Club", "an unreadable repeat opens the editor's Repeat field")
     }
 
+    @Test func naturalRepeatingSchedulesAndGuardrails() {
+        // Exact user phrasing ("Amit from 3p-4p on Thursdays") and plural weekday forms.
+        for line in [
+            "Amit from 3p-4p on Thursdays",
+            "Amit 3p-4p on Thursdays",
+            "Amit 3-4 on Thursdays",
+            "Amit 3pm to 4pm Thursdays",
+            "Amit 3pm-4pm repeating Thursdays",
+            "Amit 3pm-4pm repeating every Thursday",
+            "Amit 3pm-4pm repeats Thursday",
+            "Amit 3pm-4pm repeats on Thu",
+            "Amit 3pm-4pm recurring Thursdays",
+            "Amit 3pm-4pm each Thursday",
+            "Amit 3pm-4pm weekly on Thursday",
+            "Amit 3pm-4pm weekly Thursdays",
+            "Amit 3pm-4pm once a week on Thu",
+            "Amit 3pm-4pm once per week on Thursdays",
+        ] {
+            let r = read(line)
+            #expect(r.title == "Amit", "\(line)")
+            #expect(r.recurrence == "FREQ=WEEKLY;BYDAY=TH", "\(line)")
+            #expect(r.start == at(cal, 2026, 12, 10, 15) && r.end == at(cal, 2026, 12, 10, 16), "\(line)")
+            #expect(!r.repeatNeedsEditor && r.problem == nil, "\(line)")
+        }
+        // Colonless range before repeat phrase.
+        let colonlessRepeat = read("Gabe 240 to 330 on Thursdays")
+        #expect(colonlessRepeat.title == "Gabe" && colonlessRepeat.recurrence == "FREQ=WEEKLY;BYDAY=TH")
+        #expect(colonlessRepeat.start == at(cal, 2026, 12, 10, 14, 40) && colonlessRepeat.end == at(cal, 2026, 12, 10, 15, 30))
+
+        // Multi-day weekly schedules: lists, Oxford commas, slash bundles, compact bundles, ranges, weekends/weekdays.
+        for line in [
+            "Gym on Mon and Wed 7am",
+            "Gym on Mondays and Wednesdays 7am",
+            "Gym Mondays & Wednesdays 7am",
+            "Gym Mon/Wed 7am",
+            "Gym M/W 7am",
+            "Gym weekly on Mon and Wed 7am",
+        ] {
+            let r = read(line)
+            #expect(r.title == "Gym" && r.recurrence == "FREQ=WEEKLY;BYDAY=MO,WE", "\(line)")
+        }
+        for line in [
+            "Workout Mon, Wed, Fri 7am",
+            "Workout on Mon, Wed, and Fri 7am",
+            "Workout Mon/Wed/Fri 7am",
+            "Workout M/W/F 7am",
+            "Workout MWF 7am",
+            "Workout on MWF 7am",
+        ] {
+            let r = read(line)
+            #expect(r.title == "Workout" && r.recurrence == "FREQ=WEEKLY;BYDAY=MO,WE,FR", "\(line)")
+        }
+        for line in ["Class TTh 10am", "Class TuTh 10am", "Class T/Th 10am", "Class Tue/Thu 10am", "Class on Tue and Thu 10am"] {
+            let r = read(line)
+            #expect(r.title == "Class" && r.recurrence == "FREQ=WEEKLY;BYDAY=TU,TH", "\(line)")
+        }
+        for line in ["Standup on weekdays 9:30", "Standup every workday 9:30", "Standup every business day 9:30",
+                     "Standup every Mon-Fri 9:30", "Standup every Mon through Fri 9:30", "Standup on M-F 9:30"] {
+            let r = read(line)
+            #expect(r.title == "Standup" && r.recurrence == "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", "\(line)")
+        }
+        for line in ["Brunch weekends 10am", "Brunch on weekends 10am", "Brunch every weekend 10am"] {
+            let r = read(line)
+            #expect(r.title == "Brunch" && r.recurrence == "FREQ=WEEKLY;BYDAY=SA,SU", "\(line)")
+            #expect(AccountContext.repeatWords(r.recurrence!) == "every weekend")
+        }
+        #expect(read("Sprint every Tue-Thu 10am").recurrence == "FREQ=WEEKLY;BYDAY=TU,WE,TH")
+
+        // Biweekly, intervals (numbers, word numbers, ordinals), quarterly, bimonthly, semiannually, once a/per.
+        for line in [
+            "1:1 biweekly on Thursdays 2pm",
+            "1:1 bi-weekly Thursdays 2pm",
+            "1:1 fortnightly Thu 2pm",
+            "1:1 every other week on Thu 2pm",
+            "1:1 every 2nd week on Thu 2pm",
+            "1:1 every two weeks on Thursdays 2pm",
+            "1:1 once every 2 weeks on Thu 2pm",
+        ] {
+            let r = read(line)
+            #expect(r.title == "1:1" && r.recurrence == "FREQ=WEEKLY;INTERVAL=2;BYDAY=TH", "\(line)")
+            #expect(r.start == at(cal, 2026, 12, 10, 14), "\(line)")
+        }
+        #expect(read("Water plants every other day 8am").recurrence == "FREQ=DAILY;INTERVAL=2")
+        #expect(read("Water plants every 3rd day 8am").recurrence == "FREQ=DAILY;INTERVAL=3")
+        #expect(read("Water plants every three days 8am").recurrence == "FREQ=DAILY;INTERVAL=3")
+        #expect(read("Check-in every single day 9am").recurrence == "FREQ=DAILY")
+        #expect(read("Check-in once a day 9am").recurrence == "FREQ=DAILY")
+        #expect(read("Sync bimonthly 10am").recurrence == "FREQ=MONTHLY;INTERVAL=2")
+        #expect(read("Sync bi-monthly on the 15th").recurrence == "FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=15")
+        #expect(read("Board quarterly 10am").recurrence == "FREQ=MONTHLY;INTERVAL=3")
+        #expect(read("Board every quarter on the 1st 10am").recurrence == "FREQ=MONTHLY;INTERVAL=3;BYMONTHDAY=1")
+        #expect(read("Audit semiannually 10am").recurrence == "FREQ=MONTHLY;INTERVAL=6")
+        #expect(read("Audit every 2 quarters 10am").recurrence == "FREQ=MONTHLY;INTERVAL=6")
+
+        // Monthly patterns: "of every month", "every 15th", last day, nth weekday.
+        for line in ["Rent on the 1st of every month", "Rent 1st of each month", "Rent every 1st", "Rent every 1st of the month", "Rent once a month on the 1st"] {
+            let r = read(line)
+            #expect(r.title == "Rent" && r.recurrence == "FREQ=MONTHLY;BYMONTHDAY=1" && r.start == at(cal, 2027, 1, 1), "\(line)")
+        }
+        for line in ["Payroll on the last day of every month", "Payroll last day of each month", "Payroll monthly on the last day", "Payroll every last day of the month"] {
+            let r = read(line)
+            #expect(r.title == "Payroll" && r.recurrence == "FREQ=MONTHLY;BYMONTHDAY=-1" && r.start == at(cal, 2026, 12, 31), "\(line)")
+        }
+        for line in ["Club 3rd Thursday of every month 7pm", "Club on the third Thu of each month 7pm", "Club every 3rd thu of the month 7pm"] {
+            let r = read(line)
+            #expect(r.title == "Club" && r.recurrence == "FREQ=MONTHLY;BYDAY=3TH" && r.start == at(cal, 2026, 12, 17, 19), "\(line)")
+        }
+        let lastFri = read("Happy hour last Friday of every month 5pm")
+        #expect(lastFri.title == "Happy hour" && lastFri.recurrence == "FREQ=MONTHLY;BYDAY=-1FR" && lastFri.start == at(cal, 2026, 12, 25, 17))
+
+        // Yearly patterns with month/day or nth weekday of month.
+        let july4 = read("Fireworks every July 4")
+        #expect(july4.title == "Fireworks" && july4.recurrence == "FREQ=YEARLY;BYMONTH=7;BYMONTHDAY=4" && july4.start == at(cal, 2027, 7, 4))
+        let xmas = read("Party annually on Dec 25 6pm")
+        #expect(xmas.title == "Party" && xmas.recurrence == "FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=25" && xmas.start == at(cal, 2026, 12, 25, 18))
+        let thx = read("Thanksgiving every 4th Thursday of November")
+        #expect(thx.title == "Thanksgiving" && thx.recurrence == "FREQ=YEARLY;BYMONTH=11;BYDAY=4TH" && thx.start == at(cal, 2027, 11, 25))
+        let memorial = read("BBQ yearly on the last Monday of May")
+        #expect(memorial.title == "BBQ" && memorial.recurrence == "FREQ=YEARLY;BYMONTH=5;BYDAY=-1MO" && memorial.start == at(cal, 2027, 5, 31))
+
+        // Start dates ("starting ..."), end conditions ("through", "ending", "until fri", "6x", "for 6 sessions").
+        let starting = read("Amit from 3p-4p on Thursdays starting dec 17")
+        #expect(starting.title == "Amit" && starting.recurrence == "FREQ=WEEKLY;BYDAY=TH" && starting.start == at(cal, 2026, 12, 17, 15))
+        let through = read("Amit 3pm on Thursdays through dec 31")
+        #expect(through.title == "Amit" && through.recurrence == "FREQ=WEEKLY;BYDAY=TH;UNTIL=20270101T075959Z")
+        let untilFri = read("Sprint daily 9am until fri")
+        #expect(untilFri.title == "Sprint" && untilFri.recurrence == "FREQ=DAILY;UNTIL=20261212T075959Z")
+        let sessions = read("Coaching on Thursdays 2pm for 6 sessions")
+        #expect(sessions.title == "Coaching" && sessions.recurrence == "FREQ=WEEKLY;BYDAY=TH;COUNT=6")
+        let countX = read("Coaching on Thursdays 2pm 6x")
+        #expect(countX.title == "Coaching" && countX.recurrence == "FREQ=WEEKLY;BYDAY=TH;COUNT=6")
+
+        // Guardrails: singular weekday & standard singular abbreviations stay non-repeating; normal words stay in title.
+        for singular in ["Amit 3p-4p on Thursday", "Amit 3p-4p thurs", "Amit 3p-4p tues", "Amit 3p-4p weds"] {
+            let r = read(singular)
+            #expect(r.recurrence == nil && !r.repeatNeedsEditor && r.title == "Amit", "\(singular)")
+        }
+        let repeatWordTitle = read("Repeat blood test fri 2pm")
+        #expect(repeatWordTitle.title == "Repeat blood test" && repeatWordTitle.recurrence == nil && !repeatWordTitle.repeatNeedsEditor)
+        let eachWordTitle = read("Each person brings snacks fri 2pm")
+        #expect(eachWordTitle.title == "Each person brings snacks" && eachWordTitle.recurrence == nil && !eachWordTitle.repeatNeedsEditor)
+        let startingTitle = read("Starting the rollout tomorrow 10am")
+        #expect(startingTitle.title == "Starting the rollout" && startingTitle.start == at(cal, 2026, 12, 8, 10))
+    }
+
+    @Test func meetingLinksBecomeLocation() {
+        // Bare Zoom / Meet / Teams / Webex / FaceTime / Whereby / Jitsi URLs become location (place) like places.
+        let zoomURL = "https://us02web.zoom.us/j/81234567890?pwd=AbCdEf123_x-y"
+        let r = read("Amit from 3p-4p on Thursdays \(zoomURL)")
+        #expect(r.title == "Amit")
+        #expect(r.recurrence == "FREQ=WEEKLY;BYDAY=TH")
+        #expect(r.place == zoomURL, "preserves exact case of query passcode")
+        #expect(r.videoLink == nil, "location holds the pasted link directly")
+        #expect(words(r, .place) == [zoomURL])
+        let fields = EventFields(r)
+        #expect(fields?.location == zoomURL && fields?.url == nil)
+
+        // Prepositions, optional service word, wrapped punctuation, and schemeless links.
+        for (line, expected) in [
+            ("Sync fri 2pm at https://meet.google.com/abc-defg-hij", "https://meet.google.com/abc-defg-hij"),
+            ("Sync fri 2pm @ https://meet.google.com/abc-defg-hij", "https://meet.google.com/abc-defg-hij"),
+            ("Sync fri 2pm on https://meet.google.com/abc-defg-hij", "https://meet.google.com/abc-defg-hij"),
+            ("Sync fri 2pm via https://meet.google.com/abc-defg-hij", "https://meet.google.com/abc-defg-hij"),
+            ("Sync fri 2pm on zoom https://us02web.zoom.us/j/123456789", "https://us02web.zoom.us/j/123456789"),
+            ("Sync fri 2pm zoom https://us02web.zoom.us/j/123456789", "https://us02web.zoom.us/j/123456789"),
+            ("Sync fri 2pm meet.google.com/abc-defg-hij", "https://meet.google.com/abc-defg-hij"),
+            ("Sync fri 2pm us02web.zoom.us/j/123456789?pwd=AbC", "https://us02web.zoom.us/j/123456789?pwd=AbC"),
+            ("Sync fri 2pm <https://acme.webex.com/meet/alex>,", "https://acme.webex.com/meet/alex"),
+            ("Sync fri 2pm (https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc)", "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc"),
+            ("Sync fri 2pm https://facetime.apple.com/join#v=1&p=abc", "https://facetime.apple.com/join#v=1&p=abc"),
+            ("Sync fri 2pm https://whereby.com/courier-room", "https://whereby.com/courier-room"),
+            ("Sync fri 2pm https://meet.jit.si/CourierStandup", "https://meet.jit.si/CourierStandup"),
+            ("https://meet.google.com/abc-defg-hij Sync fri 2pm", "https://meet.google.com/abc-defg-hij"),
+        ] {
+            let parsed = read(line)
+            #expect(parsed.title == "Sync", "\(line)")
+            #expect(parsed.place == expected, "\(line)")
+            #expect(parsed.tokens.contains { $0.kind == .place }, "\(line)")
+        }
+
+        // Works cleanly with guests ("with Priya" stops before the URL).
+        let withGuest = read("Coffee with Priya https://meet.google.com/abc-defg-hij thu 3pm")
+        #expect(withGuest.title == "Coffee with Priya")
+        #expect(withGuest.guests.map(\.chosen?.email) == ["priya@example.com"])
+        #expect(withGuest.place == "https://meet.google.com/abc-defg-hij")
+
+        // When BOTH a physical place and a meeting link are typed (in either order), keep room in location and link in url.
+        for line in ["Review in Room 4 \(zoomURL) fri 2pm", "Review \(zoomURL) in Room 4 fri 2pm"] {
+            let both = read(line)
+            #expect(both.title == "Review", "\(line)")
+            #expect(both.place == "Room 4", "\(line)")
+            #expect(both.videoLink == zoomURL, "\(line)")
+            let ef = EventFields(both)
+            #expect(ef?.location == "Room 4" && ef?.url == zoomURL, "\(line)")
+        }
+
+        // Pasted meeting link overrides a saved settings.videoLink instead of attaching a second personal room.
+        let pWithVideo = QuickAdd(now: now, calendar: cal, settings: QuickAdd.Settings(videoLink: "https://zoom.us/j/personal"))
+        let pastedOverSettings = pWithVideo.parse("Sync fri 2pm zoom https://meet.google.com/abc-defg-hij")
+        #expect(pastedOverSettings.place == "https://meet.google.com/abc-defg-hij" && pastedOverSettings.videoLink == nil)
+        #expect(EventFields(pastedOverSettings)?.location == "https://meet.google.com/abc-defg-hij" && EventFields(pastedOverSettings)?.url == nil)
+
+        // Restoring a meeting-link token puts it back in the title.
+        let p = parser()
+        let parsed = p.parse("Sync fri 2pm at https://meet.google.com/abc-defg-hij")
+        let tok = parsed.tokens.first { $0.kind == .place }!
+        let restored = p.restoring(tok, in: parsed)
+        #expect(restored.place == nil && restored.title == "Sync at https://meet.google.com/abc-defg-hij")
+
+        // Guardrails: non-meeting URLs, insecure http://, and bare meeting domains without a room stay in the title.
+        let docLink = read("Review https://example.com/spec fri 2pm")
+        #expect(docLink.place == nil && docLink.title == "Review https://example.com/spec")
+        let bareDomain = read("Check zoom.us pricing fri 2pm")
+        #expect(bareDomain.place == nil && bareDomain.title == "Check zoom.us pricing")
+        let bareRoot = read("Check https://meet.google.com/ fri 2pm")
+        #expect(bareRoot.place == nil && bareRoot.title == "Check https://meet.google.com/")
+        let insecure = read("Sync http://zoom.us/j/123456789 fri 2pm")
+        #expect(insecure.place == nil && insecure.title == "Sync http://zoom.us/j/123456789")
+    }
+
     @Test func videoCalendarAlert() {
         let r = read("Sync fri 2pm meet /family alert 30m")
         #expect(r.video == "meet" && r.calendar == "family" && r.alert == 1800 && r.title == "Sync")

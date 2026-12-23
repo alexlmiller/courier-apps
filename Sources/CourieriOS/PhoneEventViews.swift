@@ -374,6 +374,8 @@ struct PhoneQuickAdd: View {
                         Text(word)
                             .scaledFont(13, weight: .medium)
                             .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Theme.secondary)
@@ -439,7 +441,13 @@ struct PhoneQuickAdd: View {
                 }
             }
             .padding(14)
-            if let p = r.place { cardRow("mappin.and.ellipse") { Text(p) } }
+            if let p = r.place {
+                let isMeeting = URL(string: p).flatMap(MeetingLink.service) != nil
+                cardRow(isMeeting ? "video" : "mappin.and.ellipse") { Text(p).lineLimit(1).truncationMode(.middle) }
+            }
+            if let link = r.videoLink {
+                cardRow("video") { Text(link).lineLimit(1).truncationMode(.middle) }
+            }
             if !r.guests.isEmpty {
                 cardRow("person") {
                     Text(r.guests.map { $0.chosen?.name ?? $0.chosen?.email ?? $0.typed }.joined(separator: ", "))

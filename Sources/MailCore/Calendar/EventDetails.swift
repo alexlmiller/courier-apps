@@ -128,6 +128,8 @@ extension AccountContext {
         case "WEEKLY":
             if Set(days) == ["MO", "TU", "WE", "TH", "FR"], n == 1 {
                 base = "every weekday"
+            } else if Set(days) == ["SA", "SU"], n == 1 {
+                base = "every weekend"
             } else {
                 let on = days.compactMap { formatByDay($0, withArticle: false) }
                 base = every("week") + (on.isEmpty ? "" : " on " + ListFormatter.localizedString(byJoining: on))
