@@ -899,17 +899,18 @@ public struct QuickAdd {
         var title = left.map { w[$0].raw }.joined(separator: " ")
         while let c = title.last, ",;:-".contains(c) { title.removeLast() }
 
-        let resolvedPlace = place ?? meetingLink
-        let resolvedVideoLink: String?
-        if let meetingLink {
-            resolvedVideoLink = place == nil ? nil : meetingLink
-        } else {
-            resolvedVideoLink = video != nil ? settings.videoLink : nil
+        let effectiveLink = meetingLink ?? (video != nil ? settings.videoLink : nil)
+        let resolvedPlace: String?
+        switch (place, effectiveLink) {
+        case let (p?, l?): resolvedPlace = "\(p) · \(l)"
+        case let (p?, nil): resolvedPlace = p
+        case let (nil, l?): resolvedPlace = l
+        case (nil, nil): resolvedPlace = nil
         }
 
         var result = Result(text: text, title: title, tokens: tokens.sorted { $0.range.lowerBound < $1.range.lowerBound }, keptAsTitle: w.filter(\.kept).map(\.range),
                             start: nil, end: nil, isAllDay: false, timeZone: zone, place: resolvedPlace, guests: guests, recurrence: nil,
-                            repeatNeedsEditor: rep?.unreadable == true, video: video, videoLink: resolvedVideoLink, calendar: calendarName, alert: alert, problem: nil)
+                            repeatNeedsEditor: rep?.unreadable == true, video: video, videoLink: effectiveLink, calendar: calendarName, alert: alert, problem: nil)
         if rep == nil, until != nil || count != nil { result.repeatNeedsEditor = true }
         result.defaultAlert = settings.defaultAlert
 

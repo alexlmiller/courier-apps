@@ -52,7 +52,8 @@ import Testing
         #expect(s.videoLink == "https://zoom.example.test/j/123")
         let linked = QuickAdd(now: now, settings: s.quickAdd) { _ in [] }.parse("Planning zoom friday 2pm")
         #expect(linked.video == "zoom")
-        #expect(EventFields(linked)?.url == "https://zoom.example.test/j/123")
+        #expect(EventFields(linked)?.location == "https://zoom.example.test/j/123")
+        #expect(EventFields(linked)?.url == nil)
         // Timed events default to 2 minutes before start unless overridden; all-day events get no alert.
         #expect(EventFields(linked)?.alerts == [120])
         let custom = QuickAdd(now: now, settings: s.quickAdd) { _ in [] }.parse("Planning friday 2pm alert 15m")

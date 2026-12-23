@@ -107,6 +107,13 @@ public enum MeetingLink {
         return hasRoom ? url : nil
     }
 
+    /// First recognized meeting service in `text` (a single URL or a combined `"Room · URL"` location).
+    public static func serviceKind(in text: String?) -> Service? {
+        guard let text, !text.isEmpty else { return nil }
+        if let direct = normalizedMeetingURL(from: text) { return kind(direct) }
+        return ICalEvent.firstMeetingLink(text).flatMap(kind)
+    }
+
     /// Custom URL schemes registered by the Zoom client on Apple platforms.
     public enum ZoomScheme: String, Sendable {
         /// Primary scheme registered by Zoom Workplace on macOS (`zoommtg://`).

@@ -459,10 +459,11 @@ private func at(_ cal: Calendar, _ y: Int, _ m: Int, _ d: Int, _ h: Int = 0, _ m
         #expect(r.title == "Amit")
         #expect(r.recurrence == "FREQ=WEEKLY;BYDAY=TH")
         #expect(r.place == zoomURL, "preserves exact case of query passcode")
-        #expect(r.videoLink == nil, "location holds the pasted link directly")
+        #expect(r.videoLink == zoomURL)
         #expect(words(r, .place) == [zoomURL])
         let fields = EventFields(r)
         #expect(fields?.location == zoomURL && fields?.url == nil)
+        #expect(MeetingLink.serviceKind(in: fields?.location) == .zoom)
 
         // Prepositions, optional service word, wrapped punctuation, and schemeless links.
         for (line, expected) in [
@@ -493,21 +494,23 @@ private func at(_ cal: Calendar, _ y: Int, _ m: Int, _ d: Int, _ h: Int = 0, _ m
         #expect(withGuest.guests.map(\.chosen?.email) == ["priya@example.com"])
         #expect(withGuest.place == "https://meet.google.com/abc-defg-hij")
 
-        // When BOTH a physical place and a meeting link are typed (in either order), keep room in location and link in url.
+        // When BOTH a physical place and a meeting link are typed (in either order), combine them in Location for Google Calendar compatibility.
         for line in ["Review in Room 4 \(zoomURL) fri 2pm", "Review \(zoomURL) in Room 4 fri 2pm"] {
             let both = read(line)
             #expect(both.title == "Review", "\(line)")
-            #expect(both.place == "Room 4", "\(line)")
+            #expect(both.place == "Room 4 · \(zoomURL)", "\(line)")
             #expect(both.videoLink == zoomURL, "\(line)")
             let ef = EventFields(both)
-            #expect(ef?.location == "Room 4" && ef?.url == zoomURL, "\(line)")
+            #expect(ef?.location == "Room 4 · \(zoomURL)" && ef?.url == nil, "\(line)")
+            #expect(MeetingLink.serviceKind(in: ef?.location) == .zoom, "\(line)")
         }
 
         // Pasted meeting link overrides a saved settings.videoLink instead of attaching a second personal room.
         let pWithVideo = QuickAdd(now: now, calendar: cal, settings: QuickAdd.Settings(videoLink: "https://zoom.us/j/personal"))
         let pastedOverSettings = pWithVideo.parse("Sync fri 2pm zoom https://meet.google.com/abc-defg-hij")
-        #expect(pastedOverSettings.place == "https://meet.google.com/abc-defg-hij" && pastedOverSettings.videoLink == nil)
+        #expect(pastedOverSettings.place == "https://meet.google.com/abc-defg-hij" && pastedOverSettings.videoLink == "https://meet.google.com/abc-defg-hij")
         #expect(EventFields(pastedOverSettings)?.location == "https://meet.google.com/abc-defg-hij" && EventFields(pastedOverSettings)?.url == nil)
+        #expect(MeetingLink.serviceKind(in: pastedOverSettings.place) == .meet)
 
         // Restoring a meeting-link token puts it back in the title.
         let p = parser()

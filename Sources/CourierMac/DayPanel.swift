@@ -155,6 +155,9 @@ struct DayPanel: View {
                     .overlay(Capsule().strokeBorder(color))
             } else if let join = i.joinURL, !i.cancelled, i.end > now, i.start.timeIntervalSince(now) < 15 * 60 {
                 Button("Join") { MeetingLink.open(join) }.buttonStyle(.borderedProminent).tint(Theme.accent).controlSize(.mini)
+            } else if let service = i.joinURL.flatMap(MeetingLink.kind), !crossed, height >= 18 {
+                MeetingServiceBadge(service: service, size: height >= 28 ? 14 : 11)
+                    .padding(.top, height >= 28 ? 1 : 0)
             }
         }
         .foregroundStyle(crossed ? Theme.secondary : CalendarText.ink(i.color))

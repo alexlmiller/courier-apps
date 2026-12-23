@@ -691,13 +691,20 @@ struct EventBlock: View {
         let height = CGFloat(block.bottom - block.top) * screen.hourHeight
         let ink = crossed ? Theme.secondary : CalendarText.ink(i.color)
         let editable = !screen.readOnly(i)
-        VStack(alignment: .leading, spacing: 1) {
-            Text(i.shownTitle)
-                .font(.system(size: 12, weight: .semibold))
-                .strikethrough(crossed)
-                .lineLimit(height >= 44 ? 3 : 1)
-            if height >= 36 {
-                Text(CalendarStyle.line(i)).font(.system(size: 10.5)).lineLimit(1).opacity(0.85)
+        HStack(alignment: .top, spacing: 4) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(i.shownTitle)
+                    .font(.system(size: 12, weight: .semibold))
+                    .strikethrough(crossed)
+                    .lineLimit(height >= 44 ? 3 : 1)
+                if height >= 36 {
+                    Text(CalendarStyle.line(i)).font(.system(size: 10.5)).lineLimit(1).opacity(0.85)
+                }
+            }
+            if let service = i.joinURL.flatMap(MeetingLink.kind), !crossed, height >= 18 {
+                Spacer(minLength: 2)
+                MeetingServiceBadge(service: service, size: height >= 28 ? 14 : 11)
+                    .padding(.top, height >= 28 ? 1 : 0)
             }
         }
         .foregroundStyle(ink)
@@ -846,6 +853,10 @@ struct MonthCell: View {
                         Text(g.item.allDay ? g.item.shownTitle : "\(CalendarStyle.short(g.item.start)) \(g.item.shownTitle)")
                             .strikethrough(g.item.cancelled || g.item.declined)
                             .lineLimit(1)
+                        if let service = g.item.joinURL.flatMap(MeetingLink.kind), !g.item.cancelled, !g.item.declined {
+                            Spacer(minLength: 2)
+                            MeetingServiceBadge(service: service, size: 11)
+                        }
                     }
                     .font(.system(size: 11))
                     .foregroundStyle(g.item.allDay ? CalendarText.ink(g.item.color) : Theme.ink)
@@ -905,7 +916,10 @@ struct ScheduleList: View {
             Text(i.shownTitle).font(.system(size: 13, weight: .medium))
                 .strikethrough(i.cancelled || i.declined)
                 .foregroundStyle(i.cancelled || i.declined ? Theme.secondary : Theme.ink)
-            if let p = i.location, !p.isEmpty { Text(p).font(.system(size: 12.5)).foregroundStyle(Theme.secondary).lineLimit(1) }
+            if let service = i.joinURL.flatMap(MeetingLink.kind), !i.cancelled, !i.declined {
+                MeetingServiceBadge(service: service, size: 14)
+            }
+            if let p = i.compactPlace, !p.isEmpty { Text(p).font(.system(size: 12.5)).foregroundStyle(Theme.secondary).lineLimit(1) }
             Spacer()
         }
         .opacity(i.end <= now ? 0.55 : 1)

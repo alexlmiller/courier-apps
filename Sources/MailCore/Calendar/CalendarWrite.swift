@@ -978,13 +978,20 @@ extension EventSnapshot {
 
 extension EventFields {
     /// A quick add line's event, ready for `createEvent`. nil while the line has a problem, no time, or a guest to pick.
-    /// `videoLink` is the link saved for the video word typed: the one the parser's settings hold unless given.
+    /// Meeting links are written to `location` (compatible with Google Calendar and other CalDAV clients).
     public init?(_ r: QuickAdd.Result, videoLink: String? = nil) {
         guard r.problem == nil, let start = r.start, let end = r.end, !r.guests.contains(where: \.isAmbiguous) else { return nil }
         let alert = r.alert ?? (r.isAllDay ? nil : r.defaultAlert)
-        let url = r.video != nil ? (videoLink ?? r.videoLink) : r.videoLink
-        self.init(summary: r.title, start: start, end: end, allDay: r.isAllDay, timeZone: r.timeZone, location: r.place,
-                  url: url,
+        var location = r.place
+        if let extra = videoLink, !extra.isEmpty, r.video != nil {
+            if let existing = location, !existing.isEmpty {
+                if !existing.contains(extra) { location = "\(existing) · \(extra)" }
+            } else {
+                location = extra
+            }
+        }
+        self.init(summary: r.title, start: start, end: end, allDay: r.isAllDay, timeZone: r.timeZone, location: location,
+                  url: nil,
                   guests: r.guests.compactMap { g in g.chosen.map { Guest(email: $0.email, name: $0.name) } },
                   recurrence: r.recurrence, alerts: alert.map { [$0] })
     }

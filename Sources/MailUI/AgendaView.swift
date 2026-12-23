@@ -64,6 +64,9 @@ public struct AgendaView: View {
                     .buttonStyle(PrimaryButtonStyle())
                     .controlSize(.small)
                     .help(join.host() ?? "")
+            } else if let service = item.joinURL.flatMap(MeetingLink.kind), !item.cancelled, !item.declined {
+                MeetingServiceBadge(service: service, size: 14)
+                    .padding(.top, 2)
             }
         }
         .padding(.vertical, 2)
