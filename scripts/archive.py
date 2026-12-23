@@ -119,7 +119,7 @@ def project(folder, mac, production, *, cloud=False, default_mail=False):
                 grants.update({SANDBOX: True, "com.apple.security.network.client": True})
                 if main:
                     grants["com.apple.security.files.user-selected.read-write"] = True
-            elif name != "CourierNotificationContent":
+            if name != "CourierNotificationContent":
                 grants["com.apple.developer.usernotifications.communication"] = True
             write(entitlements, grants)
             sources = [file(path) for path in sorted((ROOT / "Sources" / name).glob("*.swift")) if path.name != "main.swift"]

@@ -1,6 +1,8 @@
 import Foundation
+import ImageIO
 import Testing
 @testable import MailCore
+@testable import PushCrypto
 
 /// How an alert looks (design.md "Push" and "Event alerts"): its avatar, its group, the server's fields and the
 /// long-press card's text. Synthetic senders only.
@@ -33,6 +35,61 @@ import Testing
         #expect(AlertAvatar.rgb("nope") == nil)
         guard case .dateTile(_, _, let fallback, _) = AlertAvatar.dateTile(start: start, color: nil, zone: utc) else { return }
         #expect(fallback == AlertAvatar.calendarDefault)
+        // Two calendars on the same day with different colors keep distinct avatar keys.
+        let blue = AlertAvatar.dateTile(start: start, color: "#2f6fde", zone: utc)
+        let green = AlertAvatar.dateTile(start: start, color: "#1f9d8a", zone: utc)
+        #expect(blue.key != green.key)
+        // Undated calendar alerts still get a distinct calendar avatar.
+        guard case .calendar(let calColor, false) = AlertAvatar.calendar(color: "#d93025") else {
+            Issue.record("not a calendar avatar"); return
+        }
+        #expect(calColor == 0xd93025)
+        guard case .calendar(let cancelledColor, true) = AlertAvatar.calendar(color: "#d93025", cancelled: true) else {
+            Issue.record("not a cancelled calendar avatar"); return
+        }
+        #expect(cancelledColor == AlertAvatar.cancelledGray)
+    }
+
+    @Test func calendarNotificationsPickCalendarAvatarsAndRenderValidPNGs() throws {
+        let start = try Date("2026-12-22T17:00:00Z", strategy: .iso8601)
+        var event = EventAlertPayload(accountId: "a1", eventHref: "/e.ics", uid: "u1", start: start)
+        event.calendarColor = "#1f9d8a"
+        let eventAvatar = AlertArt.avatar(for: event, zone: utc)
+        #expect(eventAvatar == AlertAvatar.dateTile(start: start, color: "#1f9d8a", zone: utc))
+
+        var datedInvite = AlertPayload(accountId: "a1", emailId: "e1", threadId: "t1", kind: .invite)
+        datedInvite.from = "lee@example.test"
+        datedInvite.fromName = "Lee Park"
+        datedInvite.inviteStart = start
+        #expect(AlertArt.avatar(for: datedInvite, zone: utc) == AlertAvatar.dateTile(start: start, color: nil, zone: utc))
+
+        var undatedInvite = AlertPayload(accountId: "a1", emailId: "e2", threadId: "t2", kind: .invite)
+        undatedInvite.from = "lee@example.test"
+        undatedInvite.fromName = "Lee Park"
+        #expect(AlertArt.avatar(for: undatedInvite, zone: utc) == AlertAvatar.calendar())
+
+        var mail = AlertPayload(accountId: "a1", emailId: "e3", threadId: "t3", kind: .contact)
+        mail.from = "lee@example.test"
+        mail.fromName = "Lee Park"
+        #expect(AlertArt.avatar(for: mail, zone: utc) == AlertAvatar.monogram(name: "Lee Park", email: "lee@example.test"))
+
+        let samples: [AlertAvatar] = [
+            eventAvatar,
+            AlertAvatar.dateTile(start: start, color: "#1f9d8a", cancelled: true, zone: utc),
+            AlertAvatar.calendar(color: "#2f6fde"),
+            AlertAvatar.monogram(name: "Lee Park", email: "lee@example.test"),
+        ]
+        var rendered: [Data] = []
+        for sample in samples {
+            let data = try #require(AlertArt.png(sample))
+            #expect(data.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
+            let src = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+            let img = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+            #expect(img.width == Int(AlertArt.side))
+            #expect(img.height == Int(AlertArt.side))
+            rendered.append(data)
+        }
+        #expect(Set(rendered).count == samples.count)
     }
 
     @Test func codesAndLinksGroupTogetherAndInvitesGroupWithTheCalendar() {

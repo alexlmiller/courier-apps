@@ -83,7 +83,6 @@ def info(source, dest, entitlement="", mac=False, *, default_mail=False):
         props.pop("MinimumOSVersion", None)
         props.pop("UIDeviceFamily", None)
         props["LSMinimumSystemVersion"] = "26.0"
-        props["NSExtension"].pop("NSExtensionAttributes", None)
     for key, env in [("CFBundleVersion", "COURIER_BUILD_NUMBER"), ("CFBundleShortVersionString", "COURIER_VERSION")]:
         if env in ENV:
             require(re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", ENV[env]), "Invalid " + env)
@@ -167,7 +166,7 @@ def verify(app, release=False):
             if release:
                 require(aps == "production", "Release requires production APNs")
                 require(grants.get("com.apple.developer.usernotifications.time-sensitive"), "Missing Time Sensitive capability")
-        if release and not mac and name != "CourierNotificationContent":
+        if release and name != "CourierNotificationContent":
             require(grants.get("com.apple.developer.usernotifications.communication"), "Missing Communication Notifications")
         require(f"group.{BASE}" in grants.get(GROUP, []) and grants.get(KEYCHAIN, [])[:1] == [f"{team}.{BASE}"],
                 f"Missing shared App Group or Keychain group in {name}")
