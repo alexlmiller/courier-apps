@@ -2662,6 +2662,11 @@ public final class AccountModel: Identifiable {
         perform { self.done(try await self.context.archiveOrder(order)) }
     }
 
+    public func restoreOrder(_ order: OrderRollup) {
+        guard access.canDismiss, order.canRestore else { return }
+        perform { self.done(try await self.context.restoreOrder(order)) }
+    }
+
     public func markOrderRead(_ order: OrderRollup) {
         guard access.mayMarkRead, order.unread else { return }
         perform { self.done(try await self.context.markOrderRead(order)) }

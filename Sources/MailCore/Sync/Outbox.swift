@@ -434,7 +434,7 @@ extension AccountContext {
         var command: Int64?
         let threads = try mail.write { db -> Set<String> in
             Perf.report("archive_write_wait", since: t0)
-            let only = try order.map { try db.orderTargets($0, inboxOnly: true) } ?? only
+            let only = try order.map { try db.orderTargets($0, .inbox) } ?? only
             guard let inbox = try db.mailboxId(role: "inbox") else { throw TriageError.noMailbox("inbox") }
             guard let archive = try db.mailboxId(role: "archive") else { throw TriageError.noMailbox("archive") }
             var patches: Patches = [:]
@@ -474,25 +474,40 @@ extension AccountContext {
                                                   leavesList: true, patches: applied, guards: guards, commandId: command)
     }
 
-    /// Not done (`⇧E`): moves threads from Archive back to the inbox.
     @discardableResult
+    public func restoreOrder(_ order: OrderRollup) throws -> UndoRecord? {
+        guard !closed, order.accountId == id, order.canRestore else { return nil }
+        let threads = Set(order.order.messages.filter { order.archiveEmailIds.contains($0.emailId) }.map(\.threadId))
+        return try moveToInbox(threadIds: threads.sorted(), from: nil, order: order)
+    }
+
+    /// Not done (`⇧E`): moves threads from Archive back to the inbox.
     /// `from`: the Archive mailbox the list showed; a role moved to another mailbox since changes nothing.
+    @discardableResult
     public func moveToInbox(threadIds: [String], from shown: String? = nil) throws -> UndoRecord? {
+        try moveToInbox(threadIds: threadIds, from: shown, order: nil)
+    }
+
+    private func moveToInbox(threadIds: [String], from shown: String?, order: OrderRollup?) throws -> UndoRecord? {
         var applied: Patches = [:], guards: Patches = [:]
         var command: Int64?
         let threads = try mail.write { db -> Set<String> in
             guard let inbox = try db.mailboxId(role: "inbox"), let archive = try db.mailboxId(role: "archive") else { return [] }
             if let shown, shown != archive { return [] }
+            let only = try order.map { try db.orderTargets($0, .archive) }
             var patches: Patches = [:], restored = Set<String>()
             for t in threadIds {
-                try db.execute(sql: "DELETE FROM pending_done WHERE thread_id = ?", arguments: [t])
-                if db.changesCount > 0 { restored.insert(t) }
+                // An order action never cancels a thread's provisional Done while a reply sends.
+                if order == nil {
+                    try db.execute(sql: "DELETE FROM pending_done WHERE thread_id = ?", arguments: [t])
+                    if db.changesCount > 0 { restored.insert(t) }
+                }
                 let ids = try db.emailIds(inThread: t, mailbox: archive)
-                for id in ids {
+                for id in ids where only?.contains(id) ?? true {
                     let patch: [String: JSONValue] = ["mailboxIds/\(archive)": nil, "mailboxIds/\(inbox)": true]
                     patches[id] = patch
                     applied[id] = try db.changes(id, patch)
-                        if let g = db.moveGuards(patch, changed: applied[id]!) { guards[id] = g }
+                    if let g = db.moveGuards(patch, changed: applied[id]!) { guards[id] = g }
                 }
             }
             try db.rebuildThreads(restored)
@@ -533,7 +548,7 @@ extension AccountContext {
         var applied: Patches = [:]
         var command: Int64?
         let threads = try mail.write { db -> Set<String> in
-            let only = try order.map { try db.orderTargets($0, inboxOnly: false) } ?? only
+            let only = try order.map { try db.orderTargets($0, .unread) } ?? only
             for t in threadIds {
                 let ids = try String.fetchAll(db.cachedStatement(sql: """
                     SELECT id FROM email WHERE thread_id = ? AND seen = ? AND draft = 0 AND (? = 0 OR order_id IS NULL)

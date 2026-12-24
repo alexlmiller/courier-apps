@@ -259,7 +259,7 @@ struct OrderRow: View {
     private var weight: Font.Weight { item.unread ? .bold : .regular }
 
     private var seller: some View {
-        Text(item.order.seller).scaledFont(OrderSize.body, weight: weight).foregroundStyle(Theme.ink)
+        Text(item.order.displaySeller).scaledFont(OrderSize.body, weight: weight).foregroundStyle(Theme.ink)
     }
     private var summary: some View {
         Text(item.rowDescription).scaledFont(OrderSize.small, weight: weight).foregroundStyle(Theme.secondary)

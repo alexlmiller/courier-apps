@@ -102,6 +102,74 @@ extension OrderRollupTests {
         #expect(model.rows.map(\.subject) == ["Unrelated receipt"])
     }
 
+    @Test @MainActor func restoreOrderRechecksArchivedMembersAndPreservesOtherLabelsAndUndo() async throws {
+        let ctx = try context()
+        func archived(_ subject: String) -> String {
+            server.deliver(subject: subject, at: t0, thread: "mixed", mailbox: "mb-archive")
+        }
+        let first = archived("Order"), second = server.deliver(subject: "Parcel", at: t0, mailbox: "mb-archive")
+        let trash = archived("Discarded"), junk = archived("Spam"), draft = archived("Editing")
+        let other = archived("Reclassified"), unrelated = archived("Receipt")
+        let labeled = server.deliver(subject: "Label only", at: t0, thread: "mixed", mailbox: "label")
+        let ids = [first, second, trash, junk, draft, other, labeled]
+        server.setMailboxes(first, ["mb-archive", "label"])
+        for id in ids { server.setTriage(id, triage(ids)) }
+        await sync(ctx)
+        let saved = try #require(try ctx.orderRollups().first)
+        #expect(saved.canRestore)
+
+        let later = archived("Later")
+        server.setTriage(later, triage(ids + [later], version: 2))
+        server.setMailboxes(labeled, ["mb-archive", "label"])
+        server.setMailboxes(trash, ["mb-archive", "trash"])
+        server.setMailboxes(junk, ["mb-archive", "junk"])
+        server.setKeyword(draft, "$draft", true)
+        server.setTriage(other, triage([other], key: "other"))
+        await sync(ctx)
+        let account = AccountRecord(id: ctx.id, sessionURL: server.sessionURL, username: "test", name: "Test")
+        let model = AccountModel(record: account, context: ctx)
+        defer { model.stop() }
+        model.restoreOrder(saved)
+        await model.settle()
+        await ctx.waitForSync()
+        let restored = try #require(try ctx.orderRollups().first { $0.id == saved.id })
+        #expect(restored.inboxEmailIds == [first, second])
+        #expect(!restored.canRestore)
+        #expect(server.with { $0.emails[first]?.mailboxIds } == ["mb-inbox", "label"])
+        for id in [other, unrelated, draft, later] {
+            #expect(server.with { $0.emails[id]?.mailboxIds } == ["mb-archive"])
+        }
+        #expect(server.with { $0.emails[labeled]?.mailboxIds } == ["mb-archive", "label"])
+        #expect(server.with { $0.emails[trash]?.mailboxIds } == ["mb-archive", "trash"])
+        #expect(server.with { $0.emails[junk]?.mailboxIds } == ["mb-archive", "junk"])
+        let undo = try #require(model.toast)
+        model.undo(undo)
+        await model.settle()
+        await ctx.waitForSync()
+        #expect(server.with { $0.emails[first]?.mailboxIds } == ["mb-archive", "label"])
+        #expect(server.with { $0.emails[second]?.mailboxIds } == ["mb-archive"])
+    }
+
+    @Test func restoreExcludesProvisionalDoneInTheSameThread() async throws {
+        let ctx = try context()
+        let pending = server.deliver(subject: "Awaiting send", at: t0, thread: "mixed")
+        server.setTriage(pending, triage([pending]))
+        await sync(ctx)
+        try await ctx.previewDone(draftId: "reply", thread: "mixed", inbox: [pending])
+        let provisional = try #require(try ctx.orderRollups().first)
+        #expect(!provisional.active && !provisional.canRestore)
+        let archived = server.deliver(subject: "Archived", at: t0, thread: "mixed", mailbox: "mb-archive")
+        server.setTriage(archived, triage([pending, archived], version: 2))
+        await sync(ctx)
+        let order = try #require(try ctx.orderRollups().first)
+        #expect(order.canRestore)
+        try await ctx.restoreOrder(order)
+        await ctx.waitForSync()
+        #expect(try ctx.orderRollups().first?.inboxEmailIds == [archived])
+        _ = try await ctx.finishDone(draftId: "reply", thread: "mixed", intent: nil)
+        #expect(try ctx.orderRollups().first?.inboxEmailIds == [archived, pending])
+    }
+
     @Test @MainActor func lastOrderLeavesHistoryAndNewMailReopensIt() async throws {
         let ctx = try context()
         let lane = Lane(id: "receipts", name: "Commerce", rule: "category:transactional")

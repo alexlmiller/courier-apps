@@ -459,6 +459,8 @@ struct InboxScreen: View {
             OrdersView(model: model, destination: destination) { orderDestination = nil }
                 .background(Theme.ground)
                 .safeAreaInset(edge: .bottom) { UndoToast(model: model) }
+                .presentationDetents(destination == .history ? [.large] : [.height(450), .large])
+                .presentationDragIndicator(.visible)
         }
         .sheet(item: $model.sidePanel) { panel in
             Group {

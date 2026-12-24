@@ -49,7 +49,8 @@ Read and write `Setting` with account scope. Use the collection’s `state` for 
 ## Orders and deliveries
 
 - Courier Server supplies a versioned order in each linked Email’s `triage.order`. Use the account-local order ID across threads and the highest revision for shipment details. A list of possible order numbers never establishes membership. Unlinked messages stay in their usual lists.
-- Commerce shows linked inbox mail in Orders and deliveries. Other splits, folders and search keep their normal behavior. Unread comes from `$seen`. Archive applies one undoable Inbox-to-Archive command to the displayed order’s current inbox members. New inbox mail reopens it. Related Trash mail stays in Trash. Nicknames stay on this device.
+- Commerce shows linked inbox mail in Orders and deliveries. Other splits, folders and search keep their normal behavior. Unread comes from `$seen`. Select the merchant for the order number, confirmation and device-local nickname. Select a package for tracking, estimates and history.
+- Archive moves the displayed order’s Inbox messages to Archive. Move to Inbox restores its archived messages. Both actions support Undo and leave other labels, Trash and unrelated messages alone. New inbox mail reopens an order.
 - Sync uses `Email/changes` for membership and status changes. For existing caches whose older client may have consumed those changes, the selected account’s `triage.orders` flag enables a one-time metadata refresh of up to 1,000 Commerce emails from the last 30 days, at most 100 per sync.
 
 ## Push and calendar
