@@ -576,6 +576,7 @@ public actor AccountContext {
                 try await syncCalendarsIfDue()
                 // Give drafts, outgoing mail and calendar work priority over a batch of offline answers.
                 try? await flushReviewAnswers()
+                try? await refreshLegacyOrders()
                 purgeFilesIfDue()
                 try? await refreshSharedActivity()
                 if isShared {
@@ -652,8 +653,8 @@ public actor AccountContext {
 
     /// Routine low-priority Dev notifications grouped by sender + kind for the collapsible Dev rollup card.
     /// Configured rollup collections for `laneId`, evaluated from the lane's synced `RollupRule`s.
-    public nonisolated func rollupGroups(inLane laneId: String) -> [RollupGroup] {
-        (try? mail.read { try $0.rollupGroups(inLane: laneId) }) ?? []
+    public nonisolated func rollupGroups(inLane laneId: String, excludingOrders: Bool = false) -> [RollupGroup] {
+        (try? mail.read { try $0.rollupGroups(inLane: laneId, excludingOrders: excludingOrders) }) ?? []
     }
 
     public nonisolated func devRollupGroups() -> [DevRollupGroup] {

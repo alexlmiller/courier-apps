@@ -7,13 +7,13 @@ extension AccountContext {
     /// Adds every message of the threads to the mailbox (`on`), or takes them out of it. Taking a message out of its
     /// only mailbox would leave it nowhere, which JMAP refuses, so such a message stays.
     @discardableResult
-    public func setLabel(threadIds: [String], mailboxId: String, on: Bool) throws -> UndoRecord? {
+    public func setLabel(threadIds: [String], mailboxId: String, on: Bool, excludingOrders: Bool = false) throws -> UndoRecord? {
         var applied: Patches = [:]
         var command: Int64?
         let threads = try mail.write { db -> Set<String> in
             guard try db.mailboxExists(mailboxId) else { throw TriageError.noMailbox(mailboxId) }
             for t in threadIds {
-                for id in try String.fetchAll(db, sql: "SELECT id FROM email WHERE thread_id = ?", arguments: [t]) {
+                for id in try db.emailIds(inThread: t, excludingOrders: excludingOrders) {
                     let now = try db.mailboxes(id)
                     if on, !now.contains(mailboxId) {
                         applied[id] = ["mailboxIds/\(mailboxId)": .bool(true)]
@@ -39,7 +39,7 @@ extension AccountContext {
     /// inbox keep their mailboxes. From a list that isn't the inbox (a label's own list, say), the messages leave that
     /// list's mailbox instead.
     @discardableResult
-    public func move(threadIds: [String], toMailbox target: String, from source: String? = nil) throws -> UndoRecord? {
+    public func move(threadIds: [String], toMailbox target: String, from source: String? = nil, excludingOrders: Bool = false) throws -> UndoRecord? {
         var applied: Patches = [:], undoable: Patches = [:], guards: Patches = [:]
         var command: Int64?
         let threads = try mail.write { db -> Set<String> in
@@ -48,7 +48,7 @@ extension AccountContext {
             // A destination deleted since it was picked: moving there would leave the messages in no mailbox.
             guard try db.mailboxExists(target), try db.mailboxExists(from) else { throw TriageError.noMailbox(target) }
             for t in threadIds {
-                for id in try db.emailIds(inThread: t, mailbox: from) {
+                for id in try db.emailIds(inThread: t, mailbox: from, excludingOrders: excludingOrders) {
                     // The server is always told the target, in case another device has taken the message out of
                     // it. Undo leaves a target the message was already in.
                     applied[id] = ["mailboxIds/\(from)": .null, "mailboxIds/\(target)": .bool(true)]
@@ -73,11 +73,11 @@ extension AccountContext {
     }
 
     /// The mailboxes every message of the threads is in: the labels a picker shows as already set. One read.
-    public func labels(ofThreads threadIds: [String]) throws -> Set<String> {
+    public func labels(ofThreads threadIds: [String], excludingOrders: Bool = false) throws -> Set<String> {
         try mail.read { db in
             var common: Set<String>?
             for t in threadIds {
-                for id in try String.fetchAll(db, sql: "SELECT id FROM email WHERE thread_id = ?", arguments: [t]) {
+                for id in try db.emailIds(inThread: t, excludingOrders: excludingOrders) {
                     let m = try db.mailboxes(id)
                     common = common.map { $0.intersection(m) } ?? m
                     if common?.isEmpty == true { return [] }

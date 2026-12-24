@@ -135,6 +135,7 @@ public struct TriageDTO: Sendable, Codable, Hashable {
     public var reason: String?
     public var category: String?
     public var keyFacts: [KeyFactDTO]?
+    public var order: PurchaseOrder?
     public var messageType: String?
     public var subjectKey: String?
     public var state: String?
@@ -144,12 +145,14 @@ public struct TriageDTO: Sendable, Codable, Hashable {
     public var aiConfidence: Double?
 
     public init(importance: String? = nil, reason: String? = nil, category: String? = nil, keyFacts: [KeyFactDTO]? = nil,
+                order: PurchaseOrder? = nil,
                 messageType: String? = nil, subjectKey: String? = nil, state: String? = nil,
                 rollupId: String? = nil, splitsVersion: String? = nil, aiModel: String? = nil, aiConfidence: Double? = nil) {
         self.importance = importance
         self.reason = reason
         self.category = category
         self.keyFacts = keyFacts
+        self.order = order
         self.messageType = messageType
         self.subjectKey = subjectKey
         self.state = state
@@ -167,6 +170,13 @@ public struct TriageDTO: Sendable, Codable, Hashable {
     var loginLink: String? { loginLinkFact.flatMap { SignInLink.clean($0.value)?.absoluteString } }
     var loginLinkConfidence: String? { loginLinkFact?.confidence?.lowercased() }
     var loginLinkKind: String? { loginLinkFact?.linkKind }
+}
+
+// An incompatible optional order projection must never block sync of the rest of an Email page.
+private extension KeyedDecodingContainer {
+    func decodeIfPresent(_ type: PurchaseOrder.Type, forKey key: Key) -> PurchaseOrder? {
+        try? decode(type, forKey: key)
+    }
 }
 
 public struct KeyFactDTO: Sendable, Codable, Hashable {

@@ -118,6 +118,12 @@ public final class AccountModel: Identifiable {
     /// Configured rollup collections for the currently selected split (e.g. GitHub CI runs, GitHub Comments,
     /// or custom rollups on Commerce / any other split).
     public private(set) var rollups: [RollupGroup] = []
+    /// Order membership never follows the generic rollups' "Show in List" or disclosure settings.
+    public private(set) var orders: [OrderRollup] = [] { didSet { ordersVersion &+= 1 } }
+    public private(set) var ordersVersion = 0
+    public var ordersExpanded = true
+    private var orderLane: String?
+    private var excludingOrders = false
     /// Split IDs where the user toggled "Show in list" to display rolled-up threads inline in the main list.
     public var expandedRollupLanes: Set<String> = [] { didSet { if case .lane = selectedMailbox { reloadList() } } }
     /// Whether the currently selected split is showing its rolled-up threads inline in the main list.
@@ -557,7 +563,8 @@ public final class AccountModel: Identifiable {
         else { return }
         selection = nil
         // The messages too, as they are now: a reply that arrives before the command runs stays in the inbox.
-        perform { self.done(try await self.context.move(threadIds: ids, toRole: "trash", only: emails)) }
+        let protectOrders = (list == nil || list == selectedMailbox) && excludingOrders
+        perform { self.done(try await self.context.move(threadIds: ids, toRole: "trash", only: emails, excludingOrders: protectOrders)) }
     }
 
     private func reloadMailboxes() {
@@ -604,9 +611,10 @@ public final class AccountModel: Identifiable {
         }
         let pages = max(1, ((loadedDepth[selector] ?? 0) + Self.pageSize - 1) / Self.pageSize)
         let limit = Self.pageSize
+        let excludingOrders = self.excludingOrders
         let result = try? context.mail.read { db -> (String?, [ThreadSummary]) in
             guard let id = try db.resolve(selector) else { return (nil, []) }
-            return (id, try db.threads(in: id, limit: limit))
+            return (id, try db.threads(in: id, limit: limit, excludingOrders: excludingOrders))
         }
         listMailboxId = result?.0
         var loaded = result?.1 ?? []
@@ -621,7 +629,7 @@ public final class AccountModel: Identifiable {
         guard deeper, let id = listMailboxId, let from = frontier else { return }
         let epoch = rowsEpoch, mail = context.mail, more = (pages - 1) * Self.pageSize
         Task.detached(priority: .userInitiated) {
-            guard let page = try? mail.read({ try $0.threads(in: id, after: from, limit: more) }) else { return }
+            guard let page = try? mail.read({ try $0.threads(in: id, after: from, limit: more, excludingOrders: excludingOrders) }) else { return }
             await self.restoreDepth(epoch, id, page, more)
         }
     }
@@ -652,7 +660,7 @@ public final class AccountModel: Identifiable {
         guard hasMore, let mailboxId = listMailboxId else { return }
         guard let from = frontier else { return reloadList() }
         let limit = Self.pageSize
-        guard let page = try? context.mail.read({ try $0.threads(in: mailboxId, after: from, limit: limit) }) else { return }
+        guard let page = try? context.mail.read({ try $0.threads(in: mailboxId, after: from, limit: limit, excludingOrders: excludingOrders) }) else { return }
         rowsEpoch += 1
         // Every shown row sorts at or above the frontier (patch keeps it so) and every page row below it,
         // so the page appends as it is: no rescan or sort of the rows already shown.
@@ -683,7 +691,7 @@ public final class AccountModel: Identifiable {
             if let s = selection, ids.contains(s) { reloadThread() }
             return
         }
-        guard let fresh = try? context.mail.read({ try $0.threads(ids: Array(ids), in: mailboxId) }) else { return }
+        guard let fresh = try? context.mail.read({ try $0.threads(ids: Array(ids), in: mailboxId, excludingOrders: excludingOrders) }) else { return }
         let hidden = hiddenRollupIds
         // Only rows at or above the frontier belong to the loaded part of the list. A row that moved
         // below it leaves and comes back with the page that covers it, so no unloaded row is skipped.
@@ -1037,7 +1045,9 @@ public final class AccountModel: Identifiable {
     public func markSelectionRead() {
         guard access.mayMarkRead else { return }
         guard let id = selection, selectedRow?.unreadCount ?? 0 > 0 else { return }
-        perform { try await self.context.setSeen(threadId: id, true) }
+        perform { [selectionExcludesOrders] in
+            try await self.context.setSeen(threadId: id, true, excludingOrders: selectionExcludesOrders)
+        }
     }
 
     /// The open thread's user labels: its messages' mailboxes that have no role (design.md "Navigation").
@@ -1357,6 +1367,7 @@ public final class AccountModel: Identifiable {
         let hidden = hiddenCalendars
         let filesDir = context.files
         let metered = AttachmentPolicy.metered
+        let hideOrders = selectionExcludesOrders
         // One load at a time: a newer one cancels the bodies an older one would still fetch.
         threadTask?.cancel()
         threadTask = Task.detached(priority: .userInitiated) {
@@ -1366,9 +1377,14 @@ public final class AccountModel: Identifiable {
             }
             var known = decoded
             let read: ([MessageSummary], [String: StoredBody], [String: ReadStatus], [String: Invitation])? = try? mail.read { db in
-                let messages = try db.messages(inThread: id)
+                var messages = try db.messages(inThread: id)
+                var skip = Set(known.keys)
+                if hideOrders {
+                    skip.formUnion(messages.filter { $0.orderId != nil }.map(\.id))
+                    messages.removeAll { $0.orderId != nil }
+                }
                 let emailIds = messages.map(\.id)
-                return (messages, try db.storedBodies(inThread: id, except: Set(known.keys)), try db.readStatus(emailIds),
+                return (messages, try db.storedBodies(inThread: id, except: skip), try db.readStatus(emailIds),
                         try db.invitations(emailIds, me: me, hidden: hidden))
             }
             let (messages, stored, status, invites) = read ?? ([], [:], [:], [:])
@@ -1484,8 +1500,13 @@ public final class AccountModel: Identifiable {
         selection = rows[max(0, min(rows.count - 1, i + delta))].id
     }
 
+    /// A pinned alert may open a full thread outside the list. Capture this before leave advances selection.
+    private var selectionExcludesOrders: Bool { excludingOrders && selection != pinned }
+
     public func archiveSelection() {
-        leave { try await self.context.archive(threadIds: [$0]) }
+        leave { [selectionExcludesOrders] id in
+            try await self.context.archive(threadIds: [id], excludingOrders: selectionExcludesOrders)
+        }
     }
 
     public func notDoneSelection() { leave { try await self.context.moveToInbox(threadIds: [$0]) } }
@@ -1540,20 +1561,20 @@ public final class AccountModel: Identifiable {
     /// Not Spam whose role has moved to another mailbox since changes nothing.
     public func run(_ action: RowAction, on ids: [String], shown given: String? = nil) {
         guard !ids.isEmpty else { return }
-        let context = context
+        let context = context, excludingOrders = excludingOrders
         let shown = given ?? listMailboxId
         switch action {
-        case .done: leaving(ids) { try await context.archive(threadIds: ids) }
-        case .trash: leaving(ids) { try await context.move(threadIds: ids, toRole: "trash") }
-        case .spam: leaving(ids) { try await context.move(threadIds: ids, toRole: "junk") }
+        case .done: leaving(ids) { try await context.archive(threadIds: ids, excludingOrders: excludingOrders) }
+        case .trash: leaving(ids) { try await context.move(threadIds: ids, toRole: "trash", excludingOrders: excludingOrders) }
+        case .spam: leaving(ids) { try await context.move(threadIds: ids, toRole: "junk", excludingOrders: excludingOrders) }
         case .notSpam: leaving(ids) { try await context.notSpam(threadIds: ids, from: shown) }
         case .inbox: leaving(ids) { try await context.moveToInbox(threadIds: ids, from: shown) }
         case .read:
             let seen = marks(.read, ids)
-            perform { self.done(try await context.setSeen(threadIds: ids, seen)) }
+            perform { self.done(try await context.setSeen(threadIds: ids, seen, excludingOrders: excludingOrders)) }
         case .star:
             let on = marks(.star, ids)
-            perform { self.done(try await context.setFlagged(threadIds: ids, on)) }
+            perform { self.done(try await context.setFlagged(threadIds: ids, on, excludingOrders: excludingOrders)) }
         case .remind: requestReminder(ids)
         case .quick: break
         }
@@ -1587,8 +1608,10 @@ public final class AccountModel: Identifiable {
     /// `L`: adds the threads to a label (a mailbox), or takes them out of it. The threads stay in the list.
     public func label(_ ids: [String], mailboxId: String, on: Bool) {
         guard !ids.isEmpty else { return }
-        let context = context
-        perform { self.done(try await context.setLabel(threadIds: ids, mailboxId: mailboxId, on: on)) }
+        let context = context, excludingOrders = excludingOrders
+        perform {
+            self.done(try await context.setLabel(threadIds: ids, mailboxId: mailboxId, on: on, excludingOrders: excludingOrders))
+        }
     }
 
     /// `V`: moves the threads out of the list shown (the inbox, or the mailbox open) into a mailbox.
@@ -1608,17 +1631,26 @@ public final class AccountModel: Identifiable {
             source = m
         default: source = nil
         }
-        leaving(ids) { try await context.move(threadIds: ids, toMailbox: mailboxId, from: source) }
+        let protectOrders = (list == nil || list == selectedMailbox) && excludingOrders
+        leaving(ids) { try await context.move(threadIds: ids, toMailbox: mailboxId, from: source, excludingOrders: protectOrders) }
     }
 
     /// The labels (mailboxes) every message of the threads is in, for the label picker's marks.
     public func labels(of threadIds: [String]) async -> Set<String> {
         let context = context
-        return (try? await context.labels(ofThreads: threadIds)) ?? []
+        return (try? await context.labels(ofThreads: threadIds, excludingOrders: excludingOrders)) ?? []
     }
 
-    public func trashSelection() { leave { try await self.context.move(threadIds: [$0], toRole: "trash") } }
-    public func spamSelection() { leave { try await self.context.move(threadIds: [$0], toRole: "junk") } }
+    public func trashSelection() {
+        leave { [selectionExcludesOrders] id in
+            try await self.context.move(threadIds: [id], toRole: "trash", excludingOrders: selectionExcludesOrders)
+        }
+    }
+    public func spamSelection() {
+        leave { [selectionExcludesOrders] id in
+            try await self.context.move(threadIds: [id], toRole: "junk", excludingOrders: selectionExcludesOrders)
+        }
+    }
     public func notSpamSelection() {
         // A thread an alert opened outside the list isn't in the list's mailbox: from wherever it is.
         let outside = selection.map { s in s == pinned && !rows.contains { $0.id == s } } ?? false
@@ -1751,7 +1783,9 @@ public final class AccountModel: Identifiable {
     public func toggleStar() {
         guard let id = selection, let row = selectedRow else { return }
         let on = !row.flagged
-        perform { self.done(try await self.context.setFlagged(threadId: id, on)) }
+        perform { [selectionExcludesOrders] in
+            self.done(try await self.context.setFlagged(threadId: id, on, excludingOrders: selectionExcludesOrders))
+        }
     }
 
     /// Runs an action that takes the selected thread out of the list, and selects the next one at once.
@@ -1772,13 +1806,17 @@ public final class AccountModel: Identifiable {
     /// Done on one thread, such as a swiped row, without moving the selection unless it is that thread.
     public func archive(_ threadId: String) {
         if threadId == selection { return archiveSelection() }
-        perform { self.done(try await self.context.archive(threadIds: [threadId])) }
+        perform { [excludingOrders] in
+            self.done(try await self.context.archive(threadIds: [threadId], excludingOrders: excludingOrders))
+        }
     }
 
     public func toggleUnread() {
         guard let id = selection, let row = selectedRow else { return }
         let seen = row.unreadCount > 0
-        perform { self.done(try await self.context.setSeen(threadId: id, seen)) }
+        perform { [selectionExcludesOrders] in
+            self.done(try await self.context.setSeen(threadId: id, seen, excludingOrders: selectionExcludesOrders))
+        }
     }
 
     /// `Z`: takes back the newest action still on the stack. An undone Done selects its thread again.
@@ -2353,8 +2391,12 @@ public final class AccountModel: Identifiable {
     /// bulk send archives only these, never a reply that arrives while the batch is sending.
     private func newestSourcesAndInbox(_ threadIds: [String]) -> ([(String, MessageSummary)], Set<String>) {
         (try? context.mail.read { db in
-            (try threadIds.compactMap { t in try db.messages(inThread: t).last { !$0.isDraft }.map { (t, $0) } },
-             try db.inboxEmailIds(inThreads: threadIds))
+            let hideOrders = excludingOrders && !(threadIds.count == 1 && threadIds.first == pinned)
+            let sources = try threadIds.compactMap { t in
+                let messages = try db.messages(inThread: t)
+                return messages.last { !$0.isDraft && (!hideOrders || $0.orderId == nil) }.map { (t, $0) }
+            }
+            return (sources, try db.inboxEmailIds(inThreads: threadIds, excludingOrders: hideOrders))
         }) ?? ([], [])
     }
 
@@ -2379,7 +2421,7 @@ public final class AccountModel: Identifiable {
         let mail = context.mail
         func pick(_ list: [MessageSummary]) -> MessageSummary? {
             if let messageId { return list.first { $0.id == messageId && !$0.isDraft } }
-            return list.last { !$0.isDraft }
+            return list.last { !$0.isDraft && (!excludingOrders || threadId == pinned || $0.orderId == nil) }
         }
         // The open thread's body, unless it is an older one still shown while the whole message is fetched.
         if messages.first?.threadId == threadId, let last = pick(messages), bodies[last.id] != nil,
@@ -2560,31 +2602,50 @@ public final class AccountModel: Identifiable {
     /// Coalesce sync bursts and never evaluate rules from the UI actor.
     public func reloadRollups() {
         rollupRead?.cancel()
-        guard case .lane(let lane) = selectedMailbox,
-              lane == rollupLane || (try? context.mail.read { try $0.lanes().first { $0.id == lane }?.rollups.contains { $0.enabled } }) == true else {
-            rollupLane = nil
+        let laneId: String? = if case .lane(let id) = selectedMailbox { id } else { nil }
+        if laneId != rollupLane || rollupLane == nil {
+            let split = laneId.flatMap { id in try? context.mail.read { try $0.lanes().first { $0.id == id } } }
+            orderLane = split?.showsOrders == true ? laneId : nil
+            if let orderLane {
+                // There is no cached order snapshot on a cold switch. Wait for the paired groups.
+                rollupCache[orderLane] = nil
+            } else {
+                if !orders.isEmpty { orders = [] }
+                excludingOrders = false
+            }
+            if orderLane == nil && split?.rollups.contains(where: { $0.enabled }) != true {
+                rollupLane = nil
+            } else if laneId != rollupLane {
+                rollupLane = laneId
+                rollups = laneId.flatMap { rollupCache[$0] } ?? []
+                pendingRollupChanges.removeAll()
+                needsRollupPage = false
+            }
+        }
+        guard let lane = rollupLane else {
             rollups = []
             pendingRollupChanges.removeAll()
             needsRollupPage = false
             return
         }
-        if lane != rollupLane {
-            rollupLane = lane
-            rollups = rollupCache[lane] ?? []
-            pendingRollupChanges.removeAll()
-            needsRollupPage = false
-        }
-        let ctx = context
+        let ctx = context, withOrders = orderLane == lane
         rollupRead = Task { [weak self] in
             await Task.yield()
             guard !Task.isCancelled else { return }
-            let groups = await Task.detached(priority: .userInitiated) { ctx.rollupGroups(inLane: lane) }.value
+            let (orders, groups) = await Task.detached(priority: .userInitiated) {
+                // If the order projection fails, leave normal mail visible.
+                let orders = withOrders ? try? ctx.orderRollups() : nil
+                return (orders, ctx.rollupGroups(inLane: lane, excludingOrders: orders != nil))
+            }.value
             guard !Task.isCancelled, let self, self.selectedMailbox == .lane(lane) else { return }
             let old = self.hiddenRollupIds, ids = self.pendingRollupChanges
+            let visibilityChanged = self.excludingOrders != (orders != nil)
+            self.excludingOrders = orders != nil
+            if self.orders != (orders ?? []) { self.orders = orders ?? [] }
             self.pendingRollupChanges.removeAll()
             self.rollupCache[lane] = groups
             if self.rollups != groups { self.rollups = groups }
-            if self.needsRollupPage || old != self.hiddenRollupIds {
+            if self.needsRollupPage || visibilityChanged || old != self.hiddenRollupIds {
                 self.needsRollupPage = false
                 self.reloadList(refreshGroups: false)
                 if let s = self.selection, ids.contains(s) { self.reloadThread() }
@@ -2595,6 +2656,32 @@ public final class AccountModel: Identifiable {
     }
 
     func settleRollups() async { await rollupRead?.value }
+
+    public func archiveOrder(_ order: OrderRollup) {
+        guard access.canDismiss, order.active else { return }
+        perform { self.done(try await self.context.archiveOrder(order)) }
+    }
+
+    public func markOrderRead(_ order: OrderRollup) {
+        guard access.mayMarkRead, order.unread else { return }
+        perform { self.done(try await self.context.markOrderRead(order)) }
+    }
+
+    func setOrderMessage(_ message: PurchaseOrder.Message, read: Bool, automatic: Bool = false) {
+        guard access.mayMarkRead else { return }
+        perform {
+            let change = try await self.context.setSeen(threadIds: [message.threadId], read, only: [message.emailId])
+            if !automatic { self.done(change) }
+        }
+    }
+
+    public func nameOrder(_ order: OrderRollup, name: String?) {
+        perform {
+            try await self.context.nameOrder(order.id, name: name)
+            self.reloadRollups()
+        }
+    }
+
     public func reloadDevRollups() { reloadRollups() }
 
     public func clearRollup(threadIds: [String]) {
@@ -2720,7 +2807,7 @@ public final class AccountModel: Identifiable {
         // Capture before the first await. New mail in this conversation stays in the inbox.
         var target: (thread: String, inbox: Set<String>)?
         if done, access.canDismiss, let thread = sourceThread(d),
-           let inbox = try? context.inboxEmailIds(threadIds: [thread]), !inbox.isEmpty {
+           let inbox = try? context.inboxEmailIds(threadIds: [thread], excludingOrders: excludingOrders && thread != pinned), !inbox.isEmpty {
             target = (thread, inbox)
         }
         guard let intent = await submit(d, label: nil, sendAt: sendAt, remindIfNoReply: remindIfNoReply,

@@ -73,25 +73,26 @@ extension Database {
     }
 
     /// The threads' messages in the inbox now.
-    public func inboxEmailIds(inThreads threadIds: [String]) throws -> Set<String> {
+    public func inboxEmailIds(inThreads threadIds: [String], excludingOrders: Bool = false) throws -> Set<String> {
         guard let inbox = try mailboxId(role: "inbox") else { return [] }
-        return Set(try threadIds.flatMap { try emailIds(inThread: $0, mailbox: inbox) })
+        return Set(try threadIds.flatMap { try emailIds(inThread: $0, mailbox: inbox, excludingOrders: excludingOrders) })
     }
 
     /// What Delete in a split takes (design.md "Clearing a lane"): only unstarred single-message emails (never
     /// multi-message threads, which are left for manual review), read together so mail arriving afterwards stays.
     public func clearTargets(inList listId: String) throws -> (threads: [String], emails: Set<String>) {
-        try clearTargets(threadIds: threadIds(inList: listId))
+        try clearTargets(threadIds: threadIds(inList: listId), excludingOrders: showsOrders(inList: listId))
     }
 
     /// Unstarred target threads and their messages for bulk clear. Split-wide Delete (`singleOnly: true`) takes only
     /// single-message emails; rollup Delete (`singleOnly: false`) also takes multi-message notification threads such as
     /// GitHub PR comments while leaving any thread with a starred message behind.
-    public func clearTargets(threadIds: [String], singleOnly: Bool = true) throws -> (threads: [String], emails: Set<String>) {
+    public func clearTargets(threadIds: [String], singleOnly: Bool = true, excludingOrders: Bool = false) throws -> (threads: [String], emails: Set<String>) {
         var threads: [String] = [], emails: Set<String> = []
         for t in threadIds {
-            let rows = try Row.fetchAll(cachedStatement(sql: "SELECT id, flagged FROM email WHERE thread_id = ?"), arguments: [t])
+            let rows = try Row.fetchAll(cachedStatement(sql: "SELECT id, flagged, order_id FROM email WHERE thread_id = ?"), arguments: [t])
             guard !rows.isEmpty else { continue }
+            if excludingOrders, rows.contains(where: { ($0["order_id"] as String?) != nil }) { continue }
             if singleOnly, rows.count != 1 { continue }
             if rows.contains(where: { $0["flagged"] as Bool }) { continue }
             threads.append(t)
@@ -100,13 +101,19 @@ extension Database {
         return (threads, emails)
     }
 
+    func emailIds(inThread threadId: String, excludingOrders: Bool) throws -> [String] {
+        try String.fetchAll(cachedStatement(sql: """
+            SELECT id FROM email WHERE thread_id = ? AND (? = 0 OR order_id IS NULL)
+            """), arguments: [threadId, excludingOrders])
+    }
+
     /// A thread's messages in one mailbox. Reached through the thread index, then each message's own
     /// memberships: a join from `email_mailbox` would scan the whole mailbox once per thread.
-    func emailIds(inThread threadId: String, mailbox: String) throws -> [String] {
+    func emailIds(inThread threadId: String, mailbox: String, excludingOrders: Bool = false) throws -> [String] {
         try String.fetchAll(cachedStatement(sql: """
-            SELECT e.id FROM email e WHERE e.thread_id = ?
+            SELECT e.id FROM email e WHERE e.thread_id = ? AND (? = 0 OR e.order_id IS NULL)
             AND EXISTS (SELECT 1 FROM email_mailbox m WHERE m.email_id = e.id AND m.mailbox_id = ?)
-            """), arguments: [threadId, mailbox])
+            """), arguments: [threadId, excludingOrders, mailbox])
     }
 
     func pendingPatches() throws -> [(id: Int64, patches: Patches)] {
@@ -353,11 +360,8 @@ extension Database {
 
 extension AccountContext {
     /// The threads' messages in the inbox now, for `archive(threadIds:only:)`.
-    public nonisolated func inboxEmailIds(threadIds: [String]) throws -> Set<String> {
-        try mail.read { db in
-            guard let inbox = try db.mailboxId(role: "inbox") else { return [] }
-            return Set(try threadIds.flatMap { try db.emailIds(inThread: $0, mailbox: inbox) })
-        }
+    public nonisolated func inboxEmailIds(threadIds: [String], excludingOrders: Bool = false) throws -> Set<String> {
+        try mail.read { try $0.inboxEmailIds(inThreads: threadIds, excludingOrders: excludingOrders) }
     }
 
     /// Show the original messages in Done as soon as the final edit is saved. No mailbox request
@@ -398,11 +402,24 @@ extension AccountContext {
         return try result.get()
     }
 
+    @discardableResult
+    public func archiveOrder(_ order: OrderRollup) throws -> UndoRecord? {
+        guard !closed, order.accountId == id, order.active else { return nil }
+        return try archive(threadIds: order.inboxThreadIds.sorted(), only: nil, afterSending: [:], order: order)
+    }
+
     /// Done: moves every inbox message of the threads to Archive (design.md "Navigation": JMAP needs
     /// every message in at least one mailbox). `only`: the messages to move, read when the action was taken, so
     /// mail that arrived since stays.
+    /// Commerce list actions exclude order members even when a mixed thread is visible.
     @discardableResult
-    public func archive(threadIds: [String], only: Set<String>? = nil, afterSending: [String: SendIntent] = [:]) throws -> UndoRecord? {
+    public func archive(threadIds: [String], only: Set<String>? = nil, afterSending: [String: SendIntent] = [:],
+                        excludingOrders: Bool = false) throws -> UndoRecord? {
+        try archive(threadIds: threadIds, only: only, afterSending: afterSending, order: nil, excludingOrders: excludingOrders)
+    }
+
+    private func archive(threadIds: [String], only: Set<String>?, afterSending: [String: SendIntent],
+                         order: OrderRollup?, excludingOrders: Bool = false) throws -> UndoRecord? {
         let states = afterSending.isEmpty ? [:] : Dictionary(uniqueKeysWithValues: try work.intents().map { ($0.id, $0) })
         var eligible = Set<String>()
         for (thread, expected) in afterSending {
@@ -417,6 +434,7 @@ extension AccountContext {
         var command: Int64?
         let threads = try mail.write { db -> Set<String> in
             Perf.report("archive_write_wait", since: t0)
+            let only = try order.map { try db.orderTargets($0, inboxOnly: true) } ?? only
             guard let inbox = try db.mailboxId(role: "inbox") else { throw TriageError.noMailbox("inbox") }
             guard let archive = try db.mailboxId(role: "archive") else { throw TriageError.noMailbox("archive") }
             var patches: Patches = [:]
@@ -425,7 +443,7 @@ extension AccountContext {
                 for t in threadIds {
                     if afterSending[t] != nil && !eligible.contains(t) { continue }
                     let intent = afterSending[t].flatMap { states[$0.id] }
-                    let ids = try db.emailIds(inThread: t, mailbox: inbox)
+                    let ids = try db.emailIds(inThread: t, mailbox: inbox, excludingOrders: excludingOrders)
                     for id in ids where only?.contains(id) ?? true {
                         let patch: [String: JSONValue] = ["mailboxIds/\(inbox)": nil, "mailboxIds/\(archive)": true]
                         if let intent { sentMessages[intent.id, default: []].append(id) }
@@ -490,22 +508,36 @@ extension AccountContext {
         return UndoRecord(label: "Moved to Inbox", threadIds: threadIds, leavesList: true, patches: applied, guards: guards, commandId: command)
     }
 
+    @discardableResult
+    public func markOrderRead(_ order: OrderRollup) throws -> UndoRecord? {
+        guard !closed, order.accountId == id, order.unread else { return nil }
+        let threads = Set(order.order.messages.filter { order.unreadEmailIds.contains($0.emailId) }.map(\.threadId))
+        return try setSeen(threadIds: threads.sorted(), true, only: nil, order: order)
+    }
+
     /// Marks every message of a thread read or unread.
     @discardableResult
-    public func setSeen(threadId: String, _ seen: Bool) throws -> UndoRecord? {
-        try setSeen(threadIds: [threadId], seen)
+    public func setSeen(threadId: String, _ seen: Bool, excludingOrders: Bool = false) throws -> UndoRecord? {
+        try setSeen(threadIds: [threadId], seen, excludingOrders: excludingOrders)
     }
 
     /// Marks every message of the threads read or unread, as one command. `only`: the messages to mark (an alert's
     /// message and those before it), so mail that arrived since stays unread.
     @discardableResult
-    public func setSeen(threadIds: [String], _ seen: Bool, only: Set<String>? = nil) throws -> UndoRecord? {
+    public func setSeen(threadIds: [String], _ seen: Bool, only: Set<String>? = nil, excludingOrders: Bool = false) throws -> UndoRecord? {
+        try setSeen(threadIds: threadIds, seen, only: only, order: nil, excludingOrders: excludingOrders)
+    }
+
+    private func setSeen(threadIds: [String], _ seen: Bool, only: Set<String>?, order: OrderRollup?,
+                         excludingOrders: Bool = false) throws -> UndoRecord? {
         var applied: Patches = [:]
         var command: Int64?
         let threads = try mail.write { db -> Set<String> in
+            let only = try order.map { try db.orderTargets($0, inboxOnly: false) } ?? only
             for t in threadIds {
-                let ids = try String.fetchAll(db.cachedStatement(sql: "SELECT id FROM email WHERE thread_id = ? AND seen = ? AND draft = 0"),
-                                              arguments: [t, !seen])
+                let ids = try String.fetchAll(db.cachedStatement(sql: """
+                    SELECT id FROM email WHERE thread_id = ? AND seen = ? AND draft = 0 AND (? = 0 OR order_id IS NULL)
+                    """), arguments: [t, !seen, excludingOrders])
                 for id in ids where only?.contains(id) ?? true { applied[id] = ["keywords/$seen": seen ? JSONValue.bool(true) : .null] }
             }
             guard !applied.isEmpty else { return [] }
@@ -521,8 +553,8 @@ extension AccountContext {
 
     /// Star (`S`): flags the thread's newest message; unstarring clears every flag in the thread.
     @discardableResult
-    public func setFlagged(threadId: String, _ on: Bool) throws -> UndoRecord? {
-        try setFlagged(threadIds: [threadId], on)
+    public func setFlagged(threadId: String, _ on: Bool, excludingOrders: Bool = false) throws -> UndoRecord? {
+        try setFlagged(threadIds: [threadId], on, excludingOrders: excludingOrders)
     }
 
     /// Stars one message (an alert's), wherever it sits in its thread.
@@ -547,15 +579,19 @@ extension AccountContext {
 
     /// Stars or unstars the threads, as one command.
     @discardableResult
-    public func setFlagged(threadIds: [String], _ on: Bool) throws -> UndoRecord? {
+    public func setFlagged(threadIds: [String], _ on: Bool, excludingOrders: Bool = false) throws -> UndoRecord? {
         var applied: Patches = [:]
         var command: Int64?
         let threads = try mail.write { db -> Set<String> in
             for t in threadIds {
                 let ids = on
-                    ? try String.fetchAll(db.cachedStatement(sql: "SELECT id FROM email WHERE thread_id = ? AND draft = 0 ORDER BY received_at DESC LIMIT 1"),
-                                          arguments: [t])
-                    : try String.fetchAll(db.cachedStatement(sql: "SELECT id FROM email WHERE thread_id = ? AND flagged = 1"), arguments: [t])
+                    ? try String.fetchAll(db.cachedStatement(sql: """
+                        SELECT id FROM email WHERE thread_id = ? AND draft = 0 AND (? = 0 OR order_id IS NULL)
+                        ORDER BY received_at DESC LIMIT 1
+                        """), arguments: [t, excludingOrders])
+                    : try String.fetchAll(db.cachedStatement(sql: """
+                        SELECT id FROM email WHERE thread_id = ? AND flagged = 1 AND (? = 0 OR order_id IS NULL)
+                        """), arguments: [t, excludingOrders])
                 // A newest message already starred is left alone, so undo can't unstar it.
                 for id in ids where on ? !(try db.holds(id, "keywords/$flagged", .bool(true))) : true {
                     applied[id] = ["keywords/$flagged": on ? JSONValue.bool(true) : .null]
@@ -577,7 +613,7 @@ extension AccountContext {
     /// `only`: the messages to move, read when the action was taken, so mail that arrived since stays (Delete in a split).
     @discardableResult
     public func move(threadIds: [String], toRole role: String, only: Set<String>? = nil,
-                     rollup: (groups: [RollupGroup], lane: String)? = nil) throws -> UndoRecord? {
+                     rollup: (groups: [RollupGroup], lane: String)? = nil, excludingOrders: Bool = false) throws -> UndoRecord? {
         var applied: Patches = [:], guards: Patches = [:]
         var command: Int64?
         let threads = try mail.write { db -> Set<String> in
@@ -585,7 +621,8 @@ extension AccountContext {
             let only = try rollup.map { try db.rollupTargets($0.groups, threads: Set(threadIds), lane: $0.lane) } ?? only
             var patches: Patches = [:]
             for t in threadIds {
-                for id in try String.fetchAll(db, sql: "SELECT id FROM email WHERE thread_id = ?", arguments: [t]) where only?.contains(id) ?? true {
+                let ids = try db.emailIds(inThread: t, excludingOrders: excludingOrders)
+                for id in ids where only?.contains(id) ?? true {
                     var patch: [String: JSONValue] = [:]
                     // Only mailboxes that still exist: a leftover row for a deleted label would make undo refuse the move.
                     for m in try db.liveMailboxes(id) where m != target { patch["mailboxIds/\(m)"] = .null }
