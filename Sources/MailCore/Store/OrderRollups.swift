@@ -9,11 +9,13 @@ public struct OrderRollup: Hashable, Sendable, Identifiable {
     public let name: String?
     public var id: String { order.id }
     public var active: Bool { !inboxEmailIds.isEmpty }
+    public var canRestore: Bool { !active && !archiveEmailIds.isEmpty }
     public var unread: Bool { !unreadEmailIds.isEmpty }
     public internal(set) var latestAt = Date.distantPast
     public internal(set) var emailIds: Set<String> = []
     public internal(set) var inboxEmailIds: Set<String> = []
     public internal(set) var inboxThreadIds: Set<String> = []
+    var archiveEmailIds: Set<String> = []
     public internal(set) var unreadEmailIds: Set<String> = []
     public internal(set) var trashEmailIds: Set<String> = []
     public internal(set) var mailboxByEmailId: [String: String] = [:]
@@ -73,6 +75,9 @@ extension Database {
         let records = try Row.fetchCursor(self, sql: """
             SELECT e.order_id, e.id, e.thread_id, e.received_at, e.subject, e.from_name, e.from_email, e.seen,
                    MAX(b.role = 'trash') AS trashed, MAX(b.role = 'inbox') AS in_inbox,
+                   MAX(b.role = 'archive') AND NOT EXISTS (
+                       SELECT 1 FROM pending_done WHERE email_id = e.id
+                   ) AS in_archive,
                    MIN(CASE WHEN b.role = 'trash' THEN '0' WHEN b.role = 'inbox' THEN '1'
                             WHEN b.role = 'archive' THEN '2' ELSE '3' END || b.name) AS folder
             FROM email e INDEXED BY order_members
@@ -112,6 +117,8 @@ extension Database {
             if record["in_inbox"] as Bool? == true {
                 results[i].inboxEmailIds.insert(email)
                 results[i].inboxThreadIds.insert(thread)
+            } else if record["in_archive"] as Bool? == true {
+                results[i].archiveEmailIds.insert(email)
             }
         }
         results.removeAll { $0.emailIds == $0.trashEmailIds }
@@ -122,16 +129,24 @@ extension Database {
         return results
     }
 
+    enum OrderTarget { case inbox, archive, unread }
+
     /// Revalidate the displayed IDs inside the outbox transaction. A new arrival, a reclassified
     /// email, or a message that moved to Trash while the detail was open must never be swept up.
-    func orderTargets(_ order: OrderRollup, inboxOnly: Bool) throws -> Set<String> {
+    func orderTargets(_ order: OrderRollup, _ target: OrderTarget) throws -> Set<String> {
         let ids = try String.fetchAll(self, sql: """
             SELECT e.id FROM email e JOIN list_membership m ON m.email_id = e.id
             JOIN mailbox b ON b.id = m.mailbox_id WHERE e.order_id = ? AND e.draft = 0
             GROUP BY e.id HAVING COALESCE(MAX(b.role IN ('trash', 'junk')), 0) = 0
             AND (? = 0 OR MAX(b.role = 'inbox') = 1)
-            """, arguments: [order.id, inboxOnly])
-        return (inboxOnly ? order.inboxEmailIds : order.unreadEmailIds).intersection(ids)
+            AND (? = 0 OR (MAX(b.role = 'archive') = 1 AND MAX(b.role = 'inbox') = 0
+                AND NOT EXISTS (SELECT 1 FROM pending_done WHERE email_id = e.id)))
+            """, arguments: [order.id, target == .inbox, target == .archive])
+        switch target {
+        case .inbox: return order.inboxEmailIds.intersection(ids)
+        case .archive: return order.archiveEmailIds.intersection(ids)
+        case .unread: return order.unreadEmailIds.intersection(ids)
+        }
     }
 }
 

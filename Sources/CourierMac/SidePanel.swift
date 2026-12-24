@@ -51,7 +51,7 @@ struct SidePanel: View {
         }
         .frame(width: Self.width)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background { MacMailPaper(panel: true, showsLandscape: true) }
+        .background { MacMailPaper(panel: true, showsLandscape: window.orderDestination == nil) }
         .background(Theme.panel)
     }
 

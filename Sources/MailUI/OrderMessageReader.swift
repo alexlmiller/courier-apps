@@ -30,7 +30,7 @@ struct OrderMessageReader: View {
         VStack(spacing: 0) {
             HStack {
                 Button { dismiss() } label: {
-                    Label(item.order.seller, systemImage: "chevron.left").lineLimit(1)
+                    Label(item.order.displaySeller, systemImage: "chevron.left").lineLimit(1)
                 }
                 Spacer(minLength: 10)
                 if message != nil, model.access.mayMarkRead, let current, !current.trashEmailIds.contains(event.emailId) {
