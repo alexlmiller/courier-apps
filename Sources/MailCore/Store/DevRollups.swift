@@ -70,17 +70,19 @@ private struct CompiledRollup {
 extension Database {
     /// A group's position in the parent's list takes priority over recency and over how the
     /// message matched. Anchor each thread on its newest matching message in the winning group.
-    public func rollupGroups(inLane laneId: String) throws -> [RollupGroup] {
+    public func rollupGroups(inLane laneId: String, excludingOrders: Bool = false) throws -> [RollupGroup] {
         guard let inbox = try mailboxId(role: "inbox"),
               let lane = try lanes().first(where: { $0.id == laneId && $0.isVisible }) else { return [] }
         let active = lane.rollups.compactMap { CompiledRollup($0, in: lane) }
         guard !active.isEmpty else { return [] }
         let context = try ruleContext()
         let readsCode = active.contains { $0.rule?.uses("fact", "code") == true }
+        let hideOrders = excludingOrders && lane.showsOrders
         let rows = try Row.fetchCursor(self, sql: """
             WITH recent AS MATERIALIZED (
-                SELECT thread_id, latest_at FROM thread_mailbox
-                WHERE mailbox_id = ? ORDER BY latest_at DESC, thread_id DESC LIMIT 250
+                SELECT m.thread_id, m.latest_at FROM thread_mailbox m
+                WHERE m.mailbox_id = ? \(hideOrders ? Self.nonOrderInbox : "")
+                ORDER BY m.latest_at DESC, m.thread_id DESC LIMIT 250
             )
             SELECT tm.thread_id, e.id, e.from_email, e.from_name, e.to_json, e.cc_json, e.keywords,
                    e.list_id, e.has_list_unsubscribe, e.precedence, e.auto_submitted, e.is_reply,
@@ -89,6 +91,7 @@ extension Database {
             FROM recent tm
             JOIN email e ON e.thread_id = tm.thread_id
             JOIN list_membership em ON em.email_id = e.id AND em.mailbox_id = ?
+            \(hideOrders ? "WHERE e.order_id IS NULL" : "")
             ORDER BY tm.latest_at DESC, tm.thread_id DESC, e.received_at DESC, e.id DESC
             """, arguments: [Lane.listId(laneId), inbox])
 
@@ -137,6 +140,7 @@ extension Database {
                 for message in matches {
                     guard try Row.fetchOne(self, sql: """
                         SELECT id FROM email WHERE id = ? AND draft = 0 AND received_at <= ?
+                        \(parent.showsOrders ? "AND order_id IS NULL" : "")
                         AND NOT EXISTS (SELECT 1 FROM email WHERE thread_id = ? AND flagged = 1)
                         AND EXISTS (SELECT 1 FROM thread_mailbox WHERE thread_id = ? AND mailbox_id = ?)
                         """, arguments: [message.id, item.receivedAt.timeIntervalSince1970, item.threadId, item.threadId, Lane.listId(lane)]) != nil else { continue }

@@ -114,7 +114,10 @@ struct MainView: View {
                 window.panelShown = true
             }
         }
-        .onChange(of: model.selection) { _, _ in window.panelContact = nil }
+        .onChange(of: model.selection) { _, id in
+            window.panelContact = nil
+            if id != nil { window.orderDestination = nil }
+        }
         // Each window keeps whether its panel shows, and which tab: restored at once, tab first, and a day an alert
         // already asked for still shows.
         .onAppear {
@@ -253,6 +256,7 @@ struct MainView: View {
         .onContinueUserActivity(CSSearchableItemActionType) { app.handleUserActivity($0) }
         .onChange(of: app.paletteOpen, initial: true) { _, open in window.paletteChanged(open: open) }
         .onChange(of: model.selectedMailbox) { old, now in
+            window.orderDestination = nil
             // The window's first move to its split, landing after an alert opened its thread: the reader stays.
             if window.keepsAlertReader(in: now) { return }
             window.reading = false
@@ -419,6 +423,11 @@ struct MainView: View {
                 MarketingRecapCard(model: model) { id in window.open(id, fromAlert: true) }
                     .modifier(ReadingWidthCard())
             }
+            if model.selectedMailbox.isLane, !model.orders.isEmpty {
+                OrderRollupCard(model: model, selected: window.panelShown ? window.orderDestination : nil,
+                                open: window.showOrders)
+                    .modifier(ReadingWidthCard())
+            }
             if model.selectedMailbox.isLane, !model.rollups.isEmpty {
                 RollupCard(model: model) { id in window.open(id, fromAlert: true) }
                     .modifier(ReadingWidthCard())
@@ -431,7 +440,7 @@ struct MainView: View {
             // The capsule floats at the window's bottom, under the events that follow mail's results.
             VStack(spacing: 0) {
                 threadList
-                    .overlay { if model.rows.isEmpty, !(model.selectedMailbox == .role("drafts") && !model.localDrafts.isEmpty), !(model.selectedMailbox.isSearch && !searchEvents.isEmpty) { emptyList } }
+                    .overlay { if model.rows.isEmpty, !model.orders.contains(where: \.active), !(model.selectedMailbox == .role("drafts") && !model.localDrafts.isEmpty), !(model.selectedMailbox.isSearch && !searchEvents.isEmpty) { emptyList } }
                 if model.selectedMailbox.isSearch, !window.searchFromCalendar { searchEventsBelow }
             }
             .overlay(alignment: .bottom) { if window.picked.isEmpty { capsule.padding(.bottom, 32) } else { selectionBar } }

@@ -28,6 +28,17 @@ final class MacWindow {
     var threadPanelTab: ThreadPanelTab = .contact { didSet { syncDayPanel() } }
     /// A person whose name was clicked in the open thread, shown in place of its sender until the thread changes.
     var panelContact: EmailAddress?
+    var orderDestination: OrderDestination? { didSet { syncDayPanel() } }
+
+    func showOrders(_ destination: OrderDestination) {
+        // Mail shortcuts must not act on the conversation that was focused before the order.
+        clearPicks()
+        model.selection = nil
+        batchPanel {
+            orderDestination = destination
+            panelShown = true
+        }
+    }
     /// Shows the Scheduled Sends management sheet.
     var scheduledSheetOpen = false
     /// URL currently hovered in a message's WebView, for the instant bottom-left preview pill.
@@ -41,10 +52,10 @@ final class MacWindow {
 
     /// Today shows: the panel is drawn beside the list on Today, or beside an open thread on Today.
     var todayVisible: Bool {
-        panelShown && !calendarOpen && ((!reading && panelTab == .today) || (reading && threadPanelTab == .today))
+        panelShown && !calendarOpen && ((!reading && orderDestination == nil && panelTab == .today) || (reading && threadPanelTab == .today))
     }
     /// Recent opens show: the panel is drawn beside the list, on its Opens tab.
-    var opensVisible: Bool { panelShown && panelTab == .opens && !calendarOpen && !reading }
+    var opensVisible: Bool { panelShown && orderDestination == nil && panelTab == .opens && !calendarOpen && !reading }
 
     /// Out of the calendar or a thread, back to the list the panel stands beside.
     private func toList() {
@@ -76,6 +87,7 @@ final class MacWindow {
 
     func showPanel(_ tab: PanelTab) {
         batchPanel {
+            orderDestination = nil
             panelTab = tab
             panelShown = true
         }
@@ -450,6 +462,10 @@ final class MacWindow {
         // A calendar panel (quick add, the editor, a question) takes its own keys.
         if calendarOpen, calendar.modalOpen { return false }
         if mailQuickAdd { return false }
+        if spec == "escape", place == .list, panelShown, orderDestination != nil {
+            orderDestination = nil
+            return true
+        }
         // A click on selectable text (subject, address, code) leaves a read-only text view
         // as first responder. Route printable shortcuts, but leave copy, selection,
         // navigation and deletion to AppKit. Escape still releases the text selection.

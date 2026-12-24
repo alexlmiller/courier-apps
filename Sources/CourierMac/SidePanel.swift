@@ -28,6 +28,10 @@ struct SidePanel: View {
                         Color.clear
                     }
                 }
+            } else if let destination = window.orderDestination {
+                OrdersView(model: model, destination: destination) { window.orderDestination = nil }
+                    .id(destination)
+                    .padding(.top, 48)
             } else {
                 VStack(spacing: 0) {
                     if window.owner.hasCalendar {

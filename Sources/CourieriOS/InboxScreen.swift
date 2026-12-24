@@ -35,6 +35,7 @@ struct InboxScreen: View {
     @State private var path: [Route] = []
     @State private var managing = false
     @State private var showingScheduled = false
+    @State private var orderDestination: OrderDestination?
     /// What the root list shows.
     @State private var root: MailboxSelector = .lane("important")
     @State private var lastSharedSplit: MailboxSelector?
@@ -80,7 +81,7 @@ struct InboxScreen: View {
     private var hasSplitsStrip: Bool { showingInbox && !mobileSplits.isEmpty }
     private var hasExternalSheet: Bool {
         app.composer != nil || app.paletteOpen || managing || showingScheduled
-            || model.sidePanel != nil || model.pendingReminder != nil
+            || model.sidePanel != nil || orderDestination != nil || model.pendingReminder != nil
             || phoneCalendar.quickAdd != nil || phoneCalendar.editor != nil
     }
     private var showToastOnListPane: Bool {
@@ -257,7 +258,7 @@ struct InboxScreen: View {
     }
 
     private var splitIsEmpty: Bool {
-        showingInbox && !selecting && model.rows.isEmpty && model.rollups.isEmpty && model.marketingDigest == nil
+        showingInbox && !selecting && model.rows.isEmpty && model.rollups.isEmpty && model.orders.isEmpty && model.marketingDigest == nil
     }
 
     private var emptySplit: some View {
@@ -302,7 +303,8 @@ struct InboxScreen: View {
                         model: model, root: root, beacon: root == Self.inbox(model),
                         copy: copyBeacon, open: openThread,
                         edit: { app.edit($0, in: model) },
-                        openScheduled: { showingScheduled = true }
+                        openScheduled: { showingScheduled = true },
+                        openOrders: { orderDestination = $0 }
                     )),
                     headerKey: InboxListHeader.key(model, root: root, beacon: root == Self.inbox(model)),
                     rowMetaKey: rowMetaKey,
@@ -452,6 +454,11 @@ struct InboxScreen: View {
                 model.scheduleReminder(request, until: date)
             }
             .tint(Theme.ink)
+        }
+        .sheet(item: $orderDestination) { destination in
+            OrdersView(model: model, destination: destination) { orderDestination = nil }
+                .background(Theme.ground)
+                .safeAreaInset(edge: .bottom) { UndoToast(model: model) }
         }
         .sheet(item: $model.sidePanel) { panel in
             Group {
@@ -1105,6 +1112,7 @@ struct InboxListHeader: View {
     let open: (String) -> Void
     let edit: (Draft) -> Void
     var openScheduled: () -> Void = {}
+    var openOrders: (OrderDestination) -> Void = { _ in }
 
     enum Placement { case hidden, scrolls, pinned }
 
@@ -1133,6 +1141,8 @@ struct InboxListHeader: View {
         h.combine(model.rollups.map(\.id))
         h.combine(model.rollups.map(\.count))
         h.combine(model.showRolledUpInCurrentLane)
+        h.combine(model.ordersExpanded)
+        h.combine(model.ordersVersion)
         if root == .role("drafts") || root == .role("sent") {
             h.combine(model.scheduledSends.count)
         }
@@ -1164,6 +1174,10 @@ struct InboxListHeader: View {
             }
             if root == .lane("marketing"), model.learnsTriage {
                 MarketingRecapCard(model: model, open: open)
+                    .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 8)
+            }
+            if root == model.selectedMailbox, root.isLane, !model.orders.isEmpty {
+                OrderRollupCard(model: model, open: openOrders)
                     .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 8)
             }
             if root.isLane, !model.rollups.isEmpty {

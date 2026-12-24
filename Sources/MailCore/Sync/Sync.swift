@@ -225,6 +225,37 @@ extension AccountContext {
         }
     }
 
+    /// At most one metadata-only page per sync. A failed page stays queued without
+    /// blocking regular mail. Apply only the order field, leaving local outbox work alone.
+    func refreshLegacyOrders() async throws {
+        let session = try await client.sessionIfNeeded()
+        guard !session.isShared, session.mailAccountHas(Capability.triage),
+              session.selectedAccount?.accountCapabilities[Capability.triage]?["orders"]?.bool == true,
+              let text = try mail.read({ try $0.meta(MetaKey.orderRefresh) }) else { return }
+        let pending = try JSONDecoder.jmap.decode([String].self, from: Data(text.utf8))
+        let page = Array(pending.prefix(min(100, max(1, session.maxObjectsInGet))))
+        let remaining = Array(pending.dropFirst(page.count))
+        var b = RequestBuilder()
+        let get = b.add("Email/get", [
+            "accountId": .string(try await client.accountId()), "ids": .strings(page), "properties": ["id", "triage"],
+        ])
+        let list = try await client.call(b).result(get, as: GetDTO<EmailDTO>.self).list
+        try Task.checkCancellation()
+        let threads = try mail.write { db in
+            var changed = Set<String>()
+            let find = try db.cachedStatement(sql: "SELECT thread_id FROM email WHERE id = ? AND order_id IS NULL")
+            for email in list where email.triage?.order != nil {
+                guard let thread = try String.fetchOne(find, arguments: [email.id]),
+                      let order = try db.cacheOrder(email) else { continue }
+                try db.execute(sql: "UPDATE email SET order_id = ? WHERE id = ?", arguments: [order, email.id])
+                changed.insert(thread)
+            }
+            try db.setMeta(MetaKey.orderRefresh, remaining.isEmpty ? nil : String(decoding: JSONEncoder.jmap.encode(remaining), as: UTF8.self))
+            return changed
+        }
+        if !threads.isEmpty { emit(.threadsChanged(threads)) }
+    }
+
     /// One type's delta with each call in a request of its own: `/changes`, then a `/get` of its created ids and one of
     /// its updated ids. True when the server has more changes.
     private func deltaAlone(_ type: String, since state: String, maxChanges: Int, session: JMAPSession) async throws -> Bool {
@@ -462,7 +493,12 @@ extension AccountContext {
         var b = RequestBuilder()
         let st = b.add("Email/get", ["accountId": acct, "ids": [], "properties": ["id"]])
         let startState = try await client.call(b).result(st)["state"]?.string ?? ""
-        try mail.write { try $0.execute(sql: "DELETE FROM reconcile_seen") }
+        try mail.write { db in
+            try db.execute(sql: "DELETE FROM reconcile_seen")
+            // An expired cursor can mean a new server epoch. Keep cached details while
+            // reconciling, but accept the first fresh revision of each order even if lower.
+            if triage { try db.execute(sql: "UPDATE purchase_order SET version = -1") }
+        }
 
         var pager = KeyedPager()
         while !pager.done {

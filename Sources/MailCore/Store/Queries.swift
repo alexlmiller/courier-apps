@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 
-/// One row of a thread list, read from `thread_row` only.
+/// One row of a thread list. Commerce can preview just the non-order part of a mixed thread.
 public struct ThreadSummary: Sendable, Hashable, Identifiable {
     public var id: String
     public var latestAt: Date
@@ -35,6 +35,24 @@ public struct ThreadSummary: Sendable, Hashable, Identifiable {
         hasDraft = r["has_draft"]
         hasAttachment = r["has_attachment"]
         answerId = r["answer_id"]
+        shownId = answerId
+    }
+
+    init?(id: String, messages: [Row], mine: Set<String>, sortAt: Date? = nil) {
+        guard let newest = messages.last else { return nil }
+        let answer = messages.last { !($0["draft"] as Bool) }
+        self.id = id
+        latestAt = Date(timeIntervalSince1970: newest["received_at"])
+        self.sortAt = sortAt ?? latestAt
+        subject = messages.first(where: { !(($0["subject"] as String?) ?? "").isEmpty })?["subject"] ?? ""
+        preview = (answer ?? newest)["preview"]
+        participants = Participants.list(messages.map(Participants.sender), mine: mine).suffix(3).joined(separator: ", ")
+        messageCount = messages.count
+        unreadCount = messages.count { !($0["seen"] as Bool) && !($0["draft"] as Bool) }
+        flagged = messages.contains { $0["flagged"] as Bool }
+        hasDraft = messages.contains { $0["draft"] as Bool }
+        hasAttachment = messages.contains { $0["has_attachment"] as Bool }
+        answerId = answer?["id"]
         shownId = answerId
     }
 }
@@ -95,6 +113,7 @@ public struct MessageSummary: Sendable, Hashable, Identifiable {
     public var loginLink: URL? = nil
     public var loginLinkConfidence: String? = nil
     public var loginLinkKind: String? = nil
+    public var orderId: String? = nil
     public var dmarc: String? = nil
     /// The server says the message has files, which only its fetched body lists.
     public var hasAttachment: Bool = false
@@ -186,31 +205,52 @@ extension Database {
     /// A page of a mailbox's threads, newest first. `after` is the last row of the previous page; the
     /// thread id breaks ties, so threads sharing a time are never skipped. The order and the cursor are both the
     /// thread's newest message in this mailbox (`sortAt`), not across all mailboxes.
-    public func threads(in mailboxId: String, after: ThreadSummary, limit: Int = 200) throws -> [ThreadSummary] {
-        try threads(in: mailboxId, after: after.listKey, limit: limit)
+    public func threads(in mailboxId: String, after: ThreadSummary, limit: Int = 200, excludingOrders: Bool = false) throws -> [ThreadSummary] {
+        try threads(in: mailboxId, after: after.listKey, limit: limit, excludingOrders: excludingOrders)
     }
 
-    public func threads(in mailboxId: String, after: ListKey? = nil, limit: Int = 200) throws -> [ThreadSummary] {
-        guard let after else {
-            return try Row.fetchAll(
-                self,
-                sql: """
-                    SELECT t.*, m.latest_at AS sort_at FROM thread_mailbox m JOIN thread_row t ON t.thread_id = m.thread_id
-                    WHERE m.mailbox_id = ? ORDER BY m.latest_at DESC, m.thread_id DESC LIMIT ?
-                    """,
-                arguments: [mailboxId, limit]
-            ).map(ThreadSummary.init)
+    public func threads(in mailboxId: String, after: ListKey? = nil, limit: Int = 200, excludingOrders: Bool = false) throws -> [ThreadSummary] {
+        let hide = try excludingOrders && showsOrders(inList: mailboxId)
+        var arguments: StatementArguments = [mailboxId]
+        if let after { arguments += [after.sortAt.timeIntervalSince1970, after.id] }
+        arguments += [limit]
+        let rows = try Row.fetchAll(self, sql: """
+            SELECT t.*, m.latest_at AS sort_at \(hide ? Self.mixedThread : "")
+            FROM thread_mailbox m JOIN thread_row t ON t.thread_id = m.thread_id
+            WHERE m.mailbox_id = ? \(after == nil ? "" : "AND (m.latest_at, m.thread_id) < (?, ?)")
+            \(hide ? Self.nonOrderInbox : "")
+            ORDER BY m.latest_at DESC, m.thread_id DESC LIMIT ?
+            """, arguments: arguments)
+        return try threadSummaries(rows, excludingOrders: hide)
+    }
+
+    func showsOrders(inList listId: String) throws -> Bool {
+        try lanes().contains { $0.listId == listId && $0.showsOrders }
+    }
+
+    // Filter before LIMIT, including for generic rollups, so an all-order first page
+    // cannot hide older mail. The normal index and (time, thread) cursor still apply.
+    static let nonOrderInbox = """
+        AND EXISTS (SELECT 1 FROM email e WHERE e.thread_id = m.thread_id AND e.order_id IS NULL
+            AND EXISTS (SELECT 1 FROM list_membership b WHERE b.email_id = e.id
+                        AND b.mailbox_id = (SELECT id FROM mailbox WHERE role = 'inbox' LIMIT 1)))
+        """
+    private static let mixedThread = """
+        , EXISTS (SELECT 1 FROM email e WHERE e.thread_id = m.thread_id AND e.order_id IS NOT NULL) AS mixed
+        """
+
+    private func threadSummaries(_ rows: [Row], excludingOrders: Bool) throws -> [ThreadSummary] {
+        guard excludingOrders, rows.contains(where: { $0["mixed"] as Bool }) else { return rows.map(ThreadSummary.init) }
+        let mine = Set(try String.fetchAll(self, sql: "SELECT lower(email) FROM identity"))
+        return try rows.compactMap { row in
+            guard row["mixed"] as Bool else { return ThreadSummary(row) }
+            let id: String = row["thread_id"]
+            let messages = try Row.fetchAll(cachedStatement(sql: """
+                SELECT id, received_at, subject, preview, from_name, from_email, from_json, seen, flagged, draft, has_attachment
+                FROM email WHERE thread_id = ? AND order_id IS NULL ORDER BY received_at
+                """), arguments: [id])
+            return ThreadSummary(id: id, messages: messages, mine: mine, sortAt: Date(timeIntervalSince1970: row["sort_at"]))
         }
-        let at = after.sortAt.timeIntervalSince1970
-        return try Row.fetchAll(
-            self,
-            sql: """
-                SELECT t.*, m.latest_at AS sort_at FROM thread_mailbox m JOIN thread_row t ON t.thread_id = m.thread_id
-                WHERE m.mailbox_id = ? AND (m.latest_at, m.thread_id) < (?, ?)
-                ORDER BY m.latest_at DESC, m.thread_id DESC LIMIT ?
-                """,
-            arguments: [mailboxId, at, after.id, limit]
-        ).map(ThreadSummary.init)
     }
 
     /// The given threads as they now stand in a mailbox. A thread no longer in it is absent. Read in
@@ -221,17 +261,21 @@ extension Database {
             .map(ThreadSummary.init)
     }
 
-    public func threads(ids: [String], in mailboxId: String) throws -> [ThreadSummary] {
+    public func threads(ids: [String], in mailboxId: String, excludingOrders: Bool = false) throws -> [ThreadSummary] {
+        let hide = try excludingOrders && showsOrders(inList: mailboxId)
         var out: [ThreadSummary] = []
         for chunk in ids.chunked(500) {
-            out += try Row.fetchAll(
+            let rows = try Row.fetchAll(
                 self,
                 sql: """
-                    SELECT t.*, m.latest_at AS sort_at FROM thread_mailbox m JOIN thread_row t ON t.thread_id = m.thread_id
+                    SELECT t.*, m.latest_at AS sort_at \(hide ? Self.mixedThread : "")
+                    FROM thread_mailbox m JOIN thread_row t ON t.thread_id = m.thread_id
                     WHERE m.mailbox_id = ? AND m.thread_id IN (\(databaseQuestionMarks(count: chunk.count)))
+                    \(hide ? Self.nonOrderInbox : "")
                     """,
                 arguments: StatementArguments([mailboxId] + chunk)
-            ).map(ThreadSummary.init)
+            )
+            out += try threadSummaries(rows, excludingOrders: hide)
         }
         return out
     }
@@ -260,6 +304,7 @@ extension Database {
                 keyCode: r["key_code"], keyCodeConfidence: r["key_code_confidence"],
                 loginLink: (r["login_link"] as String?).flatMap(SignInLink.clean),
                 loginLinkConfidence: r["login_link_confidence"], loginLinkKind: r["login_link_kind"],
+                orderId: r["order_id"],
                 dmarc: r["dmarc"], hasAttachment: r["has_attachment"] ?? false,
                 bcc: decodeAddresses(r["bcc_json"]),
                 inReplyTo: ((r["in_reply_to"] as String?) ?? "").split(separator: " ").first.map(String.init))

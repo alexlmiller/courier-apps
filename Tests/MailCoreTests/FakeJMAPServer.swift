@@ -119,6 +119,7 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
         var apnsBundleIds: [String] = []
         /// Advertises the triage extension.
         var triage = false
+        var orders = false
         var review: JSONValue?
         var reviewStale = false
         var answers: [[String: JSONValue]] = []
@@ -692,6 +693,7 @@ final class FakeJMAPServer: HTTPTransport, Sendable {
         var extensions: [String: JSONValue] = [:]
         for c in [Capability.outbound, Capability.triage, Capability.settings, Capability.snooze, Capability.unsubscribe,
                   Capability.threadNotes, Capability.vacationResponse, Capability.spam] where capabilities[c] != nil { extensions[c] = [:] }
+        if with({ $0.orders }) { extensions[Capability.triage] = ["orders": true] }
         if with({ $0.review != nil }) { extensions[Capability.triage] = ["splitReview": true] }
         if with({ $0.contextualImport }) { extensions[Capability.triage] = ["contextualImport": true] }
         if capabilities[Capability.tracking] != nil { extensions[Capability.tracking] = ["retentionDays": 180] }

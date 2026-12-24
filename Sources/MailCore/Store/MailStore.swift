@@ -364,6 +364,26 @@ public final class MailStore: Sendable {
                 try SearchIndex.putAttachments(db, key: SearchIndex.key(rowid: r["rowid"], receivedAt: r["received_at"]), filenames: names)
             }
         }
+        m.registerMigration("triage.order") { db in
+            // Keep the shared projection once. Membership belongs to each individual Email.
+            try db.execute(sql: """
+                CREATE TABLE purchase_order (
+                    id TEXT PRIMARY KEY NOT NULL, version INTEGER NOT NULL, payload BLOB NOT NULL
+                ) WITHOUT ROWID;
+                ALTER TABLE email ADD COLUMN order_id TEXT REFERENCES purchase_order(id);
+                CREATE INDEX order_members ON email(order_id, received_at DESC, id DESC) WHERE order_id IS NOT NULL;
+                CREATE TRIGGER order_removed AFTER DELETE ON email WHEN OLD.order_id IS NOT NULL BEGIN
+                    DELETE FROM purchase_order WHERE id = OLD.order_id AND NOT EXISTS (
+                        SELECT 1 FROM email WHERE order_id = OLD.order_id);
+                END;
+                CREATE TRIGGER order_changed AFTER UPDATE OF order_id ON email
+                WHEN OLD.order_id IS NOT NULL AND OLD.order_id IS NOT NEW.order_id BEGIN
+                    DELETE FROM purchase_order WHERE id = OLD.order_id AND NOT EXISTS (
+                        SELECT 1 FROM email WHERE order_id = OLD.order_id);
+                END;
+                """)
+            try db.queueLegacyOrderRefresh()
+        }
         return m
     }
 }
@@ -502,8 +522,8 @@ extension Database {
                     subject, preview, has_attachment, keywords, seen, flagged, draft,
                     list_id, has_list_unsubscribe, precedence, auto_submitted, is_reply, draft_id, list_unsubscribe,
                     importance, importance_reason, key_code, key_code_confidence,
-                    login_link, login_link_confidence, login_link_kind, dmarc, category, rollup_id)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    login_link, login_link_confidence, login_link_kind, dmarc, category, rollup_id, order_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET
                     thread_id = excluded.thread_id,
                     blob_id = excluded.blob_id,
@@ -543,7 +563,8 @@ extension Database {
                     login_link_kind = excluded.login_link_kind,
                     dmarc = excluded.dmarc,
                     category = excluded.category,
-                    rollup_id = excluded.rollup_id
+                    rollup_id = excluded.rollup_id,
+                    order_id = excluded.order_id
                 """,
             arguments: [
                 e.id, threadId, e.blobId, receivedAt,
@@ -561,6 +582,7 @@ extension Database {
                 e.triage?.importance?.lowercased(), e.triage?.reason, e.triage?.keyCode, e.triage?.keyCodeConfidence,
                 e.triage?.loginLink, e.triage?.loginLinkConfidence, e.triage?.loginLinkKind,
                 e.authResult?.dmarc?.lowercased(), e.triage?.category?.lowercased(), e.triage?.rollupId?.lowercased(),
+                try cacheOrder(e),
             ])
         if isNew {
             if index { try SearchIndex.put(self, key: SearchIndex.key(rowid: lastInsertedRowID, receivedAt: receivedAt), subject: e.subject ?? "",
@@ -596,9 +618,9 @@ extension Database {
             let t = Self.triageColumns(e.triage)
             try cachedStatement(sql: """
                 UPDATE email SET importance = ?, importance_reason = ?, key_code = ?, key_code_confidence = ?,
-                    login_link = ?, login_link_confidence = ?, login_link_kind = ?, category = ?, rollup_id = ? WHERE id = ?
+                    login_link = ?, login_link_confidence = ?, login_link_kind = ?, category = ?, rollup_id = ?, order_id = ? WHERE id = ?
                 """)
-                .execute(arguments: [t.importance, t.reason, t.keyCode, t.keyCodeConfidence, t.loginLink, t.loginLinkConfidence, t.loginLinkKind, t.category, t.rollupId, e.id])
+                .execute(arguments: [t.importance, t.reason, t.keyCode, t.keyCodeConfidence, t.loginLink, t.loginLinkConfidence, t.loginLinkKind, t.category, t.rollupId, try cacheOrder(e), e.id])
         }
         return threadId
     }
@@ -617,15 +639,15 @@ extension Database {
     /// True if the stored triage of a message differs from `t`.
     func triageDiffers(_ id: String, _ t: TriageDTO?) throws -> Bool {
         guard let r = try Row.fetchOne(cachedStatement(sql: """
-            SELECT importance, importance_reason, key_code, key_code_confidence, login_link, login_link_confidence, login_link_kind, category, rollup_id
+            SELECT importance, importance_reason, key_code, key_code_confidence, login_link, login_link_confidence, login_link_kind, category, rollup_id, order_id
             FROM email WHERE id = ?
             """), arguments: [id]) else { return false }
         let c = Self.triageColumns(t)
-        return (r["importance"] as String?) != c.importance || (r["importance_reason"] as String?) != c.reason
+        return try (r["importance"] as String?) != c.importance || (r["importance_reason"] as String?) != c.reason
             || (r["key_code"] as String?) != c.keyCode || (r["key_code_confidence"] as String?) != c.keyCodeConfidence
             || (r["login_link"] as String?) != c.loginLink || (r["login_link_confidence"] as String?) != c.loginLinkConfidence
             || (r["login_link_kind"] as String?) != c.loginLinkKind || (r["category"] as String?) != c.category
-            || (r["rollup_id"] as String?) != c.rollupId
+            || (r["rollup_id"] as String?) != c.rollupId || (r["order_id"] as String?) != t?.order?.id || orderDiffers(t?.order)
     }
 
     func setKeywords(_ id: String, _ set: Set<String>) throws {
@@ -733,26 +755,19 @@ extension Database {
                     FROM email WHERE thread_id = ? ORDER BY received_at
                     """),
                 arguments: [id])
-            guard let newest = rows.last else {
+            guard let summary = ThreadSummary(id: id, messages: rows, mine: mine) else {
                 try cachedStatement(sql: "DELETE FROM thread_row WHERE thread_id = ?").execute(arguments: [id])
                 continue
             }
-            let names = Participants.list(rows.map(Participants.sender), mine: mine)
-            // The row previews the message its Reply and quick actions answer: the newest that isn't a draft.
-            let answer = rows.last { !($0["draft"] as Bool) }
-            let firstSubject = rows.first(where: { !(($0["subject"] as String?) ?? "").isEmpty })?["subject"] as String?
             try cachedStatement(sql: """
                     INSERT OR REPLACE INTO thread_row (thread_id, latest_at, subject, preview, participants,
                         message_count, unread_count, flagged, has_draft, has_attachment, answer_id)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?)
                     """).execute(
                 arguments: [
-                    id, newest["received_at"] as Double, firstSubject ?? "", (answer ?? newest)["preview"] as String,
-                    names.suffix(3).joined(separator: ", "), rows.count,
-                    rows.filter { !($0["seen"] as Bool) && !($0["draft"] as Bool) }.count,
-                    rows.contains { $0["flagged"] as Bool }, rows.contains { $0["draft"] as Bool },
-                    rows.contains { $0["has_attachment"] as Bool },
-                    answer?["id"] as String?,
+                    id, summary.latestAt.timeIntervalSince1970, summary.subject, summary.preview, summary.participants,
+                    summary.messageCount, summary.unreadCount, summary.flagged, summary.hasDraft, summary.hasAttachment,
+                    summary.answerId,
                 ])
             try cachedStatement(sql: """
                     INSERT INTO thread_mailbox (mailbox_id, thread_id, latest_at)
@@ -762,9 +777,9 @@ extension Database {
                     """).execute(
                 arguments: [id])
             if let inbox { try placeInLanes(id, inbox: inbox, lanes: lanes, context: laneContext) }
-            if rows.contains(where: { $0["flagged"] as Bool }) {
+            if summary.flagged {
                 try cachedStatement(sql: "INSERT INTO thread_mailbox (mailbox_id, thread_id, latest_at) VALUES (?, ?, ?)")
-                    .execute(arguments: [MailboxSelector.starredList, id, newest["received_at"] as Double])
+                    .execute(arguments: [MailboxSelector.starredList, id, summary.latestAt.timeIntervalSince1970])
             }
         }
     }

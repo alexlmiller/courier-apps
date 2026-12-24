@@ -46,6 +46,12 @@ Read and write `Setting` with account scope. Use the collection’s `state` for 
 - `server.routingRules` controls forwarding and disposal. An explicit move or review answer can trigger an enabled newsletter rule. Offer daily review only with `triage.splitReview` or a cached batch. Hosted processing requires both deployment support and `server.hostedProcessing` consent.
 - See `docs/extensions/settings.md` and `docs/extensions/triage.md` in Courier Server for validation, review, digest and hosted processing behavior.
 
+## Orders and deliveries
+
+- Courier Server supplies a versioned order in each linked Email’s `triage.order`. Use the account-local order ID across threads and the highest revision for shipment details. A list of possible order numbers never establishes membership. Unlinked messages stay in their usual lists.
+- Commerce shows linked inbox mail in Orders and deliveries. Other splits, folders and search keep their normal behavior. Unread comes from `$seen`. Archive applies one undoable Inbox-to-Archive command to the displayed order’s current inbox members. New inbox mail reopens it. Related Trash mail stays in Trash. Nicknames stay on this device.
+- Sync uses `Email/changes` for membership and status changes. For existing caches whose older client may have consumed those changes, the selected account’s `triage.orders` flag enables a one-time metadata refresh of up to 1,000 Commerce emails from the last 30 days, at most 100 per sync.
+
 ## Push and calendar
 
 Check the selected account’s `apns` capability before registering `PushDevice`. Encrypted delivery requires `encrypted: true`, the advertised route, a matching signing entitlement, the app’s `bundleId`, `environment`, `deviceToken` and recipient `publicKey`.
