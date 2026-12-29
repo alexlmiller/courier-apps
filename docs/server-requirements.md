@@ -1,6 +1,6 @@
 # Courier Server contracts
 
-Open **My account → Apps** on your Courier Server. Enter its HTTPS origin in Courier or scan the server QR code on iPhone. The code contains the origin only. For server setup, see [Running Courier](https://github.com/alexlmiller/courier-server/blob/main/docs/run.md#clients). For app signing and local tests, see the [README](../README.md).
+Open **My account → Apps** on your Courier Server. Enter its HTTPS origin in Courier or scan the server QR code on iPhone. The code contains the origin only. For server setup, see [Running Courier](https://github.com/alexlmiller/courier-server/blob/main/docs/run.md#clients). For app signing and local tests, see the [development guide](development.md).
 
 ## Discovery and sign-in
 
