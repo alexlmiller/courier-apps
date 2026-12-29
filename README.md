@@ -42,7 +42,8 @@ For default apps and calendar file imports, use [the latest source on `main`](ht
 Open the extracted folder in Codex or Claude Code and paste this prompt.
 
 ```text
-Help me build Courier for my server. Read the Self-builds section of README.md.
+Help me build https://github.com/alexlmiller/courier-apps for my server.
+Read AGENTS.md and the Self-builds section of README.md.
 Ask which devices I use and whether I want push. Check that my bundle ID matches
 the server’s enrollment settings. Start with sample mail. Ask before changing
 anything on the server, using signing credentials or installing on a device.
