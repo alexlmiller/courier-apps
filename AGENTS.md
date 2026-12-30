@@ -8,6 +8,7 @@ On macOS 26+ with Xcode 26+, Python 3 and Node 22, follow only the [Mac sample i
 
 Read the [product requirements](docs/PRD.md) and [design](docs/DESIGN.md) before changing behavior.
 
+- Use [build storage](docs/development.md#build-storage) for isolated tests and cleanup.
 - Follow [Self-builds](docs/development.md#self-builds). Set `COURIER_BUNDLE_ID` to your own ID before
   signing or enrollment. Never sign with the publisher’s ID. Ask before using signing
   credentials, installing on a device or changing a server.

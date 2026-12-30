@@ -2,6 +2,16 @@
 
 Requires Xcode 26 or later (Swift 6.2), Python 3 and Node 22.
 
+## Build storage
+
+Use `make test FILTER=SuiteName` or `make check`. The [storage helper](../scripts/apple-storage.py)
+isolates builds by checkout under `DEV_BUILD_ROOT` when configured. Only the primary
+checkout keeps its default Swift test cache in `.build`. For concurrent tests in
+one checkout, set a separate `SCRATCH_PATH` and clean that path yourself.
+
+Run `make cleanup-storage` once the checkout is idle, even with an open PR.
+Keep any needed apps and archives before removing the checkout.
+
 ## Self-builds
 
 Open the project folder in Codex or Claude Code and paste this prompt.
@@ -125,9 +135,9 @@ The synthetic sign-in code lasts ten minutes. Generate a new profile for each ru
 unset COURIER_LOCAL_IDENTITY COURIER_REQUIRE_PUSH
 export COURIER_BUNDLE_ID=org.example.courier COURIER_AD_HOC=1 COURIER_PUSH_MODE=off
 scripts/build-mac-app.sh --debug &&
-  swift build --product courier-bench &&
+  scratch=$(python3 scripts/apple-storage.py root) &&
   PROFILE=$(mktemp -d) &&
-  .build/debug/courier-bench make-mockup "$PROFILE" &&
+  swift run --scratch-path "$scratch/mac" courier-bench make-mockup "$PROFILE" &&
   build/courier.app/Contents/MacOS/CourierMac --profile "$PROFILE" --window-size 1280x800
 ```
 
@@ -194,7 +204,7 @@ synthetic mail and sends to `example.test`, so it runs only when the session URL
 
 ```sh
 COURIER_IT_URL=http://127.0.0.1:8799/.well-known/jmap COURIER_IT_TOKEN=courier-dev-token \
-  swift test --filter LiveServerTests
+  make test FILTER=LiveServerTests
 ```
 
 `LiveCalendarTests` runs the calendar the same way: create, edit and delete in a named zone, a
@@ -205,5 +215,5 @@ local email handler (`/cdn-cgi/handler/email`). Start a separate profile with se
 
 ```sh
 COURIER_IT_INGEST=1 COURIER_IT_URL=http://127.0.0.1:8799/.well-known/jmap COURIER_IT_TOKEN=courier-dev-token \
-  swift test --filter LiveCalendarTests
+  make test FILTER=LiveCalendarTests
 ```

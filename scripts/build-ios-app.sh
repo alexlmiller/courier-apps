@@ -33,6 +33,7 @@ case "${1:-}" in
   "") ;;
   *) echo "Expected --archive, --release, --run or --device" >&2; exit 1 ;;
 esac
+DD_BASE=$(python3 scripts/apple-storage.py root)
 if [[ -n "$RUN" && -z "$DEVICE" ]]; then
   DEVICE=$(xcrun simctl list devices available --json | python3 -c '
 import json, sys
@@ -118,14 +119,6 @@ entitlements() {
   print -r -- "<plist version=\"1.0\"><dict><key>application-identifier</key><string>$TEAM.$id</string><key>com.apple.developer.team-identifier</key><string>$TEAM</string><key>get-task-allow</key><true/>$extra</dict></plist>"
 }
 
-if [[ -n "${DEV_BUILD_ROOT:-}" && -d "${DEV_BUILD_ROOT}" ]]; then
-  DD_BASE="${DEV_BUILD_ROOT}/courier-apps"
-else
-  DD_BASE="$PWD/.build"
-fi
-mkdir -p "$DD_BASE"
-[[ "$DD_BASE" == "$PWD/.build" ]] && tmutil addexclusion "$DD_BASE" 2>/dev/null || true
-
 if [[ -n "$PHONE" ]]; then
   SDK=iphoneos DEST='generic/platform=iOS' DD="$DD_BASE/ios-device-dd" APP=build/courier-ios-device.app PLATFORM=2
   UDID=$(xcrun devicectl device info details --device "$PHONE" -q -j - 2>/dev/null | plutil -extract result.hardwareProperties.udid raw -o - -)
@@ -181,7 +174,7 @@ xcrun actool "$PWD/Resources/AppIcon.icon" --compile "$PWD/$APP" --platform "$SD
   --app-icon AppIcon --output-partial-info-plist "$DD/AppIcon.plist" --errors --warnings \
   --output-format human-readable-text | grep -iE 'error|warning' >&2 || true
 [[ -f "$APP/Assets.car" ]] || { echo "actool built no icon from Resources/AppIcon.icon" >&2; exit 1; }
-/usr/libexec/PlistBuddy -c "Merge $DD/AppIcon.plist" "$APP/Info.plist"
+(cd "$DD" && /usr/libexec/PlistBuddy -c "Merge AppIcon.plist" "$OLDPWD/$APP/Info.plist")
 
 if [[ -n "$PHONE" ]]; then
   find_profile "$UDID"
