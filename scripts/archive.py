@@ -223,17 +223,19 @@ def main():
         setting("VERSION")
         setting("PUSH_MODE")
     folder = ROOT / "build" / ("archive-" + sys.argv[1] if production else "mac-development")
+    scratch = subprocess.check_output([sys.executable, str(ROOT / "scripts/apple-storage.py"), "root"], text=True)
+    dd = Path(scratch.rstrip("\n")) / folder.name / "dd"
     default_mail = not mac and not check_only and distribution_default_mail()
     project_file, app, options = project(folder, mac, production, default_mail=default_mail)
     destination = "platform=macOS" if mac else "generic/platform=iOS"
     build = ["xcodebuild", "-project", str(project_file), "-scheme", "Courier", "-destination", destination,
-             "-configuration", "Release", "-derivedDataPath", str(folder / "dd"), "-onlyUsePackageVersionsFromResolvedFile"]
+             "-configuration", "Release", "-derivedDataPath", str(dd), "-onlyUsePackageVersionsFromResolvedFile"]
     if check_only:
         subprocess.run([*build, "CODE_SIGNING_ALLOWED=NO", "build", "-quiet"], check=True)
         return
     if not production:
         subprocess.run([*build, "build"], check=True)
-        bundle = folder / "dd/Build/Products/Release" / (app + ".app")
+        bundle = dd / "Build/Products/Release" / (app + ".app")
         verify(bundle)
         print(bundle)
         return

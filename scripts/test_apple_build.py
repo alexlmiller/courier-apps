@@ -1,6 +1,8 @@
 """Validate both native distribution projects with synthetic settings, no SDK or signing."""
 import os
 import plistlib
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,6 +28,24 @@ def read(path):
 
 
 class Build(unittest.TestCase):
+    def test_make_keeps_worktree_scratch_with_custom_test_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "scripts").mkdir()
+            (root / ".git").write_text("gitdir: elsewhere")
+            for path in ("Makefile", "scripts/apple-storage.py"):
+                shutil.copyfile(apple.ROOT / path, root / path)
+            storage = root / "build volume"
+            env = dict(PATH=os.environ.get("PATH", os.defpath), DEV_BUILD_ROOT=str(storage))
+            args = ["make", "-s", "test", "SWIFT_TEST=printf '%s\\n' --no-parallel"]
+            result = subprocess.check_output(args, cwd=root, env=env, text=True)
+            option, flag, path = result.splitlines()
+            self.assertEqual((option, flag), ("--no-parallel", "--scratch-path"))
+            self.assertIn(storage, Path(path).parents)
+            self.assertTrue(Path(path).is_dir())
+            subprocess.run(["make", "-s", "cleanup-storage"], cwd=root, env=env, check=True)
+            self.assertFalse(Path(path).exists())
+
     def test_device_mail_requires_explicit_app_grant_even_with_push_off(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

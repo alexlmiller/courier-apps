@@ -11,14 +11,11 @@ BUNDLE=$(python3 scripts/apple_build.py validate)
 CONFIG=release
 FLAGS=()
 APP="$PWD/build/courier.app"
-BENCH_SCRATCH=".build/bench"
-if [[ -n "${DEV_BUILD_ROOT:-}" && -d "${DEV_BUILD_ROOT}" ]]; then
-  BENCH_SCRATCH="${DEV_BUILD_ROOT}/courier-apps/bench"
-fi
+SCRATCH_NAME=mac
 case "${1:-}" in
   --archive) exec python3 -B scripts/archive.py mac ;;
   --debug) CONFIG=debug ;;
-  --bench) FLAGS=(-Xswiftc -DDEBUG --scratch-path "$BENCH_SCRATCH"); APP="$PWD/build/courier-bench.app" ;;
+  --bench) SCRATCH_NAME=bench; FLAGS=(-Xswiftc -DDEBUG); APP="$PWD/build/courier-bench.app" ;;
   "") ;;
   *) echo "Expected --archive, --debug or --bench" >&2; exit 1 ;;
 esac
@@ -31,10 +28,12 @@ if [[ ${COURIER_REQUIRE_PUSH:-0} == 1 ]]; then
   export COURIER_REQUIRE_PUSH=1
   exec python3 -B scripts/archive.py mac --development
 fi
+SCRATCH=$(python3 scripts/apple-storage.py root)/$SCRATCH_NAME
+FLAGS+=(--scratch-path "$SCRATCH")
 swift build -c "$CONFIG" "${FLAGS[@]}" --product CourierMac
 BIN="$(swift build -c "$CONFIG" "${FLAGS[@]}" --show-bin-path)/CourierMac"
 rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS"
-tmutil addexclusion .build build 2>/dev/null || true
+tmutil addexclusion build 2>/dev/null || true
 cp Resources/Info.plist "$APP/Contents/"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(git rev-list --count HEAD 2>/dev/null || echo 1)" "$APP/Contents/Info.plist"
 cp "$BIN" "$APP/Contents/MacOS/CourierMac"
@@ -43,12 +42,12 @@ cp "$BIN" "$APP/Contents/MacOS/CourierMac"
 # actool's daemon can resolve relative paths against another checkout's folder.
 mkdir -p "$APP/Contents/Resources"
 xcrun actool "$PWD/Resources/AppIcon.icon" --compile "$APP/Contents/Resources" --platform macosx --minimum-deployment-target 26.0 \
-  --app-icon AppIcon --output-partial-info-plist "$PWD/.build/AppIcon-mac.plist" --errors --warnings \
+  --app-icon AppIcon --output-partial-info-plist "$SCRATCH/AppIcon-mac.plist" --errors --warnings \
   --output-format human-readable-text | grep -iE 'error|warning' >&2 || true
 [[ -f "$APP/Contents/Resources/Assets.car" ]] || { echo "actool built no icon from Resources/AppIcon.icon" >&2; exit 1; }
 # The alert sounds the server names (mail.caf, calendar.caf).
 cp Resources/Sounds/*.caf Resources/PrivacyInfo.xcprivacy THIRD_PARTY.md "$APP/Contents/Resources/"
-/usr/libexec/PlistBuddy -c "Merge .build/AppIcon-mac.plist" "$APP/Contents/Info.plist"
+(cd "$SCRATCH" && /usr/libexec/PlistBuddy -c "Merge AppIcon-mac.plist" "$APP/Contents/Info.plist")
 # A development profile for the app that lists this Mac and whose certificate is in the Keychain, the latest to expire.
 PROFILE="" IDENTITY="" TEAM="" BEST="" PROFILE_ENT=""
 if [[ ${COURIER_AD_HOC:-0} != 1 ]]; then
@@ -79,7 +78,7 @@ fi
 python3 scripts/apple_build.py info "$APP/Contents/Info.plist"
 if [[ -n "$PROFILE" ]]; then
   cp "$PROFILE" "$APP/Contents/embedded.provisionprofile"
-  ENT=.build/courier-mac.entitlements
+  ENT="$SCRATCH/courier-mac.entitlements"
   # A debug build can be attached to (lldb), as Xcode's development signing allows.
   EXTRA=""
   [[ $CONFIG == debug ]] && EXTRA+="<key>com.apple.security.get-task-allow</key><true/>"

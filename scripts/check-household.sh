@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 server=${1:-../courier-server}
+scratch=$(python3 scripts/apple-storage.py swift)
 tmp=$(mktemp -d)
 trap 'rm -f "$tmp/report.json" "$tmp/wire.json"; rmdir "$tmp"' EXIT
 
@@ -18,4 +19,4 @@ node -e '
 ' "$tmp/report.json" >"$tmp/wire.json"
 
 export COURIER_HOUSEHOLD_WIRE="$tmp/wire.json"
-swift test ${SCRATCH_PATH:+--scratch-path "$SCRATCH_PATH"} --filter HouseholdWireTests
+swift test --scratch-path "${SCRATCH_PATH:-$scratch}" --filter HouseholdWireTests
